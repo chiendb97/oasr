@@ -30,6 +30,28 @@ from .modules import (
 )
 
 
+def _scale_output_rows(layer: nn.Module, rows: slice, factor: float) -> None:
+    """Scale ``rows`` of a GEMM layer's output by ``factor``, in its parameters.
+
+    An fp layer scales its weight rows; a quantized one, its per-channel fp32
+    dequant scale, which is exact and leaves the int8 / fp8 storage alone.  The
+    bias rows are scaled either way.
+    """
+    weight_scale = getattr(layer, "weight_scale", None)
+    if getattr(layer, "quant_method", None) is not None:
+        if not isinstance(weight_scale, torch.Tensor):
+            raise NotImplementedError(
+                f"{type(layer).__name__} quantized without a per-channel weight scale: "
+                "nowhere to fold the fp16 residual scale into"
+            )
+        weight_scale[rows].mul_(factor)
+    else:
+        cast(torch.Tensor, layer.weight)[rows].mul_(factor)
+    bias = getattr(layer, "bias", None)
+    if isinstance(bias, torch.Tensor):
+        bias[rows].mul_(factor)
+
+
 class EncoderLayerSANM(nn.Module):
     """Pre-norm SANM encoder layer.
 
@@ -126,6 +148,38 @@ class SANMEncoder(BaseEncoder):
             else:
                 xs = self.after_norm.forward_add(ff, residual)
         return xs, masks
+
+    # -- dtype range ----------------------------------------------------------
+    def scale_residual_stream(self, factor: float) -> None:
+        """Multiply the residual stream by ``factor`` without changing the output.
+
+        The residual stream is nothing but a sum of branch outputs -- the first
+        layer's attention has no residual at all -- and every branch reads a
+        LayerNorm'd input.  Scaling each branch's output by ``factor`` therefore
+        scales the whole stream by it, and every norm that reads the stream
+        (``norm1`` / ``norm2`` / ``after_norm``) divides it out again: LayerNorm
+        is scale-invariant up to its ``eps`` (1e-12 here).  A power of two is
+        exact in floating point, so outside fp16's subnormal range the result
+        is bit-identical.
+
+        * attention: ``linear_out(attn(q, k, v)) + fsmn(v) + v`` -- scaling V
+          (its rows of ``linear_q_k_v``) scales both terms, the softmax reads
+          only ``q`` and ``k``, and ``linear_out``'s bias is scaled to match;
+        * FFN: ``w_2``'s output rows, weight and bias.
+
+        Why it exists: the fp32 stream of paraformer-zh peaks near 5.5e5 and one
+        branch output near 9.2e4, past fp16's 65504, so in fp16 a late layer's
+        sum overflowed, the next LayerNorm turned it into NaN, the CIF predictor
+        counted no tokens, and every request came back empty with no error.
+        """
+        with torch.no_grad():
+            for layer in (*self.encoders0, *self.encoders):
+                attn = cast(SanmSelfAttention, layer.self_attn)
+                n_feat = attn.h * attn.d_k
+                _scale_output_rows(attn.linear_q_k_v, slice(2 * n_feat, 3 * n_feat), factor)
+                if attn.linear_out.bias is not None:
+                    attn.linear_out.bias.mul_(factor)
+                _scale_output_rows(layer.feed_forward.w_2, slice(None), factor)
 
     # -- BaseEncoder introspection ------------------------------------------
     @property

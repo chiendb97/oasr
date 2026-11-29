@@ -330,6 +330,21 @@ fn streaming_pcm_encoding(enc: i32) -> Result<oasr_asr::PcmEncoding, Status> {
     }
 }
 
+/// A unary `Final` the engine failed (`finish_reason == "error"`), as the
+/// RPC's status.
+///
+/// The engine answers a request it failed with a terminal output rather than
+/// an error event (`docs/engine.md` § Failure isolation).  On a stream that is
+/// in-band, and the final result carries the reason.  A unary caller checks the
+/// status, and an `OK` with an empty transcript reads as a silent recording.
+fn failed_final(request_id: &str, finish_reason: Option<&str>) -> Option<Status> {
+    (finish_reason == Some("error")).then(|| {
+        Status::internal(format!(
+            "the engine failed request {request_id}; the server log has the cause"
+        ))
+    })
+}
+
 fn map_error(code: ErrorCode, message: String) -> Status {
     match code {
         ErrorCode::Busy => Status::resource_exhausted(message),
@@ -899,6 +914,10 @@ impl pb::speech_server::Speech for SpeechService {
                     finish_reason,
                     ..
                 } => {
+                    if let Some(st) = failed_final(&request_id, finish_reason.as_deref()) {
+                        warn!(rid = %request_id, elapsed_ms, "the engine failed the request");
+                        return Err(st);
+                    }
                     let n_tokens = tokens.first().map_or(0, |t| t.len());
                     info!(
                         rid = %request_id,
@@ -1268,6 +1287,18 @@ mod tests {
     /// These tests pin the field values that distinguish an
     /// interim response from a terminal one — a client renders on `is_final`, so
     /// getting it wrong turns a partial into a premature answer.
+    /// A failed request used to return `OK` with an empty transcript from the
+    /// unary RPC; only `"error"` is a failure, the other reasons are results.
+    #[test]
+    fn a_unary_final_the_engine_failed_is_internal() {
+        let st = failed_final("rid-9", Some("error")).expect("a failure status");
+        assert_eq!(st.code(), tonic::Code::Internal);
+        assert!(st.message().contains("rid-9"), "{}", st.message());
+        for reason in [None, Some("stop"), Some("length")] {
+            assert!(failed_final("rid-9", reason).is_none(), "{reason:?}");
+        }
+    }
+
     #[test]
     fn partial_response_is_not_final() {
         let r = partial_response("rid-1", "hello".into(), vec![vec![1, 2]], None, 1);

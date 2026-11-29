@@ -262,7 +262,7 @@ the loaded model. The fields you typically tune:
 | `block_size_frames` | 16 | Equal to `chunk_size` is simplest (one block per chunk). Smaller values reduce eviction granularity but increase block-table size. |
 | `max_num_blocks` | `None` in `EngineConfig` | Pool capacity. `EngineConfig` derives it from free VRAM by default, capped at `max_batch_size × max_blocks_per_seq`. An explicit value must cover all concurrent streams' worst-case logical block counts plus overhead; with unlimited history each stream is capped at `max_num_blocks // max_batch_size` blocks. |
 | `max_blocks_per_seq` | 512 | Width of the per-stream `block_table`. Must be ≥ `max_logical_blocks`. |
-| `dtype` | `float16` | `bfloat16` works on Ampere+. The K/V pool is the dominant memory consumer. |
+| `dtype` | `bfloat16` | `float16` takes the same memory with a narrower range. The K/V pool is the dominant memory consumer. |
 
 Pool memory in bytes:
 

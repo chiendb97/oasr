@@ -58,6 +58,35 @@
       "insertions": 9
     },
     {
+      "key": "conformer_wfst",
+      "asset": "CKPT_DIR",
+      "architecture": "conformer (WeNet U2++), CTC + GPU WFST search over the checkpoint's HLG",
+      "decode_method": null,
+      "decoder_type": "ctc_wfst",
+      "fst_asset": "LANG_DIR",
+      "dtype": "float16",
+      "max_batch_size": 16,
+      "metric": "wer",
+      "normalizer": "english",
+      "error_rate_pct": 5.85,
+      "ref_units": 3403,
+      "substitutions": 120,
+      "deletions": 70,
+      "insertions": 9,
+      "recorded_with": "pytest 'tests/accuracy/test_accuracy.py::test_wer_has_not_regressed[conformer_wfst]' (bench_accuracy.py cannot select decoder_type=ctc_wfst; set error_rate_pct to 0 and the failure prints the measured rate)",
+      "_comment": [
+        "Recorded 2026-11-29 on an RTX 5090. Above the CTC row (4.08) because the",
+        "HLG is a closed-vocabulary word graph with its LM weight applied as built,",
+        "not because of the search: on 600 LibriSpeech dev-clean utterances, k2's",
+        "intersect_dense_pruned over the same HLG.pt and the same log-probs gives",
+        "identical counts (4.04 %, 356 S / 96 D / 35 I). There 1.17 % of reference",
+        "words are outside words.txt; on the utterances with none, the WFST is within",
+        "0.12 of CTC prefix beam (2.79 vs 2.67 %). LJSpeech's 19th-century text is",
+        "further from the LM's domain, hence the deletions. Neither the search beam",
+        "(20 -> 30) nor turning blank-skip off moved dev-clean by more than 0.04."
+      ]
+    },
+    {
       "key": "conformer_int8_rtn",
       "asset": "CKPT_DIR",
       "architecture": "conformer (WeNet U2++), int8 W8A8 round-to-nearest (online)",

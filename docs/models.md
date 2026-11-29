@@ -416,7 +416,17 @@ while applying GELU in the GEMM epilogue. The two frontend convs use standalone
 
 - `encoder.py` — SANM encoder: FSMN-memory self-attention over the shared
   `oasr.layers.Attention`, 560 → 512 first layer, sinusoidal PE, **LayerNorm
-  eps 1e-12** (ESPnet convention; parity breaks at PyTorch's 1e-5).
+  eps 1e-12** (ESPnet convention; parity breaks at PyTorch's 1e-5). Its
+  residual stream outgrows fp16: in fp32 it peaks near 5.5e5 on paraformer-zh,
+  and one branch output near 9.2e4, against fp16's 65504. Unhandled, a late
+  layer overflowed, LayerNorm turned it into NaN and the CIF predictor counted
+  no tokens, so every fp16 request returned empty text. In fp16 the loader
+  therefore scales the stream by 2⁻⁶ (`ParaformerModel.adapt_to_compute_dtype`).
+  It scales V and `linear_out`'s bias in each attention branch and `w_2` in
+  each FFN, every one of which reads a LayerNorm'd input. Every norm that reads
+  the stream divides the factor out again, so the function is unchanged.
+  Measured on the first 1,000 AISHELL-1 test utterances: fp16 CER 2.62 %,
+  bf16 2.61 %. bf16 and fp32 are not touched.
 - `predictor.py` — `CifPredictor` (CifPredictorV2) with the vectorized `cif_v1`
   prefix-sum integrate-and-fire, always fp32. Sigmoid runs over the contiguous
   aligned alpha head before selecting its real column; the post-sigmoid ReLU
@@ -462,6 +472,11 @@ CIF fire positions become per-token `RequestOutput.timestamps`.
 
 Checkpoint bundles load host-side (`map_location="cpu"`) with the dtype cast
 **before** the device move — an 8.4B checkpoint double-books the GPU otherwise.
+After both, and before quantized layers are bound, the loader calls
+`BaseAsrModel.adapt_to_compute_dtype()` once. The default does nothing. A model
+whose activations exceed the dtype's range overrides it with a transformation
+that leaves its function unchanged (Paraformer, below). The change lives in
+memory only.
 
 Pre-norm residual streams use the waist's fused add+norm operations: Whisper,
 the Qwen2-Audio tower, Paraformer, and Nemotron reuse add+LayerNorm, while the

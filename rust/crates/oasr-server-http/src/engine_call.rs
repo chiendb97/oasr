@@ -127,8 +127,39 @@ pub async fn submit_offline_and_wait(
     };
 
     let elapsed = start.elapsed();
-    let elapsed_ms = elapsed.as_millis() as u64;
+    let (result, outcome) = conclude(ev, &rid, elapsed.as_millis() as u64);
+    metrics.finished(outcome, elapsed);
+    result
+}
+
+/// What a terminal engine event means to a unary caller, and how it is counted.
+///
+/// A `Final` whose `finish_reason` is `"error"` is a request the engine failed
+/// (`docs/engine.md` § Failure isolation): its text is whatever it had, usually
+/// nothing.  A unary caller has no other way to learn that -- `json`, `text`,
+/// `srt` and `vtt` carry no `finish_reason` -- so answering it as a transcript
+/// made a failure read as a silent recording.  It is a 500.
+fn conclude(
+    ev: Event,
+    rid: &str,
+    elapsed_ms: u64,
+) -> (Result<FinalTranscript, EngineFailure>, Outcome) {
     match ev {
+        Event::Final {
+            request_id,
+            finish_reason,
+            ..
+        } if finish_reason.as_deref() == Some("error") => {
+            warn!(rid = %request_id, elapsed_ms, "the engine failed the request");
+            (
+                Err(EngineFailure::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL",
+                    format!("the engine failed request {request_id}; the server log has the cause"),
+                )),
+                Outcome::Error,
+            )
+        }
         Event::Final {
             request_id,
             text,
@@ -146,21 +177,23 @@ pub async fn submit_offline_and_wait(
             // `segments`, and an endpoint reason has nothing to report against.
             speech_events: _,
             endpoint_reason: _,
-        } => Ok(FinalTranscript {
-            request_id,
-            text,
-            tokens,
-            scores,
-            nbest_texts,
-            end_time_s,
-            words,
-            confidence,
-            finish_reason,
-            segments,
-            no_speech_prob,
-            elapsed_ms,
-        })
-        .inspect(|_| metrics.finished(Outcome::Ok, elapsed)),
+        } => (
+            Ok(FinalTranscript {
+                request_id,
+                text,
+                tokens,
+                scores,
+                nbest_texts,
+                end_time_s,
+                words,
+                confidence,
+                finish_reason,
+                segments,
+                no_speech_prob,
+                elapsed_ms,
+            }),
+            Outcome::Ok,
+        ),
         Event::Error { code, message, .. } => {
             let (status, code_name) = error_from_event_code(code);
             // A shutdown-coded terminal is the engine draining out from under
@@ -172,7 +205,6 @@ pub async fn submit_offline_and_wait(
                 ErrorCode::Shutdown => Outcome::Cancelled,
                 _ => Outcome::Error,
             };
-            metrics.finished(kind, elapsed);
             warn!(
                 rid = %rid,
                 code = ?code,
@@ -181,16 +213,76 @@ pub async fn submit_offline_and_wait(
                 reason = %message,
                 "recognize error"
             );
-            Err(EngineFailure::new(status, code_name, message))
+            (Err(EngineFailure::new(status, code_name, message)), kind)
         }
         other => {
-            metrics.finished(Outcome::Error, elapsed);
             error!(rid = %rid, elapsed_ms, "unexpected non-terminal event for offline request: {other:?}");
-            Err(EngineFailure::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL",
-                "unexpected event type",
-            ))
+            (
+                Err(EngineFailure::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL",
+                    "unexpected event type",
+                )),
+                Outcome::Error,
+            )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn final_with(finish_reason: Option<&str>, text: &str) -> Event {
+        Event::Final {
+            request_id: "r1".into(),
+            text: text.into(),
+            tokens: vec![],
+            scores: None,
+            nbest_texts: None,
+            end_time_s: None,
+            words: None,
+            confidence: None,
+            finish_reason: finish_reason.map(str::to_owned),
+            speech_events: None,
+            segments: None,
+            no_speech_prob: None,
+            endpoint_reason: None,
+        }
+    }
+
+    /// The defect: a request the engine failed came back as a 200 with an empty
+    /// transcript, and was counted as a success.
+    #[test]
+    fn a_final_the_engine_failed_is_a_500_counted_as_an_error() {
+        let (result, outcome) = conclude(final_with(Some("error"), ""), "r1", 5);
+        let failure = result.expect_err("an engine failure must not read as a transcript");
+        assert_eq!(failure.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(failure.code, "INTERNAL");
+        assert!(failure.message.contains("r1"), "{}", failure.message);
+        assert!(matches!(outcome, Outcome::Error));
+    }
+
+    #[test]
+    fn other_finish_reasons_are_transcripts() {
+        for reason in [None, Some("stop"), Some("length")] {
+            let (result, outcome) = conclude(final_with(reason, "hello"), "r1", 5);
+            let t = result.expect("a finished transcript");
+            assert_eq!(t.text, "hello");
+            assert_eq!(t.finish_reason.as_deref(), reason);
+            assert!(matches!(outcome, Outcome::Ok));
+        }
+    }
+
+    #[test]
+    fn a_shutdown_error_counts_as_cancelled() {
+        let ev = Event::Error {
+            request_id: "r1".into(),
+            code: ErrorCode::Shutdown,
+            message: "draining".into(),
+        };
+        let (result, outcome) = conclude(ev, "r1", 5);
+        assert_eq!(result.unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(matches!(outcome, Outcome::Cancelled));
     }
 }

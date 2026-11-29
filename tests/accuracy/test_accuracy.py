@@ -151,6 +151,9 @@ def _unservable_here(spec) -> Optional[str]:
 def test_wer_has_not_regressed(spec, device, tmp_path_factory):
     """Measure the manifest and compare against the recorded rate."""
     assets.require(spec["asset"], REFERENCE["audio_asset"])
+    # A decoding graph is an asset of its own, gated like the checkpoint: run
+    # without it, a ``ctc_wfst`` row would otherwise measure prefix beam search.
+    fst_dir = assets.require(spec["fst_asset"]) if spec.get("fst_asset") else None
     reason = _unservable_here(spec)
     if reason is not None:
         pytest.skip(reason)
@@ -198,6 +201,12 @@ def test_wer_has_not_regressed(spec, device, tmp_path_factory):
         cfg_kwargs["decode_options"] = dict(spec["decode_options"])
     if spec.get("chunk_size"):
         cfg_kwargs["chunk_size"] = spec["chunk_size"]
+    # The CTC search implementation (``ctc_wfst``) and its graph, named by the
+    # entry so a row pins the decoder it recorded.
+    if spec.get("decoder_type"):
+        cfg_kwargs["decoder_type"] = spec["decoder_type"]
+    if fst_dir is not None:
+        cfg_kwargs["fst_path"] = str(Path(fst_dir) / spec.get("fst_name", "HLG.pt"))
     # Online quantization of a full-precision checkpoint.  Forwarded explicitly:
     # an unforwarded key would leave the row silently measuring fp16.
     if spec.get("quantization"):

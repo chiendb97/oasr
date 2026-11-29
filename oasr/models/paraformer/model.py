@@ -87,6 +87,23 @@ class ParaformerModel(BaseAsrModel):
             logger.warning("Paraformer model keys not filled: %s", missing[:8])
         return LoadReport.build(sd, missing, unexpected, dropped)
 
+    # -- dtype range ----------------------------------------------------------
+    #: The encoder residual stream's scale when computing in fp16: its fp32 peak
+    #: is ~5.5e5 (paraformer-zh, measured), so 2**-6 leaves ~8x headroom under
+    #: fp16's 65504 while pushing only ~0.5 % of the scaled weights subnormal.
+    FP16_RESIDUAL_SCALE: float = 2.0**-6
+
+    def adapt_to_compute_dtype(self) -> None:
+        """Bring the encoder's residual stream into fp16's range when computing in fp16.
+
+        bf16 and fp32 have the range already and are left untouched.  See
+        :meth:`SANMEncoder.scale_residual_stream` for why this is exact.
+        """
+        if self.compute_dtype != torch.float16 or getattr(self, "_residual_scaled", False):
+            return
+        self.encoder.scale_residual_stream(self.FP16_RESIDUAL_SCALE)
+        self._residual_scaled = True
+
     # -- quantization -------------------------------------------------------
     def quantization_layout(self) -> QuantLayout:
         """SANM encoder and NAR decoder; the CIF predictor and vocab head stay fp.
