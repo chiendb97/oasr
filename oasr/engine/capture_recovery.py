@@ -31,7 +31,11 @@ generator into capture mode and only ``capture_end`` takes it out, so every CUDA
 RNG call afterwards fails with ``Offset increment outside graph capture
 encountered unexpectedly`` -- in this engine ``torch.multinomial`` in
 :mod:`oasr.engine.generation.sampling`, i.e. one unrelated capture failure turns
-every sampled decode into an error, far from the edit.
+every sampled decode into an error, far from the edit.  This half depends on the
+torch build: 2.11 leaks it, while 2.12 takes the generator out of capture mode
+even when ``capture_end`` raises.  The allocator half still leaks on 2.12.  The
+reset stays while builds that leak are supported, and costs one small capture
+after a failure that already fell back to eager.
 
 The two need different remedies, and the overlap between them is partial --
 measured, because it decides whether either half may be dropped:

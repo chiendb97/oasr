@@ -642,7 +642,11 @@ class TestTheGraphPoolLeavesRoomForEager:
 
 
 def _abort_a_capture(device: torch.device, pool=None) -> None:
-    """Fail a capture the way a host read inside a forward does."""
+    """Fail a capture the way a host read inside a forward does.
+
+    Raises if the capture did *not* fail: every test built on this helper checks
+    what an abort leaves behind, and one that never aborted checks nothing.
+    """
     x = torch.ones(4, 4, device=device)
     graph = torch.cuda.CUDAGraph()
     try:
@@ -651,6 +655,8 @@ def _abort_a_capture(device: torch.device, pool=None) -> None:
             _ = int((x * 2).sum().item())
     except Exception:
         pass
+    else:
+        raise AssertionError(f"a host read no longer aborts a capture on torch {torch.__version__}")
     torch.cuda.synchronize(device)
 
 
@@ -737,24 +743,32 @@ class TestStrategyGraphRelease:
 
 
 @pytest.mark.cuda
-class TestTheHazardIsReal:
-    """Without a reset, an aborted capture breaks RNG for the whole process."""
+class TestTheGeneratorHalf:
+    """An aborted capture must not leave CUDA RNG broken for the process.
 
-    def test_an_aborted_capture_poisons_cuda_rng(self):
+    Whether it does depends on the torch build, so these tests assert the
+    contract on whichever build runs them, not the torch bug.  Torch 2.11 leaks:
+    ``capture_end`` raises on the invalidated capture before its generator
+    epilogue, the default generator stays in capture mode, and every later CUDA
+    RNG call fails.  Torch 2.12 does not leak this half, though it still leaks
+    the allocator half (:class:`TestTheAllocatorHalf`).  The GPU CI image pins
+    2.11 and the dev image runs 2.12, so ``restore_rng_after_failed_capture``
+    stays.  Once every supported build is >= 2.12, it and this class can go.
+    """
+
+    def test_rng_works_after_an_abort_and_the_reset(self):
         dev = torch.device("cuda")
         _abort_a_capture(dev)
-        assert not _cuda_rng_works(dev), (
-            "torch no longer leaks capture state on an aborted capture — "
-            "restore_rng_after_failed_capture and these tests can go"
-        )
         assert restore_rng_after_failed_capture(dev)
         assert _cuda_rng_works(dev)
 
     @pytest.mark.parametrize("fix", [torch.cuda.manual_seed, None])
-    def test_the_obvious_resets_do_not_clear_it(self, fix):
+    def test_the_obvious_resets_do_not_clear_a_leak(self, fix):
         """Why the recovery is a throwaway capture and not a seed call."""
         dev = torch.device("cuda")
         _abort_a_capture(dev)
+        if _cuda_rng_works(dev):
+            pytest.skip(f"torch {torch.__version__} does not leak the generator's capture state")
         gen = torch.cuda.default_generators[dev.index or 0]
         try:
             fix(0) if fix is not None else gen.set_state(gen.get_state())
@@ -762,6 +776,7 @@ class TestTheHazardIsReal:
             pass  # set_state itself asserts "not capturing" on some builds
         assert not _cuda_rng_works(dev)
         assert restore_rng_after_failed_capture(dev)
+        assert _cuda_rng_works(dev)
 
 
 @pytest.mark.cuda
