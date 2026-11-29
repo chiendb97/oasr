@@ -101,7 +101,7 @@ class ParaformerModel(BaseAsrModel):
         """
         if self.compute_dtype != torch.float16 or getattr(self, "_residual_scaled", False):
             return
-        self.encoder.scale_residual_stream(self.FP16_RESIDUAL_SCALE)
+        cast(SANMEncoder, self.encoder).scale_residual_stream(self.FP16_RESIDUAL_SCALE)
         self._residual_scaled = True
 
     # -- quantization -------------------------------------------------------
