@@ -1152,3 +1152,136 @@ class TestCrossAttentionPadding:
             a, _ = dec(memory, lens, embeds, toks)
             b, _ = dec(other, lens, embeds, toks)
         torch.testing.assert_close(a[:1], b[:1], atol=1e-5, rtol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# fp16 range: the encoder's residual stream
+# ---------------------------------------------------------------------------
+
+
+class TestFp16ResidualScale:
+    """fp16 Paraformer returned an empty transcript for every request.
+
+    paraformer-zh's encoder residual stream peaks near 5.5e5 in fp32, past
+    fp16's 65504: a late layer's sum overflowed, LayerNorm turned it into NaN,
+    the CIF predictor counted no tokens, and the request finished "successfully"
+    with no text.  The loader now scales the stream by a power of two in fp16
+    (``ParaformerModel.adapt_to_compute_dtype``), which LayerNorm divides out.
+    """
+
+    @staticmethod
+    def _tiny(seed=0):
+        from oasr.models.paraformer.config import ParaformerModelConfig
+        from oasr.models.paraformer.model import ParaformerModel
+
+        torch.manual_seed(seed)
+        cfg = ParaformerModelConfig(
+            vocab_size=64,
+            input_size=80,
+            encoder_output_size=32,
+            encoder_attention_heads=2,
+            encoder_linear_units=64,
+            encoder_num_blocks=3,
+            decoder_attention_heads=2,
+            decoder_linear_units=64,
+            decoder_num_blocks=1,
+            decoder_att_layer_num=1,
+            predictor_idim=32,
+        )
+        model = ParaformerModel(cfg).eval()
+        with torch.no_grad():  # non-trivial biases, so a missed bias shows up
+            for p in model.parameters():
+                p.add_(torch.randn_like(p) * 0.05)
+        return model
+
+    def test_scaling_the_stream_leaves_the_encoder_output_unchanged(self, monkeypatch):
+        import oasr.layers.norm as norm
+
+        model = self._tiny()
+        xs = torch.randn(2, 9, 80)
+        lens = torch.tensor([9, 6])
+        peaks = []
+        real = norm.LayerNorm.forward_add_residual
+
+        def spy(self, x, residual, alpha=1.0):
+            out = real(self, x, residual, alpha)
+            peaks.append(out[1].abs().max().item())
+            return out
+
+        monkeypatch.setattr(norm.LayerNorm, "forward_add_residual", spy)
+        with torch.no_grad():
+            before, _ = model.encoder(xs, lens)
+            base = list(peaks)
+            peaks.clear()
+            model.encoder.scale_residual_stream(2.0**-6)
+            after, _ = model.encoder(xs, lens)
+        torch.testing.assert_close(after, before, atol=1e-5, rtol=1e-5)
+        # The stream really is 64x smaller at every add -- not just the output.
+        for b, a in zip(base, peaks, strict=True):
+            assert a == pytest.approx(b * 2.0**-6, rel=1e-4)
+
+    def test_only_v_and_the_branch_outputs_are_scaled(self):
+        model = self._tiny()
+        layer = model.encoder.encoders[0]
+        attn = layer.self_attn
+        d = attn.h * attn.d_k
+        qkv_w = attn.linear_q_k_v.weight.detach().clone()
+        out_w = attn.linear_out.weight.detach().clone()
+        w2 = layer.feed_forward.w_2.weight.detach().clone()
+        model.encoder.scale_residual_stream(0.5)
+        torch.testing.assert_close(attn.linear_q_k_v.weight[: 2 * d], qkv_w[: 2 * d])  # q, k
+        torch.testing.assert_close(attn.linear_q_k_v.weight[2 * d :], qkv_w[2 * d :] * 0.5)
+        torch.testing.assert_close(attn.linear_out.weight, out_w)  # its input is scaled already
+        torch.testing.assert_close(layer.feed_forward.w_2.weight, w2 * 0.5)
+
+    def test_applies_only_in_fp16_and_only_once(self):
+        for dtype, scaled in ((torch.float16, True), (torch.bfloat16, False)):
+            model = self._tiny().to(dtype)
+            v = model.encoder.encoders[0].self_attn.linear_q_k_v.weight
+            d = v.shape[0] // 3
+            before = v[2 * d :].detach().clone()
+            model.adapt_to_compute_dtype()
+            model.adapt_to_compute_dtype()  # a second call must not scale again
+            factor = model.FP16_RESIDUAL_SCALE if scaled else 1.0
+            torch.testing.assert_close(v[2 * d :], before * factor, atol=0, rtol=0)
+
+    def test_a_quantized_layer_takes_the_scale_in_its_dequant_scale(self):
+        from oasr.models.paraformer.encoder import _scale_output_rows
+
+        layer = torch.nn.Module()
+        layer.quant_method = object()
+        layer.weight = torch.randint(-127, 127, (6, 4), dtype=torch.int8)
+        layer.weight_scale = torch.ones(6)
+        layer.bias = torch.ones(6)
+        stored = layer.weight.clone()
+        _scale_output_rows(layer, slice(4, 6), 0.25)
+        assert torch.equal(layer.weight, stored), "int8 storage must not be touched"
+        assert layer.weight_scale.tolist() == [1, 1, 1, 1, 0.25, 0.25]
+        assert layer.bias.tolist() == [1, 1, 1, 1, 0.25, 0.25]
+
+        del layer.weight_scale
+        with pytest.raises(NotImplementedError):
+            _scale_output_rows(layer, slice(None), 0.25)
+
+    @pytest.mark.slow
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="engine requires CUDA")
+    @needs_ckpt
+    @needs_ref
+    def test_fp16_engine_matches_the_funasr_reference(self):
+        import torchaudio
+
+        from oasr.engine import ASREngine, EngineConfig
+
+        ref = torch.load(REF_PT, map_location="cpu", weights_only=False)
+        wav = torchaudio.load(os.path.join(PARA_CKPT, "example", "asr_example.wav"))[0].squeeze(0)
+        eng = ASREngine(
+            EngineConfig(
+                ckpt_dir=PARA_CKPT, service_mode="offline", dtype=torch.float16, max_batch_size=4
+            )
+        )
+        try:
+            out = eng.transcribe_outputs([wav], streaming=False)[0]
+        finally:
+            eng.shutdown()
+        assert out.finish_reason != "error"
+        assert out.text == ref["result"][0]["text"]

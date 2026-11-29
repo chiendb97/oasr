@@ -326,7 +326,7 @@ prepare_offline                    prepare_streaming
 | `ckpt_dir` | `""` | A directory in any supported checkpoint format, or a Hugging Face Hub repo id. See [checkpoints.md](checkpoints.md). |
 | `checkpoint_name` | converter default | Filename inside `ckpt_dir`. |
 | `device` | `"cuda"` | Target device. |
-| `dtype` | `torch.float16` | Model + cache precision. |
+| `dtype` | `torch.bfloat16` | Model + cache precision. |
 | `quantization` | `None` | Online quantization of the model's GEMM layers: a scheme name (`"int8_w8a8"`) or `{"scheme": ..., "ignore": "glob,...", "module_types": "linear,pointwise_conv", "kv_cache": ...}` (`QuantizationConfig`; `module_types` picks the layer kinds, and a convolution kind needs `oasr quantize`). `None` follows the checkpoint — one written by `oasr quantize` is served quantized with no flag; naming one of its schemes is a no-op, and another scheme, `ignore` or `module_types` raises (they select layers for *online* quantization, so they also need a `scheme`). `kv_cache="fp8_e4m3"` stores an AR decoder's KV cache in fp8 with per-(token, head) scales, independently of `scheme` ([cache_manager.md §10.6](cache_manager.md#106-fp8-kv-for-the-ar-decoders)). See [quantization.md](quantization.md). |
 | `audio_scale` | `32768.0` | Multiplied into the float waveform. **Per framework** — adopted from `FeatureSpec.audio_scale` unless set explicitly. See [features.md](features.md). |
 | `service_mode` | `"streaming"` | Pins the engine to `"streaming"` or `"offline"` for its whole lifecycle; mismatched requests are rejected at admission. `"offline"` builds no streaming backend and no paged pool. |
@@ -629,9 +629,21 @@ engine = ASREngine(EngineConfig(
 
 `ASREngine` is thread-safe. Every public entry — `add_request`,
 `add_streaming_request`, `feed_chunk`, `abort_request`, `step`, `run`,
-`num_running` / `num_waiting`, and `transcribe` (which composes them) — acquires a
-process-wide **re-entrant** `threading.RLock` (`run()` re-enters to call `step()`).
+`num_running` / `num_waiting`, and `transcribe` (which composes them) — acquires
+the engine's **re-entrant** lock (`run()` re-enters to call `step()`).
 Uncontended cost is negligible next to GPU work.
+
+That lock is a `CudaWorkLock`: holding it also holds the *shared* side of the
+process-wide capture guard (`oasr/utils/capture_guard.py`), whose *exclusive*
+side every CUDA-graph capture takes. Torch captures in global mode, where an
+allocation, a pinned-memory request or a sync from any other thread fails and
+invalidates the capture. The guard therefore keeps every capture apart from
+every other thread's CUDA work: another engine's steps, its weight loading, the
+offline VAD detector's batches (`cuda_work()`), and `new_audio_buffer` from a
+decoding thread. Shared holders still overlap each other. A capture that starts
+inside a step upgrades in place. A waiting capture holds back new shared
+holders, so busy workers cannot starve it. New CUDA work on a new thread must
+hold `cuda_work()`.
 
 It guards two pieces of mutable state:
 

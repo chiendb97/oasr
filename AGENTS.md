@@ -385,6 +385,13 @@ extension cookbook for each axis.
   return and its address handed to the next allocation, so the replay reads garbage — a
   device-side assert if lucky, wrong tokens if not. Keep every captured input on the captured
   record (`greedy_graph._Captured`).
+- **CUDA work on a thread that holds neither the engine lock nor `cuda_work()`.** Torch
+  captures in global mode: while any capture is open, another thread's allocation, pinned
+  buffer or sync fails *and* invalidates the capture. `oasr.utils.capture_guard` is the
+  readers-writer lock that keeps them apart. Captures take it exclusively. The engine's
+  lock (`CudaWorkLock`), `new_audio_buffer` and the VAD thread take it shared. A new thread,
+  or a new entry point outside the engine lock, that issues CUDA work must hold
+  `cuda_work()`. Without it, `--engine-workers 2` failed hundreds of requests and segfaulted.
 - **Warming each capture up on a fresh `torch.cuda.Stream()`.** cuBLAS keeps a workspace per
   stream it has run on and `torch.cuda.Stream()` hands out up to 32 pooled streams, so a
   capture cache doing this strands tens of MiB per captured shape for the life of the process

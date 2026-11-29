@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
@@ -16,6 +15,7 @@ import torch
 
 from oasr.jit.core import require_device_family
 from oasr.models import PretrainedModel, load_pretrained
+from oasr.utils.capture_guard import CudaWorkLock, cuda_work
 from oasr.utils.nvtx import nvtx_pop, nvtx_push
 from oasr.vad import VadConfig
 
@@ -145,12 +145,20 @@ class ASREngine:
     _vad_worker: Optional[AdmissionPrep] = None
 
     def __init__(self, config: EngineConfig) -> None:
+        # Loading weights and pre-warming graphs is CUDA work, and another
+        # engine in the process may be capturing meanwhile (capture_guard).
+        with cuda_work():
+            self._construct(config)
+
+    def _construct(self, config: EngineConfig) -> None:
         # Engine-wide re-entrant lock guarding scheduler queues and per-request
         # audio mutations. Held by every public entry (add_*, feed_chunk,
-        # abort_request, step, run, num_*). RLock — so run() can call step()
-        # without deadlock. Uncontended cost is ~50 ns; invisible next to GPU
-        # work. Single-thread callers (the default) are unaffected.
-        self._lock = threading.RLock()
+        # abort_request, step, run, num_*). Re-entrant — so run() can call
+        # step() without deadlock. Holding it also holds the process's
+        # cuda_work() guard, so no other thread's CUDA-graph capture -- another
+        # engine worker's included -- can be open while an entry point runs.
+        # Uncontended cost is a few microseconds; invisible next to GPU work.
+        self._lock = CudaWorkLock()
 
         self._config = config
         device_str = config.device
@@ -1541,8 +1549,12 @@ class ASREngine:
         ``EngineConfig.max_pinned_audio_seconds``.  That path is the older one
         and still correct, so a caller can treat this as a hint.  See
         :meth:`oasr.engine.input_processor.InputProcessor.new_audio_buffer`.
+
+        Not under the engine lock -- it is asked from whichever thread decodes
+        the audio -- but page-locking is CUDA work, so it holds ``cuda_work()``.
         """
-        return self._input_processor.new_audio_buffer(int(num_samples))
+        with cuda_work():
+            return self._input_processor.new_audio_buffer(int(num_samples))
 
     def add_requests_batch(self, specs: List[Dict]) -> List[str]:
         """Bulk admission — single Python entry for many requests.
@@ -1762,9 +1774,19 @@ class ASREngine:
         the garbage collector never will.  Measured: 3.24 GiB stranded per
         offline Nemotron engine before this released the pools.
         """
+        # The threads first, outside the guard: they may be waiting for it.
         for held in (self._vad_worker, self._prep):
             if held is not None:
                 held.stop()
+        # Freeing pools and resetting graphs is CUDA work another engine's
+        # capture must not see.
+        with cuda_work():
+            self._release_resources()
+        if getattr(self, "_gc_frozen", False):
+            self._gc_frozen = False
+            gc_freeze.release()
+
+    def _release_resources(self) -> None:
         try:
             self._executor.shutdown()
         except Exception:  # pragma: no cover - defensive; shutdown must not raise
@@ -1781,9 +1803,6 @@ class ASREngine:
             self._output_processor.strategy.shutdown()
         except Exception:  # pragma: no cover - defensive
             logger.exception("decode strategy shutdown failed")
-        if getattr(self, "_gc_frozen", False):
-            self._gc_frozen = False
-            gc_freeze.release()
 
     def _recover_capture_state(self) -> None:
         """Best-effort undo of an aborted capture; never raises."""
@@ -2406,7 +2425,8 @@ class ASREngine:
         taken a few times a second than a few thousand.
         """
         self._executor.record_gauges(self._metrics)
-        self._metrics.observe_gpu()
+        with cuda_work():  # observe_gpu asks the driver for free memory
+            self._metrics.observe_gpu()
         return self._metrics.snapshot()
 
     def run(self) -> List[RequestOutput]:

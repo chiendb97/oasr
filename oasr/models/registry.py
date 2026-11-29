@@ -561,6 +561,9 @@ def materialize_model(
         model = model.to(dtype=dtype)
     model = model.to(device=device)
     model.eval()
+    # Before binding: an adaptation may rescale a quantized layer's dequant
+    # scales, which binding can fold into what the kernels read.
+    model.adapt_to_compute_dtype()
     if spec is not None:
         from oasr.quantization.apply import bind_quantization
 

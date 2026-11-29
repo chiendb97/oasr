@@ -26,13 +26,14 @@ class DecoderConfig:
         blank: CTC blank token id (default 0).
         beam_size: First-pass token beam size for prefix beam search.
         second_beam_size: Second-pass hypothesis beam size for prefix beam search.
-        wfst_beam: Beam width for WFST decoding (only used when search_type="wfst").
-        wfst_lattice_beam: Lattice beam for WFST decoding.
-        wfst_max_active: Maximum active states per frame in WFST decoding.
-        wfst_min_active: Minimum active states per frame in WFST decoding.
-        wfst_acoustic_scale: Scale applied to log-probs in WFST decoding.
+        wfst_search_beam: Search beam for WFST decoding (only used when search_type="wfst").
+        wfst_output_beam: Output (lattice) beam for WFST decoding.
+        wfst_max_active_states: Maximum active states per frame in WFST decoding.
+        wfst_min_active_states: Minimum active states per frame in WFST decoding.
         wfst_nbest: Number of N-best paths to extract in WFST decoding.
-        wfst_blank_skip_thresh: Skip frames where P(blank) > threshold in WFST decoding.
+        wfst_blank_skip_thresh: Skip frames where P(blank) > threshold in WFST decoding
+            (``>= 1.0`` disables it).  The graph's LM weight is applied as built: there
+            is no acoustic / LM scale knob.
         context_phrases: Optional list of phrase token-ID sequences for boosting.
             Each phrase is a list of integer token IDs.
         context_score: Per-token bonus applied for each matched phrase token.

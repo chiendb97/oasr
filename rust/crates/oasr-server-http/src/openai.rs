@@ -180,7 +180,9 @@ struct AudioForm {
 ///
 /// Unknown fields are ignored: OpenAI's clients send a moving set of them, and
 /// a 400 on a field that does not change the transcript would break callers for
-/// no benefit.  Fields that *would* change the answer are all named here.
+/// no benefit.  Fields that *would* change the answer are all named here, and so
+/// is `include[]`, which asks for response fields this server cannot produce: a
+/// caller that sent it will look for them, so it is refused rather than dropped.
 async fn read_form(mut form: Multipart) -> Result<AudioForm, Response> {
     let mut out = AudioForm {
         file: Bytes::new(),
@@ -230,6 +232,21 @@ async fn read_form(mut form: Multipart) -> Result<AudioForm, Response> {
                     out.chunking_strategy = Some(v.trim().to_string());
                 }
             }
+            "include" | "include[]" => {
+                let value = field.text().await.map_err(|e| {
+                    invalid_request(Some("include"), format!("could not read field: {e}"))
+                })?;
+                let value = value.trim();
+                if !value.is_empty() {
+                    return Err(invalid_request(
+                        Some("include"),
+                        format!(
+                            "include[]={value:?} is not supported: this server returns no \
+                             token log-probabilities or other optional response fields"
+                        ),
+                    ));
+                }
+            }
             "model" | "language" | "prompt" | "response_format" | "temperature" | "stream" => {
                 let value = match field.text().await {
                     Ok(v) => v,
@@ -267,8 +284,8 @@ async fn read_form(mut form: Multipart) -> Result<AudioForm, Response> {
                     _ => unreachable!("outer match limits the names"),
                 }
             }
-            // Everything else (`include[]`, …) is read and
-            // dropped so the body is fully consumed.
+            // Everything else is read and dropped so the body is fully
+            // consumed.
             _ => {
                 let _ = field.bytes().await;
             }
@@ -802,9 +819,9 @@ async fn stream_transcription(
                     emitted = text;
                     yield Ok(SseEvent::default().data(payload.to_string()));
                 }
-                Event::Final { text, .. } => {
+                Event::Final { request_id, text, finish_reason, .. } => {
                     handle.finish();
-                    let payload = json!({"type": "transcript.text.done", "text": text});
+                    let payload = sse_final_payload(&request_id, text, finish_reason.as_deref());
                     yield Ok(SseEvent::default().data(payload.to_string()));
                     break;
                 }
@@ -827,9 +844,46 @@ async fn stream_transcription(
     Sse::new(stream).into_response()
 }
 
+/// The SSE event that ends a streamed transcription.
+///
+/// A final the engine failed (`finish_reason == "error"`) is the stream's
+/// `error` event, the one an engine error already produces: as a
+/// `transcript.text.done` with no text it read as a silent recording.
+fn sse_final_payload(
+    request_id: &str,
+    text: String,
+    finish_reason: Option<&str>,
+) -> serde_json::Value {
+    if finish_reason == Some("error") {
+        json!({
+            "type": "error",
+            "error": {
+                "message": format!(
+                    "the engine failed request {request_id}; the server log has the cause"
+                ),
+                "type": "Internal",
+            },
+        })
+    } else {
+        json!({"type": "transcript.text.done", "text": text})
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_streamed_final_the_engine_failed_is_an_error_event() {
+        let v = sse_final_payload("r7", String::new(), Some("error"));
+        assert_eq!(v["type"], "error");
+        assert!(v["error"]["message"].as_str().unwrap().contains("r7"));
+        for reason in [None, Some("stop"), Some("length")] {
+            let v = sse_final_payload("r7", "hi".into(), reason);
+            assert_eq!(v["type"], "transcript.text.done", "{reason:?}");
+            assert_eq!(v["text"], "hi");
+        }
+    }
 
     #[test]
     fn response_formats_parse_and_reject() {

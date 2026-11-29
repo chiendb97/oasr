@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
-from oasr.utils.capture_guard import capture_guard
+from oasr.utils.capture_guard import cuda_work
 from oasr.vad import (
     SPEECH_STARTED,
     EndpointDecision,
@@ -149,8 +149,8 @@ class OfflineVadSegmenter:
                 # Possibly off the step thread, so never inside a graph capture:
                 # the step thread's captures run in global mode, where this
                 # call's allocations and read-back would fail and take the
-                # capture down with them.
-                with capture_guard(), torch.cuda.stream(self._stream):
+                # capture down with them.  Shared, so it still overlaps steps.
+                with cuda_work(), torch.cuda.stream(self._stream):
                     rows = self._detector.detect_many(batch)
         for i, row in zip(group, rows):
             out[i] = row

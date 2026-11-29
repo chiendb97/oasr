@@ -117,6 +117,33 @@ Per step, per lane (see `cpu_reference.cc` for the executable spec):
   (final-window `min_active`, final-step beam) inert until the caller ends
   the stream.
 
+### 3.1 Accuracy: what a WER gap means
+
+With the WeNet U2++ checkpoint and the HLG built from its `lang_bpe`, `ctc_wfst`
+scores *above* CTC prefix beam search. On 600 LibriSpeech dev-clean utterances
+it measured 4.08 % against 3.55 %, deletion-heavy (103 deletions against 51).
+That gap is the **graph's**, not the search's:
+
+- k2's `intersect_dense_pruned`, given the same `HLG.pt`, the same log-probs and
+  the same beams, finds the identical best path. On those 600 utterances the
+  error counts match exactly (blank-skip off on both sides: 4.04 %,
+  356 S / 96 D / 35 I). `tests/decoders/test_wfst_k2_reference.py` pins this per
+  utterance.
+- The HLG is a closed-vocabulary word graph. 1.17 % of dev-clean's reference
+  words are outside its `words.txt`, which CTC can still spell from BPE pieces.
+  On the 481 utterances with no out-of-vocabulary word, the WFST is within 0.12
+  of CTC (2.79 vs 2.67 %). On the 119 with one, it is 7.52 against 5.88 %.
+- The graph's LM weight is applied as built, and nothing scales it at decode
+  time. The remaining deletion bias on in-vocabulary audio is that weight.
+- Neither knob that *is* here explains it. Search beam 20 → 30, or blank-skip
+  off, moves dev-clean by at most 0.04.
+
+So a WFST helps where its vocabulary and LM match the audio, typically a graph
+built from the target domain's text, and costs accuracy where they do not. The
+`conformer_wfst` row of `ci/wer-reference.json` gates this decoder on the
+LJSpeech manifest (5.85 % against the CTC row's 4.08 %, with LJSpeech's text
+further from the LM).
+
 ## 4. Graph Image
 
 Graphs load from a binary `hlg.img` (mmap-friendly, versioned):
@@ -682,6 +709,13 @@ nsys profile --cuda-graph-trace=node -t cuda python benchmarks/decoders/wfst.py 
   GPU batches through the in-tree JIT decoder and the standalone project's
   `_wfst.so`; asserts every lane's words, score and overflow match. Any
   kernel change must keep this at 0 mismatches (score ties excepted, §3).
+- `tests/decoders/test_wfst_k2_reference.py` — the GPU search against k2 itself
+  on a real model and graph (`CKPT_DIR`, `LANG_DIR`, `WAV_DIR`, and `k2`
+  importable): the log-probs the engine hands the decoder, decoded by both over
+  the same `HLG.pt`, must give identical word ids per utterance. A search beam
+  narrowed to 2 fails it.
+- `tests/accuracy/test_accuracy.py` row `conformer_wfst` — end-to-end WER of
+  `decoder_type="ctc_wfst"` (§3.1).
 - `csrc/tests/wfst/cpu_reference.cc` — the executable k2-semantics spec
   (offline + online beam modes), reachable from Python via `wfst_cpu_decode`
   in the test-only `gen_wfst_cpu_reference_module` (kept out of the production

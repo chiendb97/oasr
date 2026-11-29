@@ -765,6 +765,18 @@ class BaseAsrModel(nn.Module, ABC):
         """The dtype the model computes in (not its quantized storage dtype)."""
         return first_compute_parameter(self).dtype
 
+    def adapt_to_compute_dtype(self) -> None:
+        """Adjust this instance to the dtype it was just cast to.
+
+        Called once by the loader (:func:`oasr.models.registry.materialize_model`)
+        after the dtype cast and before quantized layers are bound.  The default
+        does nothing.  An architecture whose activations exceed a dtype's range
+        overrides it with a transformation that leaves its function unchanged --
+        Paraformer scales its encoder's residual stream into fp16's range.  The
+        change is in memory only: a checkpoint is never exported from an fp16
+        instance, so it is never persisted.
+        """
+
     def quantization_layout(self) -> "QuantLayout":
         """What this architecture's structure allows a quantizer to do.
 

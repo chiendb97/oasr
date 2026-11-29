@@ -194,6 +194,7 @@ print(client.audio.transcriptions.create(model="whisper-1", file=open("a.mp3", "
 | `temperature` | `0` (default) is greedy; `> 0` samples (AR families). |
 | `timestamp_granularities[]` | `segment` and `word`. `word` fills a `words` array; needs `response_format=verbose_json`. |
 | `stream` | `true` streams the transcript as SSE (`json` / `text` formats only). |
+| `include[]` | **Rejected** (400, `param: "include"`) for any value: no decode family returns token log-probabilities or other optional fields, and a caller that asked would look for them. An empty value is ignored. |
 
 **Word timestamps.** `timestamp_granularities[]=word` with
 `response_format=verbose_json` returns a `words` array:
@@ -519,7 +520,17 @@ Error responses use the canonical Google error envelope:
 | 501 | `UNIMPLEMENTED` | unsupported encoding |
 | 503 | `RESOURCE_EXHAUSTED` | over-capacity, retry with backoff |
 | 503 | `UNAVAILABLE` | dispatcher shutting down or engine lost |
-| 500 | `INTERNAL` | otherwise |
+| 500 | `INTERNAL` | the engine failed the request (`finish_reason="error"`, see [engine.md § Failure isolation](engine.md#failure-isolation)), or otherwise |
+
+**A request the engine failed is a 500, not an empty transcript.** The engine
+answers a failed request with a terminal output whose `finish_reason` is
+`"error"` and whose text is whatever it had, usually nothing. The unary routes
+(this one, `/v1/audio/transcriptions` and `/translations`) and gRPC `Recognize`
+(`INTERNAL`) turn that into an error status. They used to return it as a 200
+with an empty transcript and count it as a success. A streamed transcription
+(`stream=true`) ends with its `error` event instead of `transcript.text.done`.
+The realtime WebSocket and gRPC `StreamingRecognize` keep the reason in-band,
+in their final's `finish_reason`.
 
 **Rejections are per-request.** Decoding options are range-checked at the mapping
 layer (`oasr_wire::DecodingParams::validated`, shared by HTTP and gRPC) and the
@@ -549,7 +560,7 @@ mode.
       "info": {
         "ckpt_dir": "/path/to/ckpt",
         "device": "cuda",
-        "dtype": "torch.float16",
+        "dtype": "torch.bfloat16",
         "chunk_size": 16,
         "max_batch_size": 64,
         "decoder_type": "ctc_cuda",
@@ -604,8 +615,10 @@ A family that cannot align rejects the request; see
 language token on families that have one (Whisper), reduced from BCP-47 to its
 primary subtag (`en-US` → `en`). A family with no language control rejects a set
 value rather than transcribing in the checkpoint's own language while the client
-believes otherwise. `model`, `audio_channel_count`, `single_utterance` and
-`speech_event_type` remain accepted and ignored.
+believes otherwise. `model` and `audio_channel_count` remain accepted and
+ignored. `single_utterance` is honoured on a server started with `--vad-mode`
+(see [Voice activity](#voice-activity)) and rejected with `INVALID_ARGUMENT`
+on one without it, as is `enable_voice_activity_events`.
 
 `StreamingRecognize` requires a **headerless PCM** encoding, for the same reason
 the realtime WebSocket does. Previously `encoding=WAV` on a stream silently
@@ -771,7 +784,14 @@ that device — and serves the configured ports by routing to them.
 `--engine-workers` is not a substitute.  Its workers are full engines on the
 first visible GPU and share the process's GIL.  Inside one process, a request
 goes to the least-loaded worker and stays there, because its handle carries that
-worker's command sender.
+worker's command sender.  Workers' steps overlap, but a CUDA-graph capture does
+not overlap anything: torch captures in global mode, where another thread's
+allocation or sync fails and takes the capture with it, so a capture waits for
+the other workers' current steps and holds their next ones until it closes
+(`oasr.utils.capture_guard`).  Captures happen at start-up and on first-seen
+shapes, so this costs tens of milliseconds, rarely.  Without it, offline
+workers failed each other's requests by the hundred and crashed the process on
+exit.
 
 **Without the launcher.** One process per GPU behind a balancer you already
 run still works.  It is also the shape for a fleet that spans hosts:
@@ -1301,6 +1321,9 @@ or is abandoned while the command channel is full, leaves nothing behind either.
   proto at all rather than present and always zero.
 - TLS termination — assume a reverse proxy handles it.
 - `LongRunningRecognize` (Google STT v1 LRO) — not implemented.
-- `RecognitionConfig.model`, `audio_channel_count`, and
-  `StreamingRecognitionConfig.single_utterance` — accepted, ignored.
-  (`language_code` is now honored where the decode family can act on it.)
+- `RecognitionAudio.uri` — `UNIMPLEMENTED`; send the bytes in `audio.content`.
+  The server does not fetch audio on a client's behalf, so a request cannot
+  make it open a URL or a storage path.
+- `RecognitionConfig.model` and `audio_channel_count` — accepted, ignored.
+  (`language_code` is honored where the decode family can act on it, and
+  `single_utterance` where the server runs a VAD.)

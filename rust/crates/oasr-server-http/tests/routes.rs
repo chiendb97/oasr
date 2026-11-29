@@ -406,6 +406,55 @@ async fn enable_word_time_offsets_reaches_the_engine() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
 }
 
+/// `include[]` asks for response fields -- OpenAI's `logprobs` -- this server
+/// never produces.  A caller that sent it will look for them, so it is refused
+/// rather than read and dropped.
+#[tokio::test]
+async fn include_is_refused_rather_than_dropped() {
+    let audio = wav(1_600);
+    for name in ["include[]", "include"] {
+        let (status, body) = send(
+            router(ServiceMode::Offline, &[]),
+            upload(
+                "/v1/audio/transcriptions",
+                &[(name, "logprobs")],
+                Some(("a.wav", "audio/wav", &audio)),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
+        let v = json(&body);
+        assert_eq!(v["error"]["param"], "include");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("logprobs"),
+            "{body}"
+        );
+    }
+}
+
+/// An empty `include[]` asks for nothing, so it is no reason to refuse.
+#[tokio::test]
+async fn an_empty_include_is_not_a_request_for_anything() {
+    let audio = wav(16_000);
+    let (status, body) = send(
+        router(ServiceMode::Offline, &[]),
+        upload(
+            "/v1/audio/transcriptions",
+            &[("include[]", "")],
+            Some(("speech.wav", "audio/wav", &audio)),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "parsed and decoded; only the engine leg should fail: {body}"
+    );
+}
+
 #[tokio::test]
 async fn an_unknown_response_format_is_rejected() {
     let audio = wav(1_600);
