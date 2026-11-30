@@ -473,6 +473,7 @@ class JitSpec:
         name in the module's build directory, not the cached ``.so``.  The
         generated sources are written there too, beside the library they make.
         """
+        env.require_sources(f"module {self.name!r}")
         require_known_cuda_arch(f"module {self.name!r}")
         output = Path(lib_path)
         build_dir = output.parent

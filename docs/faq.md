@@ -93,10 +93,23 @@ batched dynamically. An engine runs in one mode for its lifetime
 ## Which GPUs does OASR support?
 
 NVIDIA GPUs of compute capability 7.5 or newer: Turing (SM75) through
-Blackwell (SM100 and SM120), with fp16, bf16 and fp32 paths. CUDA kernels are
-compiled for the GPU on first use, so no per-GPU build step is needed. For
-quantized inference, int8 W8A8 has CUTLASS kernels on SM80 and newer, and fp8
-W8A8 on SM89 and newer (Ada, Hopper, Blackwell). See
+Blackwell (SM100 and SM120), with fp16, bf16 and fp32 paths, on a driver that
+supports CUDA 13 (R580 or newer). CUDA kernels are compiled for the GPU on
+first use, so no per-GPU build step is needed. Which operations have a fused
+kernel differs by generation:
+
+| GPU | SM | Fused attention | int8 W8A8 | fp8 W8A8 | Shipped tuning tables |
+|---|---|---|---|---|---|
+| Turing: T4, RTX 20 | 75 | no, PyTorch SDPA | PyTorch reference | no | no |
+| Ampere: A100, A10, RTX 30 | 80, 86 | yes | CUTLASS | no fp8 tensor cores | no |
+| Ada: L4, L40S, RTX 40 | 89 | yes | CUTLASS | CUTLASS | no |
+| Hopper: H100, H200 | 90 | no, PyTorch SDPA | native Hopper kernel | native Hopper kernel | no |
+| Blackwell: B200, GB200, B300 | 100, 103 | no, PyTorch SDPA | CUTLASS (native on B200) | native Blackwell kernel | no |
+| Blackwell: RTX 50, RTX PRO 6000 | 120 | yes | CUTLASS | CUTLASS | yes |
+
+Without fused attention, masked attention runs through PyTorch SDPA with the
+mask materialized: correct, but slower on long inputs. Without tuning tables,
+kernels are chosen by heuristic rather than by measurement on that GPU. See
 [kernels.md](kernels.md) and [quantization.md](quantization.md#gpu-support).
 
 ## Does OASR run on CPU, Apple Silicon or AMD GPUs?
@@ -108,7 +121,19 @@ or tuned to serve from a CPU. For CPU, mobile or edge deployment, see
 
 ## How do I install OASR?
 
-From source, with the `cutlass` submodule:
+From PyPI, on Linux x86_64 with Python 3.10 to 3.13:
+
+```bash
+pip install "oasr-server[all]"
+```
+
+This installs PyTorch 2.12 as a dependency. The CUDA kernels are compiled for
+your GPU the first time each one is used, so the machine also needs a CUDA 13
+toolkit (`nvcc`) and a C++ compiler. The first request to each kernel family
+takes from seconds to a few minutes; later ones load it from
+`~/.cache/oasr/jit`.
+
+For development, install from source with the `cutlass` submodule:
 
 ```bash
 git clone https://github.com/chiendb97/oasr.git && cd oasr
@@ -118,9 +143,8 @@ pip install -e ".[all]"
 
 The package is named `oasr-server` and imports as `oasr`. The `oasr` package on
 PyPI is an unrelated project: `pip install oasr` does not install this engine,
-and it replaces the `oasr` command. The CUDA kernels are compiled on first use, and the
-Rust server is built during `pip install`. See the
-[README](../README.md#install) for the optional extras and a Docker image.
+and it replaces the `oasr` command. See the [README](../README.md#install) for
+the optional extras and a Docker image.
 
 ## Do I need to export my model to ONNX or TensorRT?
 

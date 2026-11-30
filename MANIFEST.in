@@ -1,0 +1,26 @@
+# What `python -m build --sdist` ships beyond the Python package: everything a
+# wheel build from the sdist alone needs -- CMake for oasr._C, the Rust
+# workspace for oasr._core, the kernel sources setup.py bundles into the
+# package -- and the notices.  pyproject.toml's license-files, the package's
+# .py files and its package-data are added by setuptools itself.
+
+include CMakeLists.txt
+include README.md CHANGELOG.md CITATION.cff
+
+# Kernel sources: compiled by the JIT at run time (setup.py's KERNEL_SOURCES).
+graft csrc
+graft include
+
+# CUTLASS: its two include roots and its license, not the 1.9 GB submodule.
+graft 3rdparty/cutlass/include
+graft 3rdparty/cutlass/tools/util/include
+include 3rdparty/cutlass/LICENSE.txt
+
+# The Rust workspace: oasr-core depends on its sibling crates, and
+# oasr-server-grpc's build.rs compiles rust/proto.
+include rust/Cargo.toml rust/Cargo.lock rust/rust-toolchain.toml rust/README.md
+graft rust/crates
+graft rust/proto
+prune rust/target
+
+global-exclude __pycache__ *.py[cod] *.so *.o *.a .DS_Store

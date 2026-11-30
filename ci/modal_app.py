@@ -266,6 +266,8 @@ image = (
         "apache-tvm-ffi==0.1.10",
         "jinja2>=3.0",
         "PyYAML>=5.4",
+        "filelock>=3.0",
+        "packaging>=21.0",
         "safetensors",
         "huggingface_hub",
         "sentencepiece",
@@ -287,7 +289,7 @@ image = (
     # find its cmake prefix, which an isolated build env cannot do.  Keep this
     # list in step with pyproject.toml.
     .pip_install(
-        "setuptools>=61.0",
+        "setuptools>=77.0",
         "wheel",
         "cmake>=3.18",
         "pybind11>=2.10",
@@ -338,7 +340,10 @@ image = (
         # 13 removed ("nvcc fatal: Unsupported gpu architecture").
         f"cd {REPO_REMOTE} && CUDA_ARCHITECTURES='{CUDA_ARCHITECTURES}'"
         f" TORCH_CUDA_ARCH_LIST='{_torch_arch_list(CUDA_ARCHITECTURES)}'"
-        " pip install -e . --no-build-isolation",
+        # --no-deps: the torch set above is pinned as a set, and pyproject's
+        # `torch>=2.12,<2.13` would otherwise replace torch under torchaudio.
+        # The runtime dependencies are installed explicitly above.
+        " pip install -e . --no-build-isolation --no-deps",
     )
     .workdir(REPO_REMOTE)
 )

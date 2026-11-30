@@ -133,6 +133,8 @@ set -a; source .env; set +a          # cp .env.example .env first, and edit the 
 | Format Python | `black oasr/ tests/ benchmarks/ scripts/ ci/` then `isort` the same paths |
 | Lint Python | `ruff check oasr/ tests/ benchmarks/ scripts/ ci/` |
 | Type check (ratchet) | `python scripts/mypy_ratchet.py` |
+| Release metadata agrees (version, CUDA archs, Python classifiers) | `python scripts/check_release_metadata.py` |
+| Third-party licenses | `cd rust && cargo deny check licenses` · `python scripts/third_party_licenses.py` regenerates `THIRD_PARTY_LICENSES.md` |
 | Format C++/CUDA | `clang-format -i csrc/**/*.cu csrc/**/*.h csrc/**/*.cpp` — **`csrc/` only**, never `include/` (see below) |
 | Rust build / test / lint | `cd rust && cargo build --release && cargo test && cargo clippy --all-targets -- -D warnings` |
 | Serve a checkpoint | `oasr-server --ckpt-dir <dir> --service-mode offline --http-bind 127.0.0.1:8080 --grpc-bind 127.0.0.1:50051` |
@@ -179,9 +181,25 @@ CUDA kernels are **not** built here: they JIT-compile on first *call* via TVM-FF
 and cache in `~/.cache/oasr/jit/`. That is why `import oasr` works on a machine
 with no compiled extension, and why `test-cpu.yml` builds nothing.
 
-**Build requirements:** CUDA ≥ 11.8, CMake ≥ 3.18, Python ≥ 3.10, a Rust
-toolchain and `protobuf-compiler` on `PATH`, C++17. With `--no-build-isolation`,
-`pip install "setuptools-rust>=1.10"` first.
+The JIT reads `csrc/`, `include/` and CUTLASS's include roots **at run time**.
+An editable install reads them from the checkout; a wheel or `pip install .`
+gets a copy in `oasr/_data/` (`setup.py`'s `KERNEL_SOURCES`, copied by its
+`build_py`), and `oasr/jit/env.py` takes the checkout when the package sits in
+one, else the copy. A kernel source outside those roots is missing from every
+installed package — add its directory to `KERNEL_SOURCES` and `MANIFEST.in`.
+
+**Build requirements:** a CUDA 13 toolkit, CMake ≥ 3.18, Python 3.10–3.13,
+PyTorch 2.12, a Rust toolchain and `protobuf-compiler` on `PATH`, C++17. With
+`--no-build-isolation`, `pip install "setuptools>=77" "setuptools-rust>=1.10"`
+first.
+
+**Package metadata** lives in `pyproject.toml` only; `setup.py` holds build
+steps. The version is `oasr/__init__.py`'s `__version__`, and
+`python scripts/check_release_metadata.py` (run by `lint.yml`) fails when
+`rust/Cargo.toml`, `CITATION.cff`, `CHANGELOG.md`, the CUDA architecture lists
+or the Python classifiers drift from it. A `Cargo.lock` change needs
+`python scripts/third_party_licenses.py` to regenerate `THIRD_PARTY_LICENSES.md`,
+and a crate under a license not allowed in `rust/deny.toml` fails CI.
 
 On a filesystem whose I/O semantics break rustc's autocfg probes (an NFS mount,
 for example), redirect cargo's target directory — via `CARGO_TARGET_DIR`, or via
@@ -192,7 +210,8 @@ at the repo root for `pip install`, which runs cargo from there.
 Extras: `[audio]`, `[hub]` (Hub download + native checkpoint I/O), `[tokenizers]`
 (kinds beyond `symbol_table`), `[attention]` (CuTeDSL fused attention; SDPA
 fallback without it), `[serving]` (benchmark client libs), `[wfst]` (k2 — offline
-graph export only, never at decode time).
+graph export only, never at decode time), `[kaldifeat]` (the opt-in kaldifeat
+feature backend; PyPI has only its sdist, so it is outside `[all]`).
 
 Full details: [`docs/kernels.md`](docs/kernels.md).
 

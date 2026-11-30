@@ -1,23 +1,81 @@
 #!/usr/bin/env python
-"""
-OASR - Open Automatic Speech Recognition
+"""Build steps for ``oasr-server``.  All package metadata is in ``pyproject.toml``.
 
-Setup script for building and installing the OASR package.
+What ``pyproject.toml`` cannot declare:
+
+* ``oasr._C`` -- the CPU-side decoders and the alignment pass -- built by CMake
+  (:class:`CMakeBuild`);
+* the kernel sources the JIT compiles at run time, copied into the package
+  (:class:`BuildPy`), because an installed ``oasr/`` has no checkout beside it.
+
+``oasr._core``, the Rust serving core, is setuptools-rust's; it is configured
+in ``pyproject.toml`` (``[[tool.setuptools-rust.ext-modules]]``).
 """
 
 import os
-import sys
+import shutil
 import subprocess
-import sysconfig
+import sys
 from pathlib import Path
 
-from setuptools import setup, Extension, find_packages
+from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
+from setuptools.command.build_py import build_py
+
+ROOT = Path(__file__).resolve().parent
+
+#: Every architecture OASR builds for, when neither ``CUDA_ARCHITECTURES`` nor a
+#: GPU says otherwise.  The same list as ``CMAKE_CUDA_ARCHITECTURES`` in
+#: CMakeLists.txt and ``_TARGET_SMS`` in oasr/jit/core.py: Turing is the floor
+#: (scripts/check_release_metadata.py holds the three together).
+DEFAULT_CUDA_ARCHITECTURES = "75;80;86;89;90;100;120"
+
+#: What the JIT compiles at run time, copied into an installed package under
+#: ``oasr/_data/`` at the same relative paths -- ``oasr/jit/env.py`` reads it
+#: there when the package has no checkout beside it.  CUTLASS contributes its
+#: two include roots and its license, not the 1.9 GB submodule.
+KERNEL_SOURCES = (
+    "csrc",
+    "include",
+    "3rdparty/cutlass/include",
+    "3rdparty/cutlass/tools/util/include",
+    "3rdparty/cutlass/LICENSE.txt",
+)
 
 
-def get_ext_suffix():
-    """Get the extension suffix for the current platform."""
-    return sysconfig.get_config_var('EXT_SUFFIX') or '.so'
+def bundle_kernel_sources(root: Path, dest: Path) -> None:
+    """Copy :data:`KERNEL_SOURCES` from *root* into *dest*, replacing what is there."""
+    missing = [rel for rel in KERNEL_SOURCES if not (root / rel).exists()]
+    if missing:
+        raise RuntimeError(
+            f"cannot bundle the kernel sources: {', '.join(missing)} missing under {root}. "
+            "In a checkout, run `git submodule update --init` (it provides 3rdparty/cutlass)."
+        )
+    if dest.exists():
+        shutil.rmtree(dest)
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".git*")
+    for rel in KERNEL_SOURCES:
+        src, dst = root / rel, dest / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir():
+            shutil.copytree(src, dst, ignore=ignore)
+        else:
+            shutil.copy2(src, dst)
+
+
+class BuildPy(build_py):
+    """``build_py`` that also bundles the kernel sources (:data:`KERNEL_SOURCES`)."""
+
+    def run(self) -> None:
+        super().run()
+        if getattr(self, "editable_mode", False):
+            return  # an editable install compiles from the checkout itself
+        bundle_kernel_sources(ROOT, Path(self.build_lib) / "oasr" / "_data")
+
+
+def _torch_arch_list(cmake_archs: str) -> str:
+    """``"80;90;100"`` -> ``"8.0;9.0;10.0"``: the CMake list in torch's spelling."""
+    return ";".join(f"{a[:-1]}.{a[-1]}" for a in cmake_archs.split(";") if a)
 
 
 class CMakeExtension(Extension):
@@ -36,10 +94,8 @@ def _find_k2_cmake_dir():
     2. pip package in site-packages (fallback for environments without submodule build).
     """
     import glob
-    import sysconfig as _sc
     import site
-
-    here = os.path.dirname(os.path.abspath(__file__))
+    import sysconfig as _sc
 
     # 1. System-wide install (e.g. /usr/local/share/cmake/k2).
     system_cmakes = ["/usr/local/share/cmake/k2", "/opt/k2-install/share/cmake/k2"]
@@ -75,9 +131,7 @@ def _find_k2_cmake_dir():
         ):
             if os.path.isfile(os.path.join(candidate, "k2Config.cmake")):
                 return candidate
-        hits = glob.glob(
-            os.path.join(k2_pkg_dir, "**", "k2Config.cmake"), recursive=True
-        )
+        hits = glob.glob(os.path.join(k2_pkg_dir, "**", "k2Config.cmake"), recursive=True)
         if hits:
             return os.path.dirname(hits[0])
     return None
@@ -87,6 +141,7 @@ def _find_torch_cmake_prefix():
     """Find torch cmake prefix, even inside pip's isolated build env."""
     try:
         import torch
+
         return torch.utils.cmake_prefix_path
     except ImportError:
         pass
@@ -94,6 +149,7 @@ def _find_torch_cmake_prefix():
     # In pip's isolated build env, torch isn't importable directly.
     # Probe the system site-packages for the torch cmake config.
     import sysconfig as _sc
+
     for scheme in ("purelib", "platlib"):
         site_dir = _sc.get_path(scheme)
         candidate = os.path.join(site_dir, "torch", "share", "cmake")
@@ -102,6 +158,7 @@ def _find_torch_cmake_prefix():
 
     try:
         import site
+
         for site_dir in site.getsitepackages():
             candidate = os.path.join(site_dir, "torch", "share", "cmake")
             if os.path.isdir(candidate):
@@ -117,12 +174,14 @@ def _detect_cuda_architectures() -> str:
 
     Queries torch.cuda to find the actual device capabilities so we never pass
     an architecture that the installed CUDA toolkit does not support (e.g.
-    compute_70 was dropped in CUDA 12.x).  Falls back to 80;86;89;90 if CUDA
-    is unavailable or the query fails.
+    compute_70 was dropped in CUDA 12.x).  Falls back to
+    :data:`DEFAULT_CUDA_ARCHITECTURES` when CUDA is unavailable or the query
+    fails -- a wheel builder has no GPU.
     """
-    _FALLBACK = "80;86;89;90"
+    _FALLBACK = DEFAULT_CUDA_ARCHITECTURES
     try:
         import torch
+
         if not torch.cuda.is_available():
             return _FALLBACK
         archs: set[str] = set()
@@ -159,10 +218,15 @@ class CMakeBuild(build_ext):
         cmake_args.append(f"-DCMAKE_BUILD_TYPE={build_type}")
 
         # CUDA architectures: honour explicit override, otherwise auto-detect
-        # from available GPUs via PyTorch.  Fall back to a conservative modern
-        # set (80+) that works on CUDA 11.8+ without requiring Volta support.
+        # from available GPUs via PyTorch, else every architecture OASR builds.
         cuda_arch = os.environ.get("CUDA_ARCHITECTURES") or _detect_cuda_architectures()
         cmake_args.append(f"-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}")
+        # torch's CMake config replaces CMAKE_CUDA_ARCHITECTURES with -gencode
+        # flags of its own, and with no GPU to detect its default list starts at
+        # compute_50, which CUDA 13 removed ("nvcc fatal: Unsupported gpu
+        # architecture").  Give it the same list, in its spelling.
+        cmake_env = dict(os.environ)
+        cmake_env.setdefault("TORCH_CUDA_ARCH_LIST", _torch_arch_list(cuda_arch))
 
         if os.environ.get("OASR_USE_K2", "0") == "1":
             cmake_args.append("-DOASR_USE_K2=ON")
@@ -173,8 +237,7 @@ class CMakeBuild(build_ext):
                 cmake_args.append(f"-Dk2_DIR={k2_cmake_dir}")
             else:
                 raise RuntimeError(
-                    "OASR_USE_K2=1 requires k2 to be installed. "
-                    "Run: pip install k2"
+                    "OASR_USE_K2=1 requires k2 to be installed. " "Run: pip install k2"
                 )
             # K2 source tree for internal headers (k2/csrc/, k2/torch/csrc/).
             # Required by the streaming decoder.
@@ -193,136 +256,21 @@ class CMakeBuild(build_ext):
         print(f"CMake configure: {' '.join(cmake_args)}")
         subprocess.check_call(
             ["cmake", ext.sourcedir] + cmake_args,
-            cwd=build_dir
+            cwd=build_dir,
+            env=cmake_env,
         )
 
         print(f"CMake build: {' '.join(build_args)}")
         subprocess.check_call(
             ["cmake", "--build", "."] + build_args,
-            cwd=build_dir
+            cwd=build_dir,
+            env=cmake_env,
         )
 
 
-def get_version() -> str:
-    """Get version from package __init__.py."""
-    version_file = Path(__file__).parent / "oasr" / "__init__.py"
-    version = "0.1.0"
-
-    if version_file.exists():
-        with open(version_file) as f:
-            for line in f:
-                if line.startswith("__version__"):
-                    version = line.split("=")[1].strip().strip('"\'')
-                    break
-
-    return version
-
-
-def get_long_description() -> str:
-    """Get long description from README."""
-    readme = Path(__file__).parent / "README.md"
-    if readme.exists():
-        return readme.read_text(encoding="utf-8")
-    return ""
-
-
-# Requirements.  Keep in sync with pyproject.toml ([project] dependencies /
-# optional-dependencies) — pyproject.toml is the source of truth.
-install_requires = [
-    "numpy>=1.20.0",
-    "apache-tvm-ffi>=0.1.0",
-    "jinja2>=3.0",
-    "PyYAML>=5.4",
-    "filelock>=3.0",
-    "packaging>=21.0",
-]
-
-extras_require = {
-    "audio": [
-        "torchaudio>=0.11.0",
-        "soundfile>=0.12.0",
-        "librosa>=0.10.0",
-        "kaldifeat>=1.22; python_version>='3.8'",
-    ],
-    "serving": [
-        # Client libs used by benchmarks/bench_service.py + scripts/ws_stream.py.
-        # The server itself is the Rust ``oasr-server`` binary (in-process PyO3
-        # engine) — no msgpack / pyzmq runtime dependency.
-        "httpx>=0.27.0",
-        "websockets>=12.0",
-    ],
-    "hub": [
-        "huggingface_hub>=0.20.0",
-        "safetensors>=0.4.0",
-    ],
-    "tokenizers": [
-        "sentencepiece>=0.1.99",
-        "tokenizers>=0.15.0",
-    ],
-    "wfst": [
-        "k2>=1.24",
-        "kaldilm",
-    ],
-    "dev": [
-        "pytest>=7.0.0",
-        "pytest-cov>=4.0.0",
-        "black>=23.0.0",
-        "isort>=5.12.0",
-        "mypy>=1.0.0",
-        "ruff>=0.1.0",
-    ],
-    "all": [
-        "oasr-server[audio,serving,hub,tokenizers]",
-    ],
-}
-
-
 setup(
-    name="oasr-server",
-    version=get_version(),
-    author="OASR Contributors",
-    author_email="",
-    description="Open Automatic Speech Recognition - High-performance ASR inference framework",
-    long_description=get_long_description(),
-    long_description_content_type="text/markdown",
-    url="https://github.com/chiendb97/oasr",
-    license="Apache-2.0",
-
-    # Package configuration
-    packages=find_packages(include=["oasr", "oasr.*"]),
-
-    # C++ extension
     ext_modules=[CMakeExtension("oasr._C", sourcedir=".")],
-    cmdclass={"build_ext": CMakeBuild},
-
-    # Dependencies
-    python_requires=">=3.8",
-    install_requires=install_requires,
-    extras_require=extras_require,
-    # Keep egg-info metadata under build/ instead of polluting the source tree
+    cmdclass={"build_ext": CMakeBuild, "build_py": BuildPy},
+    # Keep egg-info metadata under build/ instead of polluting the source tree.
     options={"egg_info": {"egg_base": "build"}},
-
-    # Classifiers
-    classifiers=[
-        "Development Status :: 3 - Alpha",
-        "Intended Audience :: Developers",
-        "Intended Audience :: Science/Research",
-        "License :: OSI Approved :: Apache Software License",
-        "Operating System :: POSIX :: Linux",
-        "Programming Language :: C++",
-        "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.8",
-        "Programming Language :: Python :: 3.9",
-        "Programming Language :: Python :: 3.10",
-        "Programming Language :: Python :: 3.11",
-        "Programming Language :: Python :: 3.12",
-        "Topic :: Scientific/Engineering :: Artificial Intelligence",
-        "Topic :: Multimedia :: Sound/Audio :: Speech",
-    ],
-
-    # Include package data
-    include_package_data=True,
-    # The shipped tuning DB (oasr.tune.database's system tier).
-    package_data={"oasr.tune": ["db/*/*.json", "db/README.md"]},
-    zip_safe=False,
 )

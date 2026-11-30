@@ -29,6 +29,7 @@ from typing import Tuple
 import torch
 
 from .config import FeatureConfig
+from .mel import slaney_mel_filterbank
 
 __all__ = ["batched_whisper_logmel"]
 
@@ -48,25 +49,14 @@ def _hann_window(device_str: str) -> torch.Tensor:
 def _mel_filters(sample_rate: int, n_mels: int, device_str: str) -> torch.Tensor:
     """Slaney-normalized slaney-scale mel filterbank ``(n_fft//2 + 1, n_mels)``.
 
-    ``torchaudio.functional.melscale_fbanks(..., norm="slaney",
-    mel_scale="slaney")`` is numerically identical to
-    ``librosa.filters.mel(...)`` — the table Whisper ships in its assets, and
-    the one ``transformers.WhisperFeatureExtractor`` builds.  Kept in
-    torchaudio's own **frequency-major** orientation, which is the projection
-    matrix both paths want: ``oasr.whisper_logmel`` reads one mel bin per
-    thread from it, and the torch path takes a free transposed view.
+    :func:`~oasr.features.mel.slaney_mel_filterbank` is numerically identical
+    to ``librosa.filters.mel(...)`` — the table Whisper ships in its assets, and
+    the one ``transformers.WhisperFeatureExtractor`` builds.  Kept in its
+    **frequency-major** orientation, which is the projection matrix both paths
+    want: ``oasr.whisper_logmel`` reads one mel bin per thread from it, and the
+    torch path takes a free transposed view.
     """
-    from torchaudio.functional import melscale_fbanks
-
-    fb = melscale_fbanks(
-        n_freqs=_N_FFT // 2 + 1,
-        f_min=0.0,
-        f_max=sample_rate / 2.0,
-        n_mels=n_mels,
-        sample_rate=sample_rate,
-        norm="slaney",
-        mel_scale="slaney",
-    )  # (n_freqs, n_mels)
+    fb = slaney_mel_filterbank(_N_FFT // 2 + 1, n_mels, sample_rate)  # (n_freqs, n_mels)
     return fb.contiguous().to(torch.device(device_str))
 
 

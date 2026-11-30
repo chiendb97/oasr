@@ -63,14 +63,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         protobuf-compiler \
         pkg-config \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir "setuptools-rust>=1.10"
+    && pip install --no-cache-dir "setuptools>=77.0" "setuptools-rust>=1.10"
 
 # Copy OASR source (see .dockerignore for exclusions)
 WORKDIR /workspace/oasr
 COPY . .
 
+# --no-deps: torch comes from the base stage (a nightly), which pyproject's
+# `torch>=2.12,<2.13` would otherwise replace.
 RUN OASR_USE_K2=1 \
     K2_SOURCE_DIR=/opt/k2-src \
-    pip install --no-build-isolation -e .
+    pip install --no-build-isolation --no-deps -e .
 
 CMD ["/bin/bash"]

@@ -178,6 +178,17 @@ def _cmd_transcribe(args: argparse.Namespace, *, task: str) -> int:
         print(f"wrote {args.output}", file=sys.stderr)
     else:
         print(rendered)
+    # An in-process request the engine failed comes back as an output with
+    # finish_reason="error" and empty text; printed as a transcript and exit 0,
+    # a failure looked like silence.  (A server's failure is a 500 and raises.)
+    failed = [a for a, r in zip(args.audio, results, strict=True) if r.finish_reason == "error"]
+    if failed:
+        print(
+            f"error: {len(failed)} of {len(results)} file(s) failed to transcribe "
+            f"({', '.join(failed)}); the engine's error is logged above",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -259,14 +270,16 @@ def _transcribe_locally(args: argparse.Namespace) -> List[Transcription]:
 def _load_audio(path: str, sample_rate: int):
     """Load one file as a mono waveform at ``sample_rate``.
 
-    Uses ``soundfile`` (the ``audio`` extra), which reads every container the
-    server does. Resampling goes through ``torchaudio`` when the rates differ —
+    Uses ``soundfile`` and ``soxr`` (the ``audio`` extra): soundfile reads every
+    container the server does, and soxr resamples when the rates differ --
     submitting at the wrong rate is the failure mode C2 was about, so it is
-    never skipped silently.
+    never skipped silently.  (It was torchaudio, whose last release does not
+    load against torch 2.12.)
     """
     try:
         import numpy as np
         import soundfile as sf
+        import soxr
         import torch
     except ImportError as exc:  # pragma: no cover - optional dep
         raise SystemExit(
@@ -274,12 +287,10 @@ def _load_audio(path: str, sample_rate: int):
         ) from exc
 
     data, sr = sf.read(path, dtype="float32", always_2d=True)
-    wav = torch.from_numpy(np.ascontiguousarray(data.mean(axis=1)))
+    mono = np.ascontiguousarray(data.mean(axis=1), dtype=np.float32)
     if sr != sample_rate:
-        import torchaudio
-
-        wav = torchaudio.functional.resample(wav, sr, sample_rate)
-    return wav
+        mono = soxr.resample(mono, sr, sample_rate, quality="HQ")
+    return torch.from_numpy(np.ascontiguousarray(mono, dtype=np.float32))
 
 
 # ---------------------------------------------------------------------------
