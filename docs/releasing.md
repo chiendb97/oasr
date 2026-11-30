@@ -1,9 +1,9 @@
 # Releasing
 
 A release is one commit, tagged `vX.Y.Z`, from which `.github/workflows/release.yml`
-builds every artifact, checks it and publishes it. This page covers the PyPI channel:
-what is published, how a wheel is built, what is checked, the one-time setup, and the
-steps of a release.
+builds every artifact, checks it and publishes it. This page covers two channels, PyPI
+and the container image on GHCR: what is published, how each is built, what is checked,
+the one-time setup, and the steps of a release.
 
 ## What PyPI gets
 
@@ -79,6 +79,40 @@ cd /tmp && /tmp/oasr-venv/bin/python /path/to/oasr/ci/wheels/check_wheel.py --in
   --transcribe openai/whisper-tiny /path/to/audio.wav
 ```
 
+## The container image
+
+| Tag | Points at |
+|---|---|
+| `ghcr.io/chiendb97/oasr:X.Y.Z`, `:X.Y`, `:latest` | The release |
+| `ghcr.io/chiendb97/oasr:sha-<commit>` | Every image the workflow pushed, by commit |
+
+`docker/Dockerfile` starts from `nvidia/cuda:13.0.x-devel-ubuntu24.04` — *devel*,
+because the JIT needs `nvcc` and the toolkit headers at run time — and installs
+`oasr-server[all]` into a virtual environment with Ubuntu's Python 3.12, with
+`nvidia-cutlass-dsl` pinned to the CUTLASS release the kernel headers come from. The
+notices are copied to `/usr/share/doc/oasr/`. The server runs as UID 1000 under `tini`,
+with `OASR_JIT_DIR` and `HF_HOME` under `/cache` (one volume keeps both compiled
+kernels and downloaded checkpoints), ports 8080 and 50051, and a health check on
+`/readyz`. `docker/Dockerfile.dev` is a separate, development image.
+
+The image is built **once**. The `image` job builds it from the cp312 wheel that the
+PyPI jobs check (`--build-context wheels=dist/`; without that context the Dockerfile
+installs from PyPI instead), tests it without a GPU (the installed checks of
+`check_wheel.py`, the notices, the user), and pushes it as `sha-<commit>` with an SBOM
+and a provenance attestation. Publishing, after the `pypi` approval, only adds the
+version tags to that digest, so what was tested is what is published.
+
+A GPU host checks the pushed image end to end:
+
+```bash
+ci/docker/smoke_test.sh ghcr.io/chiendb97/oasr:sha-1234567 speech.wav speech.mp3
+```
+
+It starts the server on an empty cache volume and waits for `/readyz`, transcribes each
+file through `/v1/audio/transcriptions`, reads `/metrics` and Docker's health status,
+stops it with SIGTERM (it must exit 0), and starts it again on the same volume, timing
+the cold and the warm start.
+
 ## One-time setup
 
 Publishing uses PyPI's trusted publishing: the workflow proves its identity to
@@ -95,16 +129,20 @@ PyPI with a short-lived OIDC token, and no API token is stored anywhere.
    - `testpypi`: no reviewers needed.
    - `pypi`: *Required reviewers* (the maintainers), and *Deployment branches and
      tags* restricted to the tag pattern `v*`. This is the approval gate: the
-     `pypi` job waits for it.
-
+     `pypi` job waits for it, and the image's version tags follow it.
+4. **GHCR** — nothing before the first push: the workflow authenticates with its
+   own `GITHUB_TOKEN`. The first push creates the package `oasr` as **private**;
+   make it public once, under the package's *Package settings → Change visibility*.
 ## Cutting a release
 
 1. **Dry run.** *Actions → release → Run workflow* on `main`, with `testpypi`
-   ticked. It builds, checks, uploads `X.Y.Z.devN` to TestPyPI and installs it
-   back. Run it whenever the build changes; each run uploads a new dev version.
+   and `image` ticked. It builds, checks, uploads `X.Y.Z.devN` to TestPyPI and
+   installs it back, and pushes the image as `sha-<commit>`. Run it whenever the
+   build changes; each run uploads a new dev version.
 2. **Validate on GPUs.** The GPU suites and the accuracy gate on the release
    commit (`test-gpu-modal.yml`, or `modal run ci/modal_app.py::main --gpus all`),
-   and `check_wheel.py --installed --gpu` on a wheel from the dry run.
+   `check_wheel.py --installed --gpu` on a wheel from the dry run, and
+   `ci/docker/smoke_test.sh` on its image.
 3. **Date it.** In one PR: the `CHANGELOG.md` heading becomes
    `## [X.Y.Z] - YYYY-MM-DD`, and `CITATION.cff` gets the same
    `date-released`. `python scripts/check_release_metadata.py --release vX.Y.Z`
@@ -113,7 +151,8 @@ PyPI with a short-lived OIDC token, and no API token is stored anywhere.
    `git tag -a vX.Y.Z -m "OASR X.Y.Z" && git push origin vX.Y.Z`.
 5. **Approve.** The run publishes to TestPyPI, installs the release back from
    it and checks that TestPyPI serves byte-identical files, then waits on the
-   `pypi` environment. Approve it to publish to PyPI.
+   `pypi` environment. Approve it to publish to PyPI; the image's `X.Y.Z`, `X.Y`
+   and `latest` tags follow.
 
 PyPI never accepts a filename twice, even after a deletion, so a broken release
 is fixed forward with a new version, and the bad one is *yanked*, not deleted.

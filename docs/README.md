@@ -54,7 +54,7 @@ start, see the [project README](../README.md).
 | Document | Covers |
 |---|---|
 | [serving.md](serving.md) | `oasr-server`: the Rust workspace, HTTP + gRPC APIs, dispatcher, limits, metrics, deployment topology |
-| [releasing.md](releasing.md) | Publishing a release: what PyPI gets, how a manylinux wheel is built, what is checked, the trusted-publishing setup, the steps of a release |
+| [releasing.md](releasing.md) | Publishing a release: what PyPI and GHCR get, how the manylinux wheels and the container image are built and checked, the one-time setup, the steps of a release |
 
 ## Writing docs
 

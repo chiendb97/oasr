@@ -1,5 +1,7 @@
 # Docker build context exclusions
-# Build with: docker build -f docker/Dockerfile -t oasr .
+# For docker/Dockerfile.dev, whose context is the repository root:
+#   docker build -f docker/Dockerfile.dev -t oasr-dev .
+# (docker/Dockerfile, the release image, uses docker/ as its context.)
 
 # Build artifacts
 build/

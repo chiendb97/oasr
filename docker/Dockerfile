@@ -1,78 +1,106 @@
-# syntax=docker/dockerfile:1
-# ---------------------------------------------------------------------------
-# Multi-stage Dockerfile for OASR
-# Build with: docker build -f docker/Dockerfile -t oasr .
-# ---------------------------------------------------------------------------
+# OASR serving image: oasr-server on CUDA 13, from the published wheel.
+#
+#   docker build -t oasr docker/                                 # oasr-server from PyPI
+#   docker build -t oasr --build-arg OASR_VERSION=0.1.0 docker/  # a pinned release
+#   docker build -t oasr --build-context wheels=dist/ docker/    # a wheel you built (cp312)
+#
+#   docker run --gpus all -p 8080:8080 -p 50051:50051 -v oasr-cache:/cache \
+#     oasr --ckpt-dir openai/whisper-tiny --service-mode offline
+#
+# The release workflow builds it the third way, from the wheel it just checked,
+# so the image and PyPI ship the same bytes.  docker/Dockerfile.dev is the
+# development image (an editable install of a checkout).
 
-ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.03-py3
+# The CUDA *devel* image, not -runtime: OASR compiles its kernels for the GPU
+# it finds, on first use, with nvcc and the toolkit headers.  13.0 is the CUDA
+# PyPI's torch 2.12 is built for.
+ARG CUDA_IMAGE=nvidia/cuda:13.0.2-devel-ubuntu24.04
 
-# ---------------------------------------------------------------------------
-# Stage 1 – torch base (shared by builder and runtime to ensure ABI parity)
-# ---------------------------------------------------------------------------
-FROM ${BASE_IMAGE} AS torch-base
+# The wheel to install.  Empty unless a build passes `--build-context
+# wheels=<dir>`, which replaces this stage; the image then installs from PyPI.
+FROM scratch AS wheels
 
-ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/nightly/cu132
+FROM ${CUDA_IMAGE}
 
-RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
-    TORCH_INDEX_URL=${TORCH_INDEX_URL} \
-    bash /opt/docker/common/install.sh --pytorch
+# Empty: the latest release on PyPI.  Ignored when a wheel is passed.
+ARG OASR_VERSION=
+# The CuTeDSL compiler behind the fused attention kernels (the `attention`
+# extra), pinned to the version of the CUTLASS headers the wheel carries: the
+# two halves of CUTLASS are released together, and CI runs this pair.
+ARG CUTLASS_DSL_VERSION=4.6.1
 
-# ---------------------------------------------------------------------------
-# Stage 2 – build base (torch-base + build tools + build-time Python deps)
-# ---------------------------------------------------------------------------
-FROM torch-base AS build-base
+LABEL org.opencontainers.image.title="OASR" \
+      org.opencontainers.image.description="oasr-server: CUDA speech recognition behind an OpenAI-compatible HTTP API, a realtime WebSocket and gRPC" \
+      org.opencontainers.image.source="https://github.com/chiendb97/oasr" \
+      org.opencontainers.image.documentation="https://chiendb97.github.io/oasr/" \
+      org.opencontainers.image.licenses="Apache-2.0"
 
-RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
-    bash /opt/docker/common/install.sh --build_deps
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONUNBUFFERED=1
 
-# ---------------------------------------------------------------------------
-# Stage 3 – build k2
-# ---------------------------------------------------------------------------
-FROM build-base AS k2-builder
+# python3 is Ubuntu 24.04's 3.12, which the cp312 wheel matches.  tini reaps
+# what the server's children leave behind (a compiler killed mid-build, a
+# replica of `--gpus`) and forwards signals; curl is the health check.
+# Unpinned on purpose: Ubuntu's packages take security fixes within a release.
+# hadolint ignore=DL3008
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 python3-venv tini curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 
-ARG K2_REPO=https://github.com/chiendb97/k2.git
-ARG K2_BRANCH=feat/cuda13
+# A virtual environment: Ubuntu's system Python refuses `pip install` (PEP 668).
+RUN python3 -m venv /opt/oasr
+ENV PATH=/opt/oasr/bin:$PATH
 
-RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
-    K2_REPO=${K2_REPO} \
-    K2_BRANCH=${K2_BRANCH} \
-    bash /opt/docker/common/install.sh --k2
+# Unpinned only when neither a wheel nor OASR_VERSION is given: the latest release.
+# hadolint ignore=DL3013
+RUN --mount=type=bind,from=wheels,target=/wheels \
+    set -eu; \
+    wheel=; \
+    for w in /wheels/oasr_server-*-cp312-*.whl; do [ -e "$w" ] && wheel=$w; done; \
+    if [ -n "$wheel" ]; then spec="${wheel}[all]"; \
+    else spec="oasr-server[all]${OASR_VERSION:+==$OASR_VERSION}"; fi; \
+    echo "installing $spec"; \
+    pip install "$spec" "nvidia-cutlass-dsl==${CUTLASS_DSL_VERSION}"; \
+    pip check
 
-# ---------------------------------------------------------------------------
-# Stage 4 – runtime image
-# ---------------------------------------------------------------------------
-FROM torch-base AS runtime
+# The notices that ship with the wheel -- OASR's license and NOTICE, the
+# third-party licenses (the Rust crates in oasr._core, pybind11, the PyTorch
+# headers, derived sources) -- and the license of the CUTLASS headers the
+# kernels are compiled from.
+RUN set -eu; \
+    site=$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])'); \
+    mkdir -p /usr/share/doc/oasr; \
+    cp "$site"/oasr_server-*.dist-info/licenses/* /usr/share/doc/oasr/; \
+    cp "$site/oasr/_data/3rdparty/cutlass/LICENSE.txt" /usr/share/doc/oasr/CUTLASS-LICENSE.txt; \
+    ls /usr/share/doc/oasr
 
-COPY --from=k2-builder /opt/k2-install/ /usr/local/
+# Not root.  Ubuntu's image ships an `ubuntu` user at UID 1000; OASR takes the UID.
+RUN userdel --remove ubuntu 2>/dev/null || true; \
+    useradd --create-home --uid 1000 --shell /usr/sbin/nologin oasr \
+ && mkdir -p /cache/oasr-jit /cache/huggingface \
+ && chown -R oasr:oasr /cache
 
-COPY --from=k2-builder /opt/k2-src /opt/k2-src
+# Compiled kernels and downloaded checkpoints, in one directory to mount:
+# `-v oasr-cache:/cache` keeps both across containers, so only the first start
+# compiles and downloads.  A named volume takes this ownership on first use; a
+# host directory must be writable by UID 1000.
+ENV OASR_JIT_DIR=/cache/oasr-jit \
+    HF_HOME=/cache/huggingface
 
-ENV K2_SOURCE_DIR=/opt/k2-src
+# Numeric, so Kubernetes' runAsNonRoot can verify it without reading /etc/passwd.
+USER 1000:1000
+WORKDIR /home/oasr
 
-# Refresh the linker cache so libk2_*.so are found at runtime
-RUN ldconfig
+# HTTP (OpenAI-compatible API, /v1/realtime, /metrics, probes) and gRPC.
+EXPOSE 8080 50051
 
-ENV RUSTUP_HOME=/opt/rust/rustup \
-    CARGO_HOME=/opt/rust/cargo \
-    PATH=/opt/rust/cargo/bin:$PATH
+# /readyz answers 200 once the engine has loaded and answered its first
+# heartbeat.  The start period covers a cold start: a checkpoint download and
+# the first kernel compiles.  It assumes the default --http-bind.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15m --retries=3 \
+    CMD ["sh", "-c", "curl -fsS http://127.0.0.1:8080/readyz || exit 1"]
 
-RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
-    bash /opt/docker/common/install.sh --rust
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        protobuf-compiler \
-        pkg-config \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir "setuptools>=77.0" "setuptools-rust>=1.10"
-
-# Copy OASR source (see .dockerignore for exclusions)
-WORKDIR /workspace/oasr
-COPY . .
-
-# --no-deps: torch comes from the base stage (a nightly), which pyproject's
-# `torch>=2.12,<2.13` would otherwise replace.
-RUN OASR_USE_K2=1 \
-    K2_SOURCE_DIR=/opt/k2-src \
-    pip install --no-build-isolation --no-deps -e .
-
-CMD ["/bin/bash"]
+ENTRYPOINT ["tini", "--", "oasr-server"]
+CMD ["--help"]

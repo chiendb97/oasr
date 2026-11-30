@@ -727,7 +727,7 @@ Workflows in `.github/workflows/`:
 | `test-gpu.yml` | self-hosted `oasr-gpu` | nightly + manual — **do not add a `pull_request` trigger** |
 | `test-gpu-modal.yml` | Modal, one GPU per arch (sm_80/89/90/100/120) | manual only (`pr=<n>` tests a PR and posts a commit status) |
 | `docs.yml` | GitHub-hosted | PRs and pushes touching `docs/` or `mkdocs.yml`; deploys the site to GitHub Pages from `main` |
-| `release.yml` | GitHub-hosted (manylinux container) | a `v*` tag + manual — builds the sdist and the wheels, checks them, publishes to TestPyPI, then PyPI on approval ([`docs/releasing.md`](docs/releasing.md)) |
+| `release.yml` | GitHub-hosted (manylinux container) | a `v*` tag + manual — builds the sdist, the wheels and the container image, checks them, publishes to TestPyPI, then PyPI and GHCR on approval ([`docs/releasing.md`](docs/releasing.md)) |
 
 Both GPU backends run the same per-family split from `ci/gpu_suites.py` with
 `--strict-assets`. Modal runs it across architectures — `modal run

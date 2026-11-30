@@ -10,7 +10,7 @@ the fast half of them locally.
 | `test-gpu.yml` | self-hosted `oasr-gpu` | nightly + manual | the full suite **with `--strict-assets`**, split per family, plus the `slow` and `concurrent` markers |
 | `test-gpu-modal.yml` | GitHub-hosted → Modal GPU | manual only | the same per-family split, on one rented accelerator per architecture (sm_80 / 89 / 90 / 100 / 120) |
 | `docs.yml` | GitHub-hosted | PRs and pushes touching `docs/`, `mkdocs.yml` or the hook | `mkdocs build --strict` (broken links and anchors, pages missing from the nav); deploys the site to GitHub Pages from `main` |
-| `release.yml` | GitHub-hosted | a `v*` tag; manual (`testpypi` = a dev build to TestPyPI) | the sdist, manylinux_2_28 wheels for CPython 3.10–3.13 built from it, `ci/wheels/check_wheel.py` (static and in a clean install), then TestPyPI, and PyPI after a reviewer approves — see [releasing.md](releasing.md) |
+| `release.yml` | GitHub-hosted | a `v*` tag; manual (`testpypi` = a dev build to TestPyPI) | the sdist, manylinux_2_28 wheels for CPython 3.10–3.13 built from it, `ci/wheels/check_wheel.py` (static and in a clean install), then TestPyPI, and PyPI after a reviewer approves; the container image, built once from the cp312 wheel, pushed by commit and tagged with the version after that approval — see [releasing.md](releasing.md) |
 
 ## Running the gates locally
 
