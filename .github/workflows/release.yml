@@ -1,0 +1,280 @@
+name: release
+
+# Builds every release artifact from one commit, checks it, and publishes it.
+#
+#   sdist ─► wheels (cp310–cp313, from the sdist) ─► check ─► testpypi ─► verify-testpypi ─► pypi
+#
+# * A `v*` tag runs all of it.  The tag must equal `v<oasr.__version__>`, and
+#   the CHANGELOG entry and CITATION.cff must be dated
+#   (scripts/check_release_metadata.py --release).  The last step waits for a
+#   reviewer: the `pypi` environment's protection rule.
+# * "Run workflow" (workflow_dispatch) builds and checks without publishing.
+#   Tick `testpypi` to also upload a dev build, versioned X.Y.Z.dev<run number>,
+#   to TestPyPI -- the dry run of the publishing path, repeatable because each
+#   run uploads a new version.
+#
+# Publishing uses PyPI trusted publishing (OIDC): no token is stored here.  The
+# one-time setup -- the pending publishers on PyPI and TestPyPI, the two GitHub
+# environments -- is in docs/releasing.md.
+#
+# No GPU runs here: GPU validation of the release commit is the Modal workflow
+# (test-gpu-modal.yml) and `ci/wheels/check_wheel.py --installed --gpu` on a
+# GPU host, before the tag is pushed.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      testpypi:
+        description: "Also upload a dev build (X.Y.Z.devN) to TestPyPI"
+        type: boolean
+        default: false
+
+# One release at a time, and never cancelled halfway through a publish.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # The build image, pinned: a moving `latest` would change the compiler and
+  # the auditwheel policy of a rebuilt release.
+  MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64:2026.11.21-1
+
+jobs:
+  sdist:
+    name: sdist
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # The sdist carries CUTLASS's include roots (MANIFEST.in), so it needs the
+      # submodule; depth 1 keeps that to the tree at the pinned commit.
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Release metadata agrees
+        run: |
+          if [ "${{ github.ref_type }}" = tag ]; then
+            python scripts/check_release_metadata.py --release "${{ github.ref_name }}"
+          else
+            python scripts/check_release_metadata.py
+          fi
+
+      # A TestPyPI dry run gets a version of its own, so it can be repeated and
+      # never collides with the release's files (an index never accepts the same
+      # filename twice).
+      - name: Version a dev build
+        if: github.event_name == 'workflow_dispatch' && inputs.testpypi
+        run: |
+          sed -i -E 's/^__version__ = "([^"]+)"$/__version__ = "\1.dev${{ github.run_number }}"/' oasr/__init__.py
+          grep '^__version__' oasr/__init__.py
+
+      - id: version
+        run: |
+          v=$(sed -n -E 's/^__version__ = "([^"]+)"$/\1/p' oasr/__init__.py)
+          test -n "$v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "building $v"
+
+      - name: Build the sdist
+        run: |
+          pip install "build>=1.2"
+          python -m build --sdist --outdir dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  wheels:
+    name: wheel (py${{ matrix.python }})
+    needs: sdist
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      # Only ci/wheels/build.sh is needed from the checkout; the wheel is built
+      # from the sdist alone, which proves the sdist complete.
+      - uses: actions/checkout@v4
+
+      # The image, the CUDA packages, torch and the Rust build come to ~6 GB in
+      # the container (measured), ~8 GB with the image's compressed layers; a
+      # hosted runner starts with ~14 GB free.  Margin, not a necessity.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist/
+
+      - name: Build in ${{ env.MANYLINUX_IMAGE }}
+        run: |
+          sdist=$(ls dist/*.tar.gz)
+          docker run --rm \
+            -v "$PWD:/src:ro" -v "$PWD/dist:/dist" \
+            -e OASR_SDIST="/dist/$(basename "$sdist")" -e PYTHONS="${{ matrix.python }}" \
+            "$MANYLINUX_IMAGE" bash /src/ci/wheels/build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-py${{ matrix.python }}
+          path: dist/*manylinux*.whl
+          if-no-files-found: error
+
+  check:
+    name: check (py${{ matrix.python }})
+    needs: wheels
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ci/wheels
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist/
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-py${{ matrix.python }}
+          path: dist/
+
+      - name: Static checks
+        run: |
+          pip install twine check-wheel-contents auditwheel
+          twine check --strict dist/*
+          check-wheel-contents dist/*.whl
+          auditwheel show dist/*.whl
+          python ci/wheels/check_wheel.py dist/*.whl
+
+      # A fresh environment outside the checkout, with only what the wheel
+      # declares -- torch 2.12 from PyPI (the CUDA 13 build) included.  No GPU
+      # here: the import, the bundled sources, _C against torch, the scripts.
+      - name: Install into a clean environment
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install dist/*.whl
+          cp ci/wheels/check_wheel.py /tmp/
+          cd /tmp && /tmp/venv/bin/python check_wheel.py --installed
+
+  testpypi:
+    name: publish to TestPyPI
+    needs: [sdist, check]
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.testpypi)
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/oasr-server/${{ needs.sdist.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      # The sdist and the four wheels, by name: everything in dist/ is uploaded,
+      # and other jobs' artifacts (an image, a source tarball) are not PyPI's.
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist/
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist/
+          merge-multiple: true
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          print-hash: true
+
+  verify-testpypi:
+    name: install from TestPyPI
+    needs: [sdist, testpypi]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ci/wheels
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-py3.12
+          path: built/
+
+      # oasr-server alone comes from TestPyPI (--no-deps), and must be byte-for-
+      # byte the wheel this run built; its dependencies come from PyPI only, so a
+      # look-alike `torch` on TestPyPI cannot be picked up.
+      - name: TestPyPI serves the wheel this run built
+        run: |
+          v=${{ needs.sdist.outputs.version }}
+          for i in $(seq 1 20); do
+            pip download --no-deps --only-binary :all: -d served/ \
+              --index-url https://test.pypi.org/simple/ "oasr-server==$v" && break
+            echo "not on TestPyPI's index yet ($i)"; sleep 30
+          done
+          (cd built && sha256sum -- *.whl) | sed 's#  #  served/#' | sha256sum -c -
+
+      - name: Install it with its dependencies from PyPI
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install served/*.whl
+          cp ci/wheels/check_wheel.py /tmp/
+          cd /tmp && /tmp/venv/bin/python check_wheel.py --installed
+
+  pypi:
+    name: publish to PyPI
+    needs: [sdist, verify-testpypi]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    # Protected: a required reviewer approves before this job starts.
+    environment:
+      name: pypi
+      url: https://pypi.org/project/oasr-server/${{ needs.sdist.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      # The sdist and the four wheels, by name: everything in dist/ is uploaded,
+      # and other jobs' artifacts (an image, a source tarball) are not PyPI's.
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist/
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist/
+          merge-multiple: true
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          print-hash: true

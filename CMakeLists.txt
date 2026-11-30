@@ -8,6 +8,7 @@ project(oasr LANGUAGES CXX CUDA)
 # Kernels are JIT-compiled; CMake builds the CPU decoder and Python bindings.
 option(BUILD_PYTHON "Build Python bindings (_C pybind11 module)" ON)
 option(OASR_USE_K2 "Enable K2 WFST beam search decoder (requires K2)" OFF)
+option(OASR_WHEEL "Build for a distributable wheel: _C finds libtorch through the installed torch package" OFF)
 
 # =============================================================================
 # Global settings
@@ -60,7 +61,10 @@ endif()
 # find_library() calls are needed here.
 
 if(BUILD_PYTHON)
-    find_package(Python COMPONENTS Interpreter Development REQUIRED)
+    # Development.Module, not Development: an extension module must not link
+    # libpython (the interpreter that loads it provides the symbols), and the
+    # manylinux interpreters a wheel is built with ship no libpython to embed.
+    find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 
     execute_process(
         COMMAND ${Python_EXECUTABLE} -c "import pybind11; print(pybind11.get_cmake_dir())"
@@ -236,6 +240,25 @@ if(BUILD_PYTHON)
 
     target_link_libraries(_C PRIVATE oasr_core ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIB})
     target_compile_options(_C PRIVATE ${TORCH_CXX_FLAGS})
+    # Record only the libraries _C calls.  torch's CMake targets also hand the
+    # link CUDA libraries _C never uses (libnvrtc); Ubuntu's linker drops them by
+    # default, RHEL's -- the manylinux image's -- does not, and auditwheel then
+    # vendored a 38 MB libnvrtc into the wheel.  torch wraps its own libraries
+    # in --no-as-needed, so they stay.
+    target_link_options(_C PRIVATE "LINKER:--as-needed")
+
+    if(OASR_WHEEL)
+        # A wheel's _C is site-packages/oasr/_C*.so, beside site-packages/torch/.
+        # The default RUNPATH is the build machine's library directories -- its
+        # torch and CUDA toolkit -- which mean nothing on the user's machine, or
+        # worse, name a different CUDA there.  `import oasr` imports torch first,
+        # so libtorch and libcudart are normally loaded already; this is the
+        # fallback that does not depend on it.  libtorch is never vendored
+        # (ci/wheels/build.sh tells auditwheel to leave it out).
+        set_target_properties(_C PROPERTIES
+            BUILD_WITH_INSTALL_RPATH ON
+            INSTALL_RPATH "$ORIGIN/../torch/lib")
+    endif()
 
     # Standalone builds keep generated modules outside the source tree.
     if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)

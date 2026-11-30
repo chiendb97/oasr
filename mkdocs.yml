@@ -104,3 +104,4 @@ nav:
       - autotuning.md
   - Operations:
       - serving.md
+      - releasing.md

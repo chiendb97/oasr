@@ -23,7 +23,7 @@ start, see the [project README](../README.md).
 | [checkpoints.md](checkpoints.md) | Loading a checkpoint: resolution precedence, converter contract, `oasr-convert`, the native format |
 | [benchmarks.md](benchmarks.md) | Engine, service and accuracy benchmark recipes; measurement protocol |
 | [asrbench.md](asrbench.md) | The ASR inference performance suite: datasets, workloads, latency/throughput/concurrency/streaming protocol, backends, regression gating, reports |
-| [ci.md](ci.md) | The five workflows, running the gates locally, the asset gate, the accuracy gate |
+| [ci.md](ci.md) | The six workflows, running the gates locally, the asset gate, the accuracy gate |
 
 ## Architecture and design
 
@@ -54,6 +54,7 @@ start, see the [project README](../README.md).
 | Document | Covers |
 |---|---|
 | [serving.md](serving.md) | `oasr-server`: the Rust workspace, HTTP + gRPC APIs, dispatcher, limits, metrics, deployment topology |
+| [releasing.md](releasing.md) | Publishing a release: what PyPI gets, how a manylinux wheel is built, what is checked, the trusted-publishing setup, the steps of a release |
 
 ## Writing docs
 
