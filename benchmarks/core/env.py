@@ -49,7 +49,15 @@ def _git(*args: str) -> str:
 
 
 def git_info() -> Dict[str, Any]:
+    """Short commit, dirtiness, branch.  Without a checkout, the commit comes from
+    ``OASR_GIT_COMMIT`` (see ``benchmarks.asrbench.environment.git_info``)."""
     commit = _git("rev-parse", "--short", "HEAD")
+    if not commit:
+        return {
+            "commit": os.environ.get("OASR_GIT_COMMIT", "").strip()[:7],
+            "dirty": None,
+            "branch": "",
+        }
     dirty = bool(_git("status", "--porcelain"))
     return {
         "commit": commit,

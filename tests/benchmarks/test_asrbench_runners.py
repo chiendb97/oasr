@@ -299,3 +299,18 @@ def test_statically_unsupported_mode_skips_loading(data_root, tmp_path, monkeypa
     assert loads == ["offline"]
     stream = [r for r in run.results if r.mode == "streaming"]
     assert stream and all(r.status == "unsupported" for r in stream)
+
+
+def test_a_tree_without_git_records_the_launchers_commit(monkeypatch):
+    """A container built from an uploaded tree (Modal) or a source tarball has no
+    .git; the commit then comes from OASR_GIT_COMMIT, set by the launcher."""
+    from benchmarks.asrbench import environment
+
+    monkeypatch.setattr(environment, "_git", lambda *args: "")
+    monkeypatch.setenv("OASR_GIT_COMMIT", "0123456789abcdef0123456789abcdef01234567")
+    info = environment.git_info()
+    assert info["commit"] == "0123456789abcdef0123456789abcdef01234567"
+    assert info["short"] == "0123456" and info["dirty"] is None
+
+    monkeypatch.delenv("OASR_GIT_COMMIT")
+    assert environment.git_info()["commit"] == ""

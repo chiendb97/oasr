@@ -1966,7 +1966,10 @@ class TestOfflineForwardStaysCapturable:
             alone, alone_len = enc(feats[:1], lengths[:1])
         n = int(out_lengths[0].sum()) if out_lengths.dim() > 1 else int(alone_len.sum())
         assert torch.isfinite(batched).all()
-        torch.testing.assert_close(batched[:1, :n], alone[:, :n], rtol=0, atol=2e-6)
+        # fp32, and batch size changes the GEMMs' M, which picks M-dependent
+        # kernels: measured 1-2e-6 on sm120 and 3.1e-6 on H100 (sm90).  A padded
+        # row that leaked into this one moves it by orders of magnitude more.
+        torch.testing.assert_close(batched[:1, :n], alone[:, :n], rtol=0, atol=1e-5)
 
     @pytest.mark.parametrize("case", list(_BATCHES))
     def test_the_offline_forward_captures_and_replays_bit_exactly(self, case):

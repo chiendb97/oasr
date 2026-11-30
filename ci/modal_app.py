@@ -122,6 +122,11 @@ MEM_USD_PER_GIB_S = 0.00000222
 #: for itself, the CuTeDSL kernels, which compile in-process).
 GPU_CPU = (2.0, 8.0)
 GPU_MEMORY_MIB = (8 * 1024, 48 * 1024)
+#: Suites whose host memory exceeds that limit.  The accuracy gate loads every
+#: real checkpoint in turn, up to Qwen2-Audio-7B, on the host first; at 48 GiB
+#: Modal killed it (exit 137) and rescheduled it from scratch, over and over.
+#: The limit is a ceiling, not a charge: memory bills at max(request, use).
+SUITE_MEMORY_MIB: dict[str, tuple[int, int]] = {"accuracy": (8 * 1024, 160 * 1024)}
 #: Hard ceiling on one (accelerator, suite) run.  It used to be 3 h, sized for a
 #: cold JIT cache compiling on the GPU's CPU share -- at B200 prices one such run
 #: was ~$19.  With the kernels compiled ahead, a run is its tests.
@@ -244,6 +249,9 @@ image = (
         # only at the very end, in the Rust half of `pip install -e .`.
         "pkg-config",
         "libssl-dev",
+        # torchcodec, which torchaudio.load routes through, loads FFmpeg's shared
+        # libraries at run time; without them every test that reads audio fails.
+        "ffmpeg",
     )
     # CUTLASS, from the submodule's pinned commit rather than from the caller's
     # disk.  The tarball is the source tree without the history: ~200 MiB over
@@ -303,9 +311,13 @@ image = (
         "ninja",
         "setuptools-rust>=1.10",
     )
-    # torchaudio against the torch above (see TORCH_WHEELS): CPU ops only.
+    # torchaudio against the torch above (see TORCH_WHEELS): CPU ops only.  GCC
+    # for the link as well as the compiles: add_python's interpreter was built
+    # with clang and records `clang++` as the C++ linker (LDCXXSHARED), which this
+    # image does not have -- setuptools would link the extension with it.
     .run_commands(
-        "USE_CUDA=0 pip install --no-build-isolation --no-deps"
+        "CC=gcc CXX=g++ LDSHARED='gcc -shared' LDCXXSHARED='g++ -shared' USE_CUDA=0"
+        " pip install --no-build-isolation --no-deps"
         f" git+https://github.com/pytorch/audio.git@{TORCHAUDIO_REF}",
         "python -c 'import torchaudio, torchaudio.compliance.kaldi; print(torchaudio.__version__)'",
     )
@@ -524,6 +536,7 @@ def run_suite(
     assets: bool = True,
     paths: str = "",
     gpu: str = "",
+    commit: str = "",
 ) -> dict:
     """Run one family from ci/gpu_suites.py, or the comma-separated *paths*.
 
@@ -544,6 +557,10 @@ def run_suite(
     # MAX_JOBS: ninja's own default counts the host's cores, not this container's
     # limit, and a compile that reaches here would oversubscribe the memory.
     env = {**os.environ, "OASR_JIT_DIR": jit, "MAX_JOBS": str(int(GPU_CPU[1]))}
+    # The uploaded tree has no .git: the launcher's commit, for what records it
+    # (a benchmark run's provenance).
+    if commit:
+        env["OASR_GIT_COMMIT"] = commit
     if assets:
         env.update(_asset_env())
     device = torch.cuda.get_device_name()
@@ -790,7 +807,10 @@ def main(
                 f"<= {COMPILE_TIMEOUT_S // 60} min (<= ${cost:.2f})"
             )
     for g in [] if compile_only else targets:
-        cost = _usd(timeout_s, g, GPU_CPU[1], GPU_MEMORY_MIB[1]) * len(names)
+        cost = sum(
+            _usd(timeout_s, g, GPU_CPU[1], SUITE_MEMORY_MIB.get(n, GPU_MEMORY_MIB)[1])
+            for n in names
+        )
         worst += cost
         print(
             f"        test    {g:<13} {GPU_ARCH[g]:<7} {len(names)} run(s), each "
@@ -806,14 +826,18 @@ def main(
         print("--dry-run: nothing spawned")
         return
 
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), capture_output=True, text=True
+    ).stdout.strip()
+
     def _spawn_runs(cc: str) -> list:
         return [
             (
                 g,
                 name,
-                run_suite.with_options(gpu=g, timeout=timeout_s).spawn(
-                    name, strict, extra, assets, paths, g
-                ),
+                run_suite.with_options(
+                    gpu=g, timeout=timeout_s, memory=SUITE_MEMORY_MIB.get(name, GPU_MEMORY_MIB)
+                ).spawn(name, strict, extra, assets, paths, g, commit),
             )
             for g in by_cc[cc]
             for name in names

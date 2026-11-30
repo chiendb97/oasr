@@ -65,6 +65,16 @@ def _layout_count(ckpt: str, scheme=INT8_W8A8) -> int:
     return len(QuantizationSpec.for_model(model, scheme).groups[0].targets)
 
 
+def _fp8_lane_here() -> str:
+    """The lane fp8_w8a8 takes on this GPU for a Conformer-width layer."""
+    from oasr.jit.core import _get_target_sm
+    from oasr.quantization.kernels.lanes import choose_lane
+
+    lane, why = choose_lane(FP8_W8A8, 256, 256, torch.float16, _get_target_sm())
+    assert lane is not None, why
+    return lane.name
+
+
 def _waves(n: int):
     import soundfile as sf
 
@@ -273,5 +283,7 @@ class TestRealCheckpoint:
             finally:
                 del engine
                 torch.cuda.empty_cache()
-            assert info["schemes"] == ["fp8_w8a8"] and info["lanes"] == ["cutlass_sm89_fp8"]
+            # The lane is the GPU's: the mma.sync kernel on sm89/sm120, the native
+            # Hopper / Blackwell one on sm90 / sm100 (docs/quantization.md).
+            assert info["schemes"] == ["fp8_w8a8"] and info["lanes"] == [_fp8_lane_here()]
             assert all(texts), mode

@@ -61,8 +61,16 @@ def _git(*args: str) -> str:
 
 
 def git_info() -> Dict[str, Any]:
+    """The commit a run measured.  Without a checkout -- a container built from an
+    uploaded tree, a source tarball -- it is ``OASR_GIT_COMMIT``, which a launcher
+    that knew it sets (``ci/modal_app.py`` does), and empty otherwise; whether such
+    a tree was dirty is unknown (``None``)."""
+    commit = _git("rev-parse", "HEAD")
+    if not commit:
+        commit = os.environ.get("OASR_GIT_COMMIT", "").strip()
+        return {"commit": commit, "short": commit[:7], "branch": "", "dirty": None}
     return {
-        "commit": _git("rev-parse", "HEAD"),
+        "commit": commit,
         "short": _git("rev-parse", "--short", "HEAD"),
         "branch": _git("rev-parse", "--abbrev-ref", "HEAD"),
         "dirty": bool(_git("status", "--porcelain")),

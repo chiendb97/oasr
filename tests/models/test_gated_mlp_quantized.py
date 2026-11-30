@@ -37,6 +37,15 @@ from oasr.quantization import (
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
+
+def _fused_lane_here() -> bool:
+    """Whether a fused gated-MLP lane is built for this GPU: sm80/86/89/120.  On
+    Hopper and data-center Blackwell every row takes the two GEMMs."""
+    from oasr.jit import mlp as jit_mlp
+
+    return jit_mlp._cxx_probe() is not None or jit_mlp._capability_probe() is not None
+
+
 D, H = 64, 128
 
 
@@ -117,10 +126,11 @@ class TestObserved:
         precision calibration twin on CUDA used to skip the fused kernel's rows."""
         mlp = _mlp().cuda().to(dtype)
         x = torch.randn(4, D, device="cuda", dtype=dtype)  # inside the fused band
+        fused = _fused_lane_here()
         seen: List[int] = []
         with torch.no_grad():
             mlp(x)
-            assert fused_calls, "4 rows should take the fused kernel when unobserved"
+            assert fused_calls or not fused, "4 rows should take the fused kernel when unobserved"
             fused_calls.clear()
             handle = mlp.up_proj.register_forward_pre_hook(
                 lambda m, args: seen.append(args[0].shape[0])
@@ -133,7 +143,7 @@ class TestObserved:
             # Same function either way: two GEMMs instead of the dual-B kernel.
             torch.testing.assert_close(got, _legacy_forward(mlp, x), rtol=2e-2, atol=2e-2)
             mlp(x)
-        assert fused_calls, "the hook's removal returns the block to the fused kernel"
+        assert fused_calls or not fused, "the hook's removal returns the block to the fused kernel"
 
 
 class TestQuantized:
