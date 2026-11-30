@@ -206,6 +206,9 @@ class CMakeBuild(build_ext):
         # CMake configuration
         cmake_args = [
             f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={ext_dir}",
+            # FindPython's spelling, and pybind11's legacy one: build against the
+            # interpreter pip is building for, not the first python3 on PATH.
+            f"-DPython_EXECUTABLE={sys.executable}",
             f"-DPYTHON_EXECUTABLE={sys.executable}",
             "-DBUILD_PYTHON=ON",
         ]
@@ -227,6 +230,11 @@ class CMakeBuild(build_ext):
         # architecture").  Give it the same list, in its spelling.
         cmake_env = dict(os.environ)
         cmake_env.setdefault("TORCH_CUDA_ARCH_LIST", _torch_arch_list(cuda_arch))
+
+        # A distributable wheel (ci/wheels/build.sh): no build-machine paths in
+        # _C's RUNPATH.  Off for `pip install -e .`, whose _C keeps them.
+        if os.environ.get("OASR_WHEEL_BUILD", "0") == "1":
+            cmake_args.append("-DOASR_WHEEL=ON")
 
         if os.environ.get("OASR_USE_K2", "0") == "1":
             cmake_args.append("-DOASR_USE_K2=ON")

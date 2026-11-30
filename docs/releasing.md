@@ -1,0 +1,119 @@
+# Releasing
+
+A release is one commit, tagged `vX.Y.Z`, from which `.github/workflows/release.yml`
+builds every artifact, checks it and publishes it. This page covers the PyPI channel:
+what is published, how a wheel is built, what is checked, the one-time setup, and the
+steps of a release.
+
+## What PyPI gets
+
+| Artifact | Contents |
+|---|---|
+| `oasr_server-X.Y.Z.tar.gz` | The sdist: the Python package, the CMake project for `oasr._C`, the Rust workspace for `oasr._core`, the kernel sources and CUTLASS's two include roots (`MANIFEST.in`), the notices |
+| `oasr_server-X.Y.Z-cp3{10,11,12,13}-…-manylinux_2_28_x86_64.whl` | One wheel per CPython, each built **from the sdist** |
+
+The package is `oasr-server` and imports as `oasr`. Never publish it as `oasr`:
+that PyPI project is unrelated.
+
+A wheel contains `oasr._C` (the CPU decoders and Python bindings, built against
+libtorch), `oasr._core` (the Rust serving front-end, stripped of debug info), the
+Python package, the kernel sources the JIT compiles on the user's machine
+(`oasr/_data/`), and `LICENSE`, `NOTICE` and `THIRD_PARTY_LICENSES.md` in its
+`.dist-info/licenses/`. It does **not** contain:
+
+- **libtorch or any CUDA library.** `_C` links the user's torch, which pip installs
+  as a dependency; a vendored copy would load beside torch's own. `_C` links
+  libtorch's C++ API, so a wheel works with the torch minor it was built against
+  and no other — hence `torch>=2.12,<2.13` in the metadata. Moving to a new torch
+  minor is a rebuild and a new release.
+- **A CUDA toolkit.** Kernels compile on first use, so the user's machine needs
+  `nvcc` and a host compiler. The container image brings both.
+
+## How a wheel is built
+
+`ci/wheels/build.sh` runs inside the pinned `quay.io/pypa/manylinux_2_28_x86_64`
+image. The same command works locally:
+
+```bash
+python -m build --sdist --outdir dist/
+docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/dist" \
+  -e OASR_SDIST=/dist/oasr_server-0.1.0.tar.gz -e PYTHONS="3.12" \
+  quay.io/pypa/manylinux_2_28_x86_64:2026.11.21-1 bash /src/ci/wheels/build.sh
+```
+
+| Step | Why |
+|---|---|
+| The manylinux_2_28 image (glibc 2.28) | Rust links against the build machine's glibc: `_core` built on a current distribution required `GLIBC_2.39`. PyTorch's own wheels are manylinux_2_28, so no older glibc could run OASR anyway. |
+| Four CUDA 13.0 toolkit packages (nvcc, cudart, nvrtc, the driver stub) | `oasr._C` compiles no device code, but `CMakeLists.txt` declares the CUDA language and torch's exported CMake targets name cudart, the driver and nvrtc as link libraries. `_C` links with `--as-needed`, so none of them ends up in it. |
+| `torch` installed with `--no-deps` | Only its headers, its CMake config and the libraries `_C` links. PyPI's torch is the CUDA 13 build. |
+| `OASR_WHEEL_BUILD=1` | CMake's `OASR_WHEEL` option: `_C`'s RUNPATH is `$ORIGIN/../torch/lib` instead of the build machine's library directories. |
+| `CARGO_PROFILE_RELEASE_STRIP=debuginfo` | `_core` without its line tables: smaller wheels, the dev build unchanged. |
+| `auditwheel repair --exclude 'libtorch*.so' --exclude 'libc10*.so' --exclude 'libcudart.so.*'` | Tags the wheel manylinux_2_28 after checking it, and leaves torch's libraries to torch. |
+
+The toolchain versions — CUDA, torch, Rust, `protoc` — are pinned at the top of
+the script, and the image tag in `release.yml`.
+
+## What is checked before publishing
+
+`ci/wheels/check_wheel.py` runs in two modes. Statically, on each wheel:
+
+- the platform tag is `manylinux_2_28_x86_64`, and the file is under PyPI's 100 MB limit;
+- the kernel sources, CUTLASS and the notices are in it, and tests, bytecode and
+  vendored libraries are not;
+- `Requires-Python`, the torch requirement and the license expression;
+- for `_C` and `_core`: no glibc symbol newer than 2.28, no library outside the
+  system's and torch's, the expected RUNPATH, and no debug info in `_core`.
+
+`twine check --strict`, `check-wheel-contents` and `auditwheel show` run beside it.
+Then, with `--installed`, in a fresh virtual environment outside the checkout
+where the wheel was installed from the file with its dependencies from PyPI:
+`import oasr` reads the bundled sources, `_C` and `_core` load against the
+installed torch (2.12, CUDA 13), and the console scripts run.
+
+The workflow has no GPU. On a GPU host, the same script compiles two kernels from
+an empty JIT cache and runs an in-process transcription:
+
+```bash
+python -m venv /tmp/oasr-venv && /tmp/oasr-venv/bin/pip install dist/oasr_server-*-cp312-*.whl
+cd /tmp && /tmp/oasr-venv/bin/python /path/to/oasr/ci/wheels/check_wheel.py --installed --gpu \
+  --transcribe openai/whisper-tiny /path/to/audio.wav
+```
+
+## One-time setup
+
+Publishing uses PyPI's trusted publishing: the workflow proves its identity to
+PyPI with a short-lived OIDC token, and no API token is stored anywhere.
+
+1. **PyPI** — <https://pypi.org/manage/account/publishing/>, *Add a new pending
+   publisher*: PyPI project name `oasr-server`, owner `chiendb97`, repository
+   `oasr`, workflow `release.yml`, environment `pypi`. The project is created by
+   the first upload; until then the name is not reserved.
+2. **TestPyPI** — the same at <https://test.pypi.org/manage/account/publishing/>,
+   with environment `testpypi`. TestPyPI is a separate index with separate
+   accounts.
+3. **GitHub environments** — *Settings → Environments*:
+   - `testpypi`: no reviewers needed.
+   - `pypi`: *Required reviewers* (the maintainers), and *Deployment branches and
+     tags* restricted to the tag pattern `v*`. This is the approval gate: the
+     `pypi` job waits for it.
+
+## Cutting a release
+
+1. **Dry run.** *Actions → release → Run workflow* on `main`, with `testpypi`
+   ticked. It builds, checks, uploads `X.Y.Z.devN` to TestPyPI and installs it
+   back. Run it whenever the build changes; each run uploads a new dev version.
+2. **Validate on GPUs.** The GPU suites and the accuracy gate on the release
+   commit (`test-gpu-modal.yml`, or `modal run ci/modal_app.py::main --gpus all`),
+   and `check_wheel.py --installed --gpu` on a wheel from the dry run.
+3. **Date it.** In one PR: the `CHANGELOG.md` heading becomes
+   `## [X.Y.Z] - YYYY-MM-DD`, and `CITATION.cff` gets the same
+   `date-released`. `python scripts/check_release_metadata.py --release vX.Y.Z`
+   must pass.
+4. **Tag** the merged commit and push the tag:
+   `git tag -a vX.Y.Z -m "OASR X.Y.Z" && git push origin vX.Y.Z`.
+5. **Approve.** The run publishes to TestPyPI, installs the release back from
+   it and checks that TestPyPI serves byte-identical files, then waits on the
+   `pypi` environment. Approve it to publish to PyPI.
+
+PyPI never accepts a filename twice, even after a deletion, so a broken release
+is fixed forward with a new version, and the bad one is *yanked*, not deleted.
