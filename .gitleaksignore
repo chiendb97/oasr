@@ -1,0 +1,17 @@
+# gitleaks: findings reviewed and confirmed not to be secrets (release.yml runs
+# `gitleaks git` over the whole history).  One fingerprint per line:
+# <commit>:<file>:<rule>:<line>.
+#
+# generic-api-key on ci/wer-reference.json: entries whose field is literally
+# named "key" and holds a model-row name (whisper_kv_fp8, whisper_fp8_rtn,
+# whisper_w8a8_sq_conv) -- high entropy, not a credential.
+# generic-api-key on docs/quantization.md: "... bytes per token, 163,840 ->",
+# a KV-cache size in a table.
+310443a37c71035897f2a7fefca2be984741827f:ci/wer-reference.json:generic-api-key:288
+310443a37c71035897f2a7fefca2be984741827f:ci/wer-reference.json:generic-api-key:328
+310443a37c71035897f2a7fefca2be984741827f:docs/quantization.md:generic-api-key:296
+513ef334890c79be0ae85a1e341d39b11d1d4ea6:ci/wer-reference.json:generic-api-key:288
+513ef334890c79be0ae85a1e341d39b11d1d4ea6:ci/wer-reference.json:generic-api-key:328
+513ef334890c79be0ae85a1e341d39b11d1d4ea6:docs/quantization.md:generic-api-key:296
+cc27e3cd79be77da894b1174b285998137065983:ci/wer-reference.json:generic-api-key:446
+e8821c74b675a49c14be2c1b191ef52ca871766c:ci/wer-reference.json:generic-api-key:446

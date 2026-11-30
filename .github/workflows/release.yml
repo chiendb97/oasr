@@ -5,6 +5,7 @@ name: release
 #   sdist ─► wheels (cp310–cp313, from the sdist) ─► check ─┬─► testpypi ─► verify-testpypi ─► pypi ─┐
 #                                                            ├─► image (from the cp312 wheel) ─────────┼─► ghcr ─┐
 #   source (repo + CUTLASS headers; must build a wheel) ─────┴─► github-release (draft) ─────────────────┴─────────┴─► publish-release
+#   audit (RustSec advisories, gitleaks over the history) ── gates testpypi and github-release
 #
 # * A `v*` tag runs all of it.  The tag must equal `v<oasr.__version__>`, and
 #   the CHANGELOG entry and CITATION.cff must be dated
@@ -198,9 +199,52 @@ jobs:
           cp ci/wheels/check_wheel.py /tmp/
           cd /tmp && /tmp/venv/bin/python check_wheel.py --installed
 
+      # Known vulnerabilities in what that install resolved.  Reported, not
+      # gating: the findings that matter come from torch's own pins (torch pins
+      # setuptools, and a torch fix can need a minor this release cannot take);
+      # the Rust side, whose lock file is ours, gates in `audit`.
+      - name: pip-audit (report only)
+        continue-on-error: true
+        run: |
+          /tmp/venv/bin/pip freeze --exclude oasr-server > /tmp/frozen.txt
+          pipx run pip-audit -r /tmp/frozen.txt --no-deps --disable-pip --progress-spinner off \
+            || echo "::warning title=pip-audit::known vulnerabilities in the resolved dependencies (see this step)"
+
+  audit:
+    name: supply chain
+    runs-on: ubuntu-latest
+    steps:
+      # The whole history, for the secrets scan.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.2
+
+      # RustSec advisories, duplicate and banned crates, and registries.  The
+      # reviewed exceptions, each with its reason, are in rust/deny.toml.
+      - name: cargo deny check advisories bans sources
+        working-directory: rust
+        run: cargo deny check advisories bans sources
+
+      # Every commit, not only the tree.  Reviewed false positives are listed,
+      # with why, in .gitleaksignore.
+      - name: gitleaks
+        env:
+          GITLEAKS_VERSION: 8.30.1
+        run: |
+          base=https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION
+          curl -sSfL -o /tmp/gitleaks.tgz "$base/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o /tmp/checksums.txt "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          (cd /tmp && grep "linux_x64.tar.gz" checksums.txt | sed "s#gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz#gitleaks.tgz#" | sha256sum -c -)
+          tar xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+          /tmp/gitleaks git --redact --no-banner .
+
   testpypi:
     name: publish to TestPyPI
-    needs: [sdist, check]
+    needs: [sdist, check, audit]
     if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.testpypi)
     runs-on: ubuntu-latest
     environment:
@@ -432,7 +476,7 @@ jobs:
 
   github-release:
     name: draft the GitHub Release
-    needs: [sdist, check, source, image]
+    needs: [sdist, check, audit, source, image]
     runs-on: ubuntu-latest
     permissions:
       contents: write

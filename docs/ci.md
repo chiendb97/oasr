@@ -397,9 +397,12 @@ mean an image build per arch for no coverage.
 The base is `nvidia/cuda:13.0.x-devel`, not `-runtime`, because the JIT shells
 out to `nvcc` at run time, and CUDA 13 because sm_100 is built for the
 `sm_100f` family target, which nvcc 12.8 rejects -- a 12.8 image compiled
-nothing for a B200. Torch, torchaudio and torchcodec are pinned as a set from
-the matching `cu130` index (`cu132`, which the tuning image uses, has no
-torchaudio).
+nothing for a B200. Torch is the release's: 2.12 from the `cu130` index, the
+build the PyPI wheels are made against, with torchcodec 0.13 beside it.
+torchaudio has no release for torch 2.12 (its last, 2.11, does not load against
+it), so the image builds it from the `v2.11.0` tag against that torch, CPU ops
+only, in a cached layer: the suite uses it as an oracle and to read audio, while
+OASR itself no longer imports it.
 
 **`3rdparty/cutlass` is not uploaded.** It is 26 069 files and 2.0 GiB, and it
 was going into the image context on every `modal run`, dwarfing the code change

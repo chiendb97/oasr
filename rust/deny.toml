@@ -34,3 +34,17 @@ confidence-threshold = 0.9
 [licenses.private]
 # The workspace's own crates (Apache-2.0, like the repository).
 ignore = true
+
+[advisories]
+# Reviewed exceptions only: each says why OASR is not exposed and what removes
+# it.  Anything else on the RustSec database fails `cargo deny check advisories`
+# (the release workflow runs it).
+ignore = [
+    # PyO3 0.22's `PyString::from_object` forwards a `&str` to CPython without a
+    # nul terminator.  Neither OASR nor numpy 0.22 calls it.  Fixed in PyO3
+    # 0.24.1; the PyO3 upgrade (also what Python 3.14 needs) removes this entry.
+    { id = "RUSTSEC-2025-0020", reason = "PyString::from_object is never called (OASR, numpy 0.22); removed by the PyO3 upgrade" },
+    # `PyCFunction::new_closure` lacks a `Sync` bound on its closure.  OASR and
+    # numpy 0.22 never create closures through it.  Same upgrade.
+    { id = "RUSTSEC-2026-0177", reason = "PyCFunction::new_closure is never called (OASR, numpy 0.22); removed by the PyO3 upgrade" },
+]
