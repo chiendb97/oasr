@@ -1,9 +1,9 @@
 # Releasing
 
 A release is one commit, tagged `vX.Y.Z`, from which `.github/workflows/release.yml`
-builds every artifact, checks it and publishes it. This page covers two channels, PyPI
-and the container image on GHCR: what is published, how each is built, what is checked,
-the one-time setup, and the steps of a release.
+builds every artifact, checks it and publishes it. This page covers the three channels —
+PyPI, the container image on GHCR, and the GitHub Release — what each gets, how it is
+built and checked, the one-time setup, and the steps of a release.
 
 ## What PyPI gets
 
@@ -113,6 +113,28 @@ file through `/v1/audio/transcriptions`, reads `/metrics` and Docker's health st
 stops it with SIGTERM (it must exit 0), and starts it again on the same volume, timing
 the cold and the warm start.
 
+## The GitHub Release
+
+| File | What it is |
+|---|---|
+| `oasr-X.Y.Z-src.tar.gz` | The repository at the tag — tests, benchmarks and docs included — with CUTLASS's `include/`, `tools/util/include/` and license from the commit `3rdparty/cutlass` pins |
+| `oasr_server-X.Y.Z.tar.gz`, `oasr_server-X.Y.Z-cp3*-manylinux_2_28_x86_64.whl` | The files PyPI gets, byte for byte |
+| `SHA256SUMS` | The checksums of all of the above: `sha256sum --check --ignore-missing SHA256SUMS` |
+
+GitHub adds its own *Source code* archives to every release. They leave out the CUTLASS
+submodule, and nothing compiles without it, hence the separate tarball.
+`ci/release/source_tarball.sh` builds it — `git archive` of the commit, plus the
+CUTLASS part from the submodule, which must be at the commit the repository pins — and
+it is reproducible: the same commit gives the same bytes. The `source` job attaches it
+only after building a wheel from it alone, with no `.git`, in the manylinux image.
+
+The notes are the version's `CHANGELOG.md` entry, followed by how to install that
+version from each channel, the image's digest and how to check the downloads
+(`scripts/release_notes.py`). So the CHANGELOG entry is what to edit; the release
+page is generated. The release is created as a **draft** as soon as the artifacts are
+checked, for the maintainers to read, and published last, once PyPI and GHCR have the
+version.
+
 ## One-time setup
 
 Publishing uses PyPI's trusted publishing: the workflow proves its identity to
@@ -149,10 +171,11 @@ PyPI with a short-lived OIDC token, and no API token is stored anywhere.
    must pass.
 4. **Tag** the merged commit and push the tag:
    `git tag -a vX.Y.Z -m "OASR X.Y.Z" && git push origin vX.Y.Z`.
-5. **Approve.** The run publishes to TestPyPI, installs the release back from
-   it and checks that TestPyPI serves byte-identical files, then waits on the
-   `pypi` environment. Approve it to publish to PyPI; the image's `X.Y.Z`, `X.Y`
-   and `latest` tags follow.
+5. **Review and approve.** The run drafts the GitHub Release with every file
+   and the notes; read it. It publishes to TestPyPI, installs the release back
+   from it and checks that TestPyPI serves byte-identical files, then waits on
+   the `pypi` environment. Approve it to publish to PyPI; the image's `X.Y.Z`,
+   `X.Y` and `latest` tags follow, and the GitHub Release is published last.
 
 PyPI never accepts a filename twice, even after a deletion, so a broken release
 is fixed forward with a new version, and the bad one is *yanked*, not deleted.
