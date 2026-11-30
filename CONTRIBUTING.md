@@ -42,8 +42,9 @@ cp .env.example .env                 # then edit the checkpoint and audio paths
 set -a; source .env; set +a          # every test and benchmark command assumes this
 ```
 
-Requirements: CUDA ≥ 11.8, an NVIDIA GPU of compute capability 7.5 or newer,
-Python ≥ 3.10, CMake ≥ 3.18, a Rust toolchain and `protobuf-compiler`.
+Requirements: a CUDA 13 toolkit, an NVIDIA GPU of compute capability 7.5 or
+newer on a driver that supports CUDA 13 (R580 or newer), Python 3.10 to 3.13,
+PyTorch 2.12, CMake ≥ 3.18, a Rust toolchain and `protobuf-compiler`.
 
 ## Making a change
 

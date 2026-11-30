@@ -370,6 +370,14 @@ CUTLASS is the **`3rdparty/cutlass` git submodule, pinned to v4.6.1**.
 Nothing links it: every CUTLASS kernel is JIT-compiled, so `oasr/jit/env.py`
 hands the include directories to `nvcc` at runtime.
 
+An installed package has no checkout beside it, so the build copies what the
+JIT reads — `csrc/`, `include/`, and CUTLASS's `include/`,
+`tools/util/include/` and license — into `oasr/_data/` at the same relative
+paths (`setup.py`'s `KERNEL_SOURCES`), about 3 MB compressed. `env.py` takes
+the checkout when the package sits in one, else that copy, and the JIT cache
+key abstracts either root, so a wheel and a checkout with the same sources
+share compiled modules.
+
 Its `version.h` is folded into the JIT cache key. Without that, `build_and_load`
 short-circuits on an existing `.so` and a submodule bump keeps silently loading
 binaries built against the old headers. **Editing a vendored CUTLASS header

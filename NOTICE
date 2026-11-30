@@ -1,0 +1,74 @@
+OASR (Open Automatic Speech Recognition)
+Copyright 2024-2026 OASR Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It includes, links or is derived from the third-party software listed below.
+The full license texts are in THIRD_PARTY_LICENSES.md, which ships with every
+distribution: the source tree, the sdist and wheels on PyPI (in the
+.dist-info/licenses/ directory), and the container image
+(/usr/share/doc/oasr/).
+
+-------------------------------------------------------------------------------
+Shipped with the package
+-------------------------------------------------------------------------------
+
+NVIDIA CUTLASS (https://github.com/NVIDIA/cutlass), BSD-3-Clause.
+  Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  Its C++ header trees (include/ and tools/util/include/) are distributed, as
+  3rdparty/cutlass/ in the source tree and oasr/_data/3rdparty/cutlass/ in an
+  installed package, and compiled into OASR's kernels on the user's machine.
+  Its license is beside them (LICENSE.txt).  No CUTLASS Python DSL file is
+  distributed.
+
+-------------------------------------------------------------------------------
+Compiled into the distributed binaries
+-------------------------------------------------------------------------------
+
+oasr._C (the CPU decoders and Python bindings) is compiled against:
+  pybind11 (https://github.com/pybind/pybind11), BSD-3-Clause.
+    Copyright (c) 2016 Wenzel Jakob <wenzel.jakob@epfl.ch>, All rights reserved.
+  PyTorch (https://github.com/pytorch/pytorch) headers, BSD-3-Clause-style.
+    Copyright (c) 2016- Facebook, Inc and the other holders listed in its
+    license.  libtorch itself is not distributed: it comes from the user's
+    torch installation.
+
+oasr._core (the Rust serving front-end, also built as the oasr-server binary)
+statically links the Rust crates listed in THIRD_PARTY_LICENSES.md, under
+Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, BSL-1.0, Unicode-3.0, Unlicense,
+Zlib and MPL-2.0 licenses.  The MPL-2.0 crates are the Symphonia audio
+decoders (symphonia and symphonia-*, https://github.com/pdeljanov/Symphonia),
+used unmodified; their source code is available from that repository and from
+https://crates.io/crates/symphonia at the versions recorded in rust/Cargo.lock.
+
+-------------------------------------------------------------------------------
+Source code derived from other projects
+-------------------------------------------------------------------------------
+
+WeNet (https://github.com/wenet-e2e/wenet), Apache-2.0.
+  Copyright (c) 2020-2021 Mobvoi Inc.
+  The CPU CTC prefix beam search and its utilities (csrc/decoder/ctc/cpu/).
+
+icefall (https://github.com/k2-fsa/icefall), Apache-2.0.
+  Copyright 2022-2023 Xiaomi Corp. (authors: Daniel Povey, Zengwei Yao)
+  The Zipformer2 encoder modules (oasr/models/zipformer/).
+
+FlashInfer (https://github.com/flashinfer-ai/flashinfer), Apache-2.0.
+  Copyright (c) 2023 by FlashInfer team.
+  The JIT build infrastructure (oasr/jit/cpp_ext.py, oasr/jit/cubin_loader.py).
+
+FlashAttention (https://github.com/Dao-AILab/flash-attention), BSD-3-Clause.
+  Copyright (c) 2022, the respective contributors, as shown by the AUTHORS file.
+  The structure of the CuTe DSL attention helpers (oasr/kernels/cute/).
+
+FunASR (https://github.com/modelscope/FunASR), MIT.
+  Copyright (c) 2025 FunASR
+  The transcript post-processing ``sentence_postprocess``
+  (oasr/tokenizers/funasr_char.py).
+
+torchaudio (https://github.com/pytorch/audio), BSD-2-Clause.
+  Copyright (c) 2017 Facebook Inc. (Soumith Chintala)
+  The Slaney mel filterbank arithmetic (oasr/features/mel.py).
+
+Model weights are not distributed with OASR.  A checkpoint downloaded or
+converted for use with it remains under its own license.

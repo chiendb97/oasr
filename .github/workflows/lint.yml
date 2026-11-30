@@ -45,6 +45,11 @@ jobs:
       # backend, and the failure mode is silence.
       - run: python ci/gpu_suites.py --check
 
+      # The version (oasr/__init__.py, rust/Cargo.toml, CITATION.cff, the
+      # CHANGELOG entry), the CUDA architecture lists and the Python classifiers
+      # are each repeated in several files; this fails when they drift apart.
+      - run: python scripts/check_release_metadata.py
+
   mypy:
     name: python (mypy ratchet)
     runs-on: ubuntu-latest
@@ -120,3 +125,33 @@ jobs:
       - name: cargo test
         working-directory: rust
         run: cargo test
+
+  licenses:
+    name: rust (licenses / third-party notices)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Pinned: cargo-about's output *is* THIRD_PARTY_LICENSES.md, so another
+      # version can make a current file look stale.  Keep in step with the
+      # install line in scripts/third_party_licenses.py's docstring.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.2,cargo-about@0.9.3
+
+      # Every crate linked into oasr._core must carry a license on the reviewed
+      # allow-list in rust/deny.toml.
+      - name: cargo deny check licenses
+        working-directory: rust
+        run: cargo deny check licenses
+
+      # The notices that ship in the wheel, the sdist and the image must list
+      # the crates Cargo.lock actually resolves.
+      - name: THIRD_PARTY_LICENSES.md is current
+        run: python scripts/third_party_licenses.py --check

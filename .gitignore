@@ -15,6 +15,9 @@ cmake-build-*/
 .cargo/config.toml
 rust/.cargo/config.toml
 
+# Kernel sources setup.py's build_py bundles into a built package (oasr/jit/env.py)
+oasr/_data/
+
 # Python
 __pycache__/
 *.py[cod]

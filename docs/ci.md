@@ -5,7 +5,7 @@ the fast half of them locally.
 
 | Workflow | Runner | Trigger | Gates |
 |---|---|---|---|
-| `lint.yml` | GitHub-hosted | push to `main`, every PR | black, isort, ruff, the mypy ratchet, `cargo fmt`, `cargo clippy -D warnings`, `cargo test` |
+| `lint.yml` | GitHub-hosted | push to `main`, every PR | black, isort, ruff, the mypy ratchet, the release-metadata check, `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, `cargo deny check licenses` and a current `THIRD_PARTY_LICENSES.md` |
 | `test-cpu.yml` | GitHub-hosted | push to `main`, every PR | `pytest tests/` on Python 3.10 + 3.12 with no GPU, behind a `--min-passed` coverage floor |
 | `test-gpu.yml` | self-hosted `oasr-gpu` | nightly + manual | the full suite **with `--strict-assets`**, split per family, plus the `slow` and `concurrent` markers |
 | `test-gpu-modal.yml` | GitHub-hosted → Modal GPU | manual only | the same per-family split, on one rented accelerator per architecture (sm_80 / 89 / 90 / 100 / 120) |
@@ -20,10 +20,24 @@ black --check oasr/ tests/ benchmarks/ scripts/ ci/
 isort --check-only oasr/ tests/ benchmarks/ scripts/ ci/
 ruff check oasr/ tests/ benchmarks/ scripts/ ci/
 python scripts/mypy_ratchet.py
+python scripts/check_release_metadata.py
 
 cd rust && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 cd rust && cargo clippy -p oasr-core --lib -- -D warnings
+
+# Licenses (cargo install --locked cargo-deny; cargo install --locked cargo-about --features cli)
+cd rust && cargo deny check licenses
+python scripts/third_party_licenses.py --check
 ```
+
+`check_release_metadata.py` holds together the facts a release repeats: the
+version (`oasr/__init__.py` is the source; `rust/Cargo.toml`, `CITATION.cff`
+and the `CHANGELOG.md` entry must match it), the default CUDA architecture
+lists in `setup.py`, `CMakeLists.txt` and `oasr/jit/core.py`, and the Python
+classifiers against `requires-python`. The licenses job fails on a Rust crate
+whose license is not on `rust/deny.toml`'s reviewed allow-list, and on a
+`THIRD_PARTY_LICENSES.md` that no longer matches `Cargo.lock`; cargo-about is
+pinned there because its output is the file.
 
 Or install the hooks and let them run on commit:
 

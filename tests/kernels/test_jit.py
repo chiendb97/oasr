@@ -226,6 +226,96 @@ if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
 
+class TestTheSourceRoot:
+    """Where the JIT reads ``csrc/``, ``include/`` and CUTLASS at run time.
+
+    An installed ``oasr/`` has ``site-packages`` for a parent, so a wheel that
+    looked only beside the package -- as every build did -- failed its first
+    kernel with ninja's "missing and no known rule to make it".  The build now
+    copies the sources into ``oasr/_data/`` (``setup.py``'s ``BuildPy``).
+    """
+
+    @staticmethod
+    def _sources(root):
+        (root / "csrc").mkdir(parents=True)
+        (root / "csrc" / "tvm_ffi_utils.h").write_text("// probe\n")
+        (root / "include" / "oasr").mkdir(parents=True)
+
+    def test_a_checkout_is_its_own_source_root(self, tmp_path):
+        from oasr.jit.env import resolve_source_root
+
+        package = tmp_path / "oasr"
+        package.mkdir()
+        self._sources(tmp_path)
+        assert resolve_source_root(package) == (tmp_path, "checkout")
+
+    def test_an_installed_package_reads_its_bundled_copy(self, tmp_path):
+        from oasr.jit.env import BUNDLED_DIRNAME, resolve_source_root
+
+        package = tmp_path / "site-packages" / "oasr"
+        package.mkdir(parents=True)
+        self._sources(package / BUNDLED_DIRNAME)
+        assert resolve_source_root(package) == (package / BUNDLED_DIRNAME, "bundled")
+
+    def test_a_checkout_wins_over_a_bundled_copy_beside_it(self, tmp_path):
+        """The checkout is the live tree; a bundle inside it could only be stale."""
+        from oasr.jit.env import BUNDLED_DIRNAME, resolve_source_root
+
+        package = tmp_path / "oasr"
+        self._sources(tmp_path)
+        self._sources(package / BUNDLED_DIRNAME)
+        assert resolve_source_root(package) == (tmp_path, "checkout")
+
+    def test_a_directory_that_merely_has_an_include_is_not_a_checkout(self, tmp_path):
+        """``site-packages/include`` exists in some environments."""
+        from oasr.jit.env import BUNDLED_DIRNAME, resolve_source_root
+
+        site = tmp_path / "site-packages"
+        (site / "include").mkdir(parents=True)
+        (site / "csrc").mkdir()
+        package = site / "oasr"
+        self._sources(package / BUNDLED_DIRNAME)
+        assert resolve_source_root(package)[1] == "bundled"
+
+    def test_no_sources_at_all_is_named_before_a_build_starts(self, tmp_path, monkeypatch):
+        import oasr.jit.core as core
+        from oasr.jit import env
+        from oasr.jit.env import resolve_source_root
+
+        package = tmp_path / "site-packages" / "oasr"
+        package.mkdir(parents=True)
+        assert resolve_source_root(package)[1] == "missing"
+
+        monkeypatch.setattr(env, "OASR_SOURCE_KIND", "missing")
+        src = tmp_path / "k.cu"
+        src.write_text("// empty\n")
+        spec = core.JitSpec(name="probe", sources=[src])
+        with pytest.raises(RuntimeError, match="'probe' cannot be compiled: .*not installed"):
+            spec._compile(str(tmp_path / "build" / "probe.so"))
+
+    def test_this_checkout_compiles_from_itself(self):
+        from oasr.jit import env
+
+        assert env.OASR_SOURCE_KIND == "checkout"
+        env.require_sources("anything")
+
+    def test_the_ninja_wheel_is_found_without_path(self, monkeypatch):
+        """`ninja` is a declared dependency, but its binary is on PATH only while
+        its environment is activated -- not for `/venv/bin/python -m ...`."""
+        pytest.importorskip("ninja")
+        from pathlib import Path
+
+        import oasr.jit.cpp_ext as cpp_ext
+
+        monkeypatch.setattr(cpp_ext.shutil, "which", lambda name: None)
+        cpp_ext.ninja_executable.cache_clear()
+        try:
+            found = Path(cpp_ext.ninja_executable())
+        finally:
+            cpp_ext.ninja_executable.cache_clear()
+        assert found.name == "ninja" and found.is_file()
+
+
 # ---------------------------------------------------------------------------
 # The CuTeDSL stream helper, shared by every compiled CuTeDSL callable
 # ---------------------------------------------------------------------------
@@ -1535,6 +1625,28 @@ class TestTheCacheKeyIsTheBuildNotTheCheckout:
         before = stamp("/here/3rdparty/cutlass/include", b"#define CUTLASS_MINOR 6\n")
         assert stamp("/elsewhere/cutlass/include", b"#define CUTLASS_MINOR 6\n") == before
         assert stamp("/here/3rdparty/cutlass/include", b"#define CUTLASS_MINOR 7\n") != before
+
+    def test_an_installed_package_and_a_checkout_share_a_key(self, spec, monkeypatch, tmp_path):
+        """The bundled root (``oasr/_data``) is abstracted like a checkout's, so a
+        wheel and a checkout with the same sources build each module once."""
+        from oasr.jit import env
+        from oasr.jit.cpp_ext import build_identity
+
+        identities = []
+        for root in (tmp_path / "checkout", tmp_path / "site-packages" / "oasr" / "_data"):
+            root = root.resolve()
+            for sub in ("csrc", "include", "3rdparty/cutlass/include"):
+                (root / sub).mkdir(parents=True)
+            monkeypatch.setattr(env, "OASR_PROJECT_ROOT", root)
+            monkeypatch.setattr(env, "OASR_CSRC_DIR", root / "csrc")
+            monkeypatch.setattr(env, "OASR_INCLUDE_DIR", root / "include")
+            cutlass = [str(root / "3rdparty" / "cutlass" / "include")]
+            monkeypatch.setattr(env, "OASR_CUTLASS_INCLUDE_DIRS", cutlass)
+            identity = build_identity(extra_cuda_cflags=spec.extra_cuda_cflags)
+            assert str(root) not in identity
+            assert "<oasr>/3rdparty/cutlass/include" in identity
+            identities.append(identity)
+        assert identities[0] == identities[1]
 
     def test_without_a_toolkit_the_key_still_answers(self, monkeypatch, tmp_path):
         """The CPU job computes keys and builds nothing; no nvcc must not raise there."""

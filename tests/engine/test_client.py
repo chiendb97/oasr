@@ -667,6 +667,38 @@ class TestCli:
         assert main(["transcribe", str(wav), "--url", server]) == 1
         assert "unsupported codec" in capsys.readouterr().err
 
+    def test_an_in_process_failure_exits_nonzero(self, wav, monkeypatch, capsys):
+        """The engine answers a failed request with finish_reason="error" and no
+        text; the CLI printed that as an empty transcript and exited 0."""
+        import oasr.cli as cli
+
+        ok = Transcription(text="hello", finish_reason="stop")
+        failed = Transcription(text="", finish_reason="error")
+        monkeypatch.setattr(cli, "_transcribe_locally", lambda args: [ok, failed])
+        assert cli.main(["transcribe", str(wav), str(wav), "--ckpt-dir", "/x"]) == 1
+        assert "1 of 2 file(s) failed" in capsys.readouterr().err
+
+    def test_in_process_audio_is_resampled_to_the_model_rate(self, tmp_path):
+        """With soxr, not torchaudio: torchaudio's last release does not load
+        against torch 2.12, which is what PyPI resolves."""
+        import torch
+
+        np = pytest.importorskip("numpy")
+        sf = pytest.importorskip("soundfile")
+        pytest.importorskip("soxr")
+        from oasr.cli import _load_audio
+
+        t = np.arange(8000, dtype=np.float32) / 8000.0
+        stereo = np.stack([np.sin(2 * np.pi * 440 * t)] * 2, axis=1) * 0.5
+        path = tmp_path / "8k.wav"
+        sf.write(str(path), stereo, 8000)
+        wav = _load_audio(str(path), 16000)
+        assert wav.dtype == torch.float32 and wav.dim() == 1
+        assert wav.numel() == 16000
+        # A 440 Hz tone survives: its peak is still where it was.
+        spectrum = np.abs(np.fft.rfft(wav.numpy()))
+        assert abs(int(spectrum.argmax()) - 440) <= 1
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

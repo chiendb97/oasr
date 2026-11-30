@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -448,6 +449,26 @@ def generate_ninja_build_for_op(
 # ---------------------------------------------------------------------------
 
 
+@functools.cache
+def ninja_executable() -> str:
+    """The ``ninja`` to run: the one on ``PATH``, else the ``ninja`` wheel's.
+
+    The wheel is a declared dependency, but its binary lands in the
+    environment's ``bin/``, which is on ``PATH`` only while that environment is
+    activated -- not for ``/venv/bin/python -m ...``, a service unit or most
+    container entrypoints.
+    """
+    found = shutil.which("ninja")
+    if found:
+        return found
+    try:
+        import ninja
+    except ImportError:
+        return "ninja"
+    candidate = Path(getattr(ninja, "BIN_DIR", "")) / "ninja"
+    return str(candidate) if candidate.is_file() else "ninja"
+
+
 def _get_num_workers() -> Optional[int]:
     max_jobs = os.environ.get("MAX_JOBS")
     if max_jobs is not None and max_jobs.isdigit():
@@ -475,7 +496,7 @@ def run_ninja(
     """
     workdir.mkdir(parents=True, exist_ok=True)
     command = [
-        "ninja",
+        ninja_executable(),
         "-v",
         "-C",
         str(workdir.resolve()),

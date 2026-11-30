@@ -19,6 +19,7 @@ from typing import Tuple
 import torch
 
 from .config import FeatureConfig
+from .mel import slaney_mel_filterbank
 from .registry import StreamingFraming
 
 __all__ = [
@@ -87,24 +88,14 @@ def _padded_hann_window(win_length: int, n_fft: int, device_str: str) -> torch.T
 def _mel_filters(sample_rate: int, n_fft: int, n_mels: int, device_str: str) -> torch.Tensor:
     """Slaney-normalized slaney-scale mel filterbank ``(n_mels, n_fft // 2 + 1)``.
 
-    ``torchaudio.functional.melscale_fbanks(norm="slaney", mel_scale="slaney")``
-    is the same table ``librosa.filters.mel`` builds — the one the HF feature
-    extractor uses, and which it prefers over ``transformers``'s own
-    ``mel_filter_bank`` for exactly this reason.  Verified against librosa at
-    ``(16 kHz, 512, 128)``: max absolute difference 2.6e-7, which is fp32
-    accumulation order, not a different filter.
+    :func:`~oasr.features.mel.slaney_mel_filterbank` is the same table
+    ``librosa.filters.mel`` builds — the one the HF feature extractor uses, and
+    which it prefers over ``transformers``'s own ``mel_filter_bank`` for exactly
+    this reason.  Verified against librosa at ``(16 kHz, 512, 128)``: max
+    absolute difference 2.6e-7, which is fp32 accumulation order, not a
+    different filter.
     """
-    from torchaudio.functional import melscale_fbanks
-
-    fb = melscale_fbanks(
-        n_freqs=n_fft // 2 + 1,
-        f_min=0.0,
-        f_max=sample_rate / 2.0,
-        n_mels=n_mels,
-        sample_rate=sample_rate,
-        norm="slaney",
-        mel_scale="slaney",
-    )  # (n_freqs, n_mels)
+    fb = slaney_mel_filterbank(n_fft // 2 + 1, n_mels, sample_rate)  # (n_freqs, n_mels)
     table: torch.Tensor = fb.t().contiguous().to(torch.device(device_str))
     return table
 

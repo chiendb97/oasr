@@ -1,6 +1,7 @@
 [build-system]
 requires = [
-    "setuptools>=61.0",
+    # 77: PEP 639 -- `license` as an SPDX expression, and `license-files`.
+    "setuptools>=77.0",
     "wheel",
     "cmake>=3.18",
     "pybind11>=2.10",
@@ -11,15 +12,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oasr-server"
-version = "0.1.0"
+# One version, in oasr/__init__.py (see [tool.setuptools.dynamic]);
+# scripts/check_release_metadata.py holds rust/Cargo.toml and CITATION.cff to it.
+dynamic = ["version"]
 description = "High-performance CUDA inference and serving engine for speech recognition: Whisper, Conformer, Zipformer, RNN-T, Paraformer and speech-LLMs behind an OpenAI-compatible API"
 readme = "README.md"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+# NOTICE carries the attributions, THIRD_PARTY_LICENSES.md the license texts of
+# the Rust crates linked into oasr._core.  CUTLASS's license travels with its
+# headers (oasr/_data/3rdparty/cutlass/LICENSE.txt).
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"]
 # 3.10 is the real floor, not an aspiration: oasr/decoder/wfst/graph_image.py
 # annotates defaults with PEP 604 unions (``np.ndarray | None``) and has no
 # ``from __future__ import annotations``, so importing it on 3.9 raises
 # TypeError at def time.  CI runs test-cpu on 3.10 so the claim stays tested.
-requires-python = ">=3.10"
+# The ceiling is PyO3's: 0.22 builds oasr._core for CPython <= 3.13.
+requires-python = ">=3.10,<3.14"
 authors = [
     {name = "OASR Contributors"},
 ]
@@ -52,7 +60,6 @@ classifiers = [
     "Environment :: GPU :: NVIDIA CUDA",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: Apache Software License",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: C++",
     "Programming Language :: Python :: 3",
@@ -60,24 +67,42 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Programming Language :: Rust",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Multimedia :: Sound/Audio :: Speech",
 ]
 dependencies = [
+    # oasr._C links libtorch and libtorch_python, so a wheel works with the torch
+    # minor it was built against and no other.  2.12 on PyPI is the CUDA 13 build.
+    "torch>=2.12,<2.13",
     "numpy>=1.20.0",
     "apache-tvm-ffi>=0.1.0",
     "jinja2>=3.0",
     # Checkpoint converters parse WeNet train.yaml (was used undeclared).
     "PyYAML>=5.4",
+    # The JIT: ninja runs every kernel build, filelock serialises builds and
+    # tuning-database writes across processes, packaging compares versions.
+    "ninja",
+    "filelock>=3.0",
+    "packaging>=21.0",
 ]
 
 [project.optional-dependencies]
 audio = [
-    "torchaudio>=0.11.0",
+    # In-process `oasr transcribe`: soundfile decodes, soxr resamples.  Not
+    # torchaudio: its last release (2.11) does not load against torch 2.12, and
+    # nothing on the serving path uses it any more.
     "soundfile>=0.12.0",
+    "soxr>=0.3",
     "librosa>=0.10.0",
-    "kaldifeat>=1.22; python_version>='3.8'",
+]
+kaldifeat = [
+    # The opt-in `kaldifeat` feature backend (FeatureConfig.backend).  Not in
+    # `audio` or `all`: PyPI has only its sdist, which compiles against torch
+    # and CUDA, so it turned every `pip install "oasr-server[all]"` into a
+    # C++ build.  k2-fsa publishes prebuilt wheels per torch version.
+    "kaldifeat>=1.22",
 ]
 serving = [
     # Client libs: `oasr.client` / the `oasr` CLI (httpx for the REST routes,
@@ -121,10 +146,10 @@ all = [
 
 [project.urls]
 Homepage = "https://github.com/chiendb97/oasr"
-Documentation = "https://github.com/chiendb97/oasr/tree/main/docs"
+Documentation = "https://chiendb97.github.io/oasr/"
 Repository = "https://github.com/chiendb97/oasr"
 Issues = "https://github.com/chiendb97/oasr/issues"
-Changelog = "https://github.com/chiendb97/oasr/releases"
+Changelog = "https://github.com/chiendb97/oasr/blob/main/CHANGELOG.md"
 
 [project.scripts]
 # One command to learn: `oasr transcribe|translate|models|serve|convert`.
@@ -138,8 +163,18 @@ oasr-server = "oasr._server_cli:main"
 # (oasr_config.json + model.safetensors + tokenizer assets).
 oasr-convert = "oasr.checkpoints.convert:main"
 
+[tool.setuptools.dynamic]
+# Read statically from the assignment; nothing is imported (torch is not
+# importable in an isolated build environment).
+version = {attr = "oasr.__version__"}
+
 [tool.setuptools.packages.find]
 include = ["oasr*"]
+
+[tool.setuptools.package-data]
+# The shipped tuning DB (oasr.tune.database's system tier).  The kernel sources
+# the JIT compiles are added by setup.py's build_py (oasr/_data/).
+"oasr.tune" = ["db/*/*.json", "db/README.md"]
 
 # Build the Rust serving core as the `oasr._core` PyO3 extension module during
 # `pip install`, mirroring sglang's setuptools-rust integration.  The crate is

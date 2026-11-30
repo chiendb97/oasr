@@ -82,7 +82,7 @@ jobs:
       # build.
       - name: Build the extensions
         run: |
-          python -m pip install "setuptools>=61.0" wheel "cmake>=3.18" "pybind11>=2.10" ninja \
+          python -m pip install "setuptools>=77.0" wheel "cmake>=3.18" "pybind11>=2.10" ninja \
             "setuptools-rust>=1.10"
           CARGO_TARGET_DIR="$HOME/.cache/oasr/ci-cargo-target" \
             python -m pip install --no-deps --no-build-isolation -e .
@@ -114,7 +114,7 @@ jobs:
       # The build and the import check, as in the suite job above.
       - name: Build the extensions
         run: |
-          python -m pip install "setuptools>=61.0" wheel "cmake>=3.18" "pybind11>=2.10" ninja \
+          python -m pip install "setuptools>=77.0" wheel "cmake>=3.18" "pybind11>=2.10" ninja \
             "setuptools-rust>=1.10"
           CARGO_TARGET_DIR="$HOME/.cache/oasr/ci-cargo-target" \
             python -m pip install --no-deps --no-build-isolation -e .
@@ -138,7 +138,7 @@ jobs:
       # The build and the import check, as in the suite job above.
       - name: Build the extensions
         run: |
-          python -m pip install "setuptools>=61.0" wheel "cmake>=3.18" "pybind11>=2.10" ninja \
+          python -m pip install "setuptools>=77.0" wheel "cmake>=3.18" "pybind11>=2.10" ninja \
             "setuptools-rust>=1.10"
           CARGO_TARGET_DIR="$HOME/.cache/oasr/ci-cargo-target" \
             python -m pip install --no-deps --no-build-isolation -e .
