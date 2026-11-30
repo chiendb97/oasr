@@ -2,20 +2,26 @@ name: release
 
 # Builds every release artifact from one commit, checks it, and publishes it.
 #
-#   sdist ─► wheels (cp310–cp313, from the sdist) ─► check ─► testpypi ─► verify-testpypi ─► pypi
+#   sdist ─► wheels (cp310–cp313, from the sdist) ─► check ─┬─► testpypi ─► verify-testpypi ─► pypi ─┐
+#                                                            └─► image (from the cp312 wheel) ─────────┴─► ghcr
 #
 # * A `v*` tag runs all of it.  The tag must equal `v<oasr.__version__>`, and
 #   the CHANGELOG entry and CITATION.cff must be dated
-#   (scripts/check_release_metadata.py --release).  The last step waits for a
-#   reviewer: the `pypi` environment's protection rule.
+#   (scripts/check_release_metadata.py --release).  `pypi` waits for a
+#   reviewer (the environment's protection rule), and `ghcr` follows it.
 # * "Run workflow" (workflow_dispatch) builds and checks without publishing.
 #   Tick `testpypi` to also upload a dev build, versioned X.Y.Z.dev<run number>,
 #   to TestPyPI -- the dry run of the publishing path, repeatable because each
-#   run uploads a new version.
+#   run uploads a new version.  Tick `image` to push the image as
+#   ghcr.io/<repo>:sha-<commit> (a tag push always does).
 #
-# Publishing uses PyPI trusted publishing (OIDC): no token is stored here.  The
-# one-time setup -- the pending publishers on PyPI and TestPyPI, the two GitHub
-# environments -- is in docs/releasing.md.
+# The image is built once, from the wheel PyPI gets, tested, and pushed under
+# its commit's tag; publishing it only adds the version tags to that digest.
+#
+# Publishing uses PyPI trusted publishing (OIDC) and the workflow's own
+# GITHUB_TOKEN for GHCR: no token is stored here.  The one-time setup -- the
+# pending publishers on PyPI and TestPyPI, the two GitHub environments, the
+# package's visibility -- is in docs/releasing.md.
 #
 # No GPU runs here: GPU validation of the release commit is the Modal workflow
 # (test-gpu-modal.yml) and `ci/wheels/check_wheel.py --installed --gpu` on a
@@ -28,6 +34,10 @@ on:
     inputs:
       testpypi:
         description: "Also upload a dev build (X.Y.Z.devN) to TestPyPI"
+        type: boolean
+        default: false
+      image:
+        description: "Also push the container image as ghcr.io/<repo>:sha-<commit>"
         type: boolean
         default: false
 
@@ -43,6 +53,7 @@ env:
   # The build image, pinned: a moving `latest` would change the compiler and
   # the auditwheel policy of a rebuilt release.
   MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64:2026.11.21-1
+  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   sdist:
@@ -278,3 +289,108 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           print-hash: true
+
+  image:
+    name: container image
+    needs: [sdist, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      PUSH: ${{ github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.image) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            docker
+            ci/wheels
+
+      # The CUDA devel base and torch's CUDA libraries make a ~12 GB image, and
+      # the builder holds it more than once.  A hosted runner starts with ~14 GB.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
+          docker system prune -af
+          df -h /
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-py3.12
+          path: dist/
+
+      - uses: docker/setup-buildx-action@v3
+
+      - if: env.PUSH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: type=sha,prefix=sha-,format=short
+          labels: org.opencontainers.image.version=${{ needs.sdist.outputs.version }}
+
+      # From the cp312 wheel this run checked (`--build-context wheels=`): the
+      # image installs the bytes PyPI gets.  Pushed, it carries an SBOM and a
+      # provenance attestation; loaded for a dry run, neither (the local image
+      # store cannot hold them).
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          build-contexts: wheels=dist
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          push: ${{ env.PUSH == 'true' }}
+          load: ${{ env.PUSH != 'true' }}
+          sbom: ${{ env.PUSH == 'true' }}
+          provenance: ${{ env.PUSH == 'true' && 'mode=max' || 'false' }}
+
+      # No GPU here: what the image is made of, not what it serves.  A GPU host
+      # runs ci/docker/smoke_test.sh against the pushed image.
+      - name: Smoke test
+        run: |
+          if [ "$PUSH" = true ]; then ref="$IMAGE@${{ steps.build.outputs.digest }}"; docker pull "$ref"
+          else ref="${{ fromJSON(steps.meta.outputs.json).tags[0] }}"; fi
+          docker image inspect "$ref" --format 'size: {{.Size}} bytes, user: {{.Config.User}}'
+          docker run --rm "$ref" --help | head -n 3
+          docker run --rm --entrypoint sh "$ref" -c '
+            set -e
+            test "$(id -u)" = 1000
+            for f in LICENSE NOTICE THIRD_PARTY_LICENSES.md CUTLASS-LICENSE.txt; do test -s /usr/share/doc/oasr/$f; done
+            nvcc --version | tail -n 1
+            test -w "$OASR_JIT_DIR" && test -w "$HF_HOME"'
+          docker run --rm -v "$PWD/ci/wheels:/ci:ro" --entrypoint python "$ref" /ci/check_wheel.py --installed
+
+  ghcr:
+    name: publish the image
+    needs: [sdist, image, pypi]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The digest `image` built and tested gets the release's tags: X.Y.Z, X.Y
+      # and latest.  Nothing is rebuilt.
+      - name: Tag the tested image
+        run: |
+          v=${{ needs.sdist.outputs.version }}
+          docker buildx imagetools create \
+            -t "$IMAGE:$v" -t "$IMAGE:${v%.*}" -t "$IMAGE:latest" \
+            "$IMAGE@${{ needs.image.outputs.digest }}"
+          docker buildx imagetools inspect "$IMAGE:$v"

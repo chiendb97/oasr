@@ -169,13 +169,27 @@ cd rust && cargo build --release
 ### Docker
 
 ```bash
-docker build -f docker/Dockerfile -t oasr .
-docker run --gpus all --rm -p 8080:8080 -v /path/to/models:/models oasr \
-    oasr-server --ckpt-dir /models/whisper-tiny --service-mode offline
+docker pull ghcr.io/chiendb97/oasr:0.1.0
+docker run --gpus all --rm -p 8080:8080 -p 50051:50051 -v oasr-cache:/cache \
+    ghcr.io/chiendb97/oasr:0.1.0 --ckpt-dir openai/whisper-tiny --service-mode offline
 ```
 
-The image builds OASR from source, including the k2-backed WFST decoder, and puts `oasr-server` on
-`PATH`.
+The image runs `oasr-server`: arguments after the image name are its flags, and with none it
+prints its help. It needs an NVIDIA driver that supports CUDA 13 (R580 or newer) and the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/).
+
+- **Keep `/cache`.** Kernels compile the first time each is used and checkpoints download on
+  first start; both land in `/cache`, so a named volume (`-v oasr-cache:/cache`) makes every start
+  after the first fast. The image is built on the CUDA *devel* image because of that compiler.
+- **Local checkpoints**: mount them read-only and point `--ckpt-dir` at the mount,
+  `-v /path/to/models:/models:ro … --ckpt-dir /models/whisper-tiny`.
+- **Health**: the image's health check polls `/readyz` on port 8080, so it assumes the default
+  `--http-bind`. The server runs as UID 1000, not root.
+
+To build it yourself: `docker build -t oasr docker/` installs the latest release from PyPI
+(`--build-arg OASR_VERSION=0.1.0` pins one). `docker/Dockerfile.dev` is the development image: an
+editable install of this checkout, with the k2-backed WFST decoder
+(`docker build -f docker/Dockerfile.dev -t oasr-dev .`).
 
 ---
 
