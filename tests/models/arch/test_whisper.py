@@ -23,6 +23,14 @@ from oasr.models.whisper import WhisperModel, WhisperModelConfig
 WHISPER_CKPT = assets.declared("WHISPER_CKPT")
 WAV_DIR = assets.declared("WAV_DIR")
 
+#: Where the paged decoder KV sums in another order than the dense one even on
+#: the MMA path: the CuTeDSL Sm80-class kernels (sm80/86/89), whose paged variant
+#: differs from the dense one by one fp16 ulp of a logit from the third decode
+#: step, at every page size (measured on A100 and L40S, 2026-11-30).  A kernel
+#: issue, not a page-walk one -- a wrong page changes every logit -- so those
+#: SMs take the one-ulp bound the decode kernel already does.
+_PAGED_SUMS_DIFFER_SM = frozenset({80, 86, 89})
+
 
 def _tiny_config(**overrides):
     base = {
@@ -431,7 +439,9 @@ class TestDecoderMerge:
         in another order than the dense one, which the waist hands to SDPA as an
         unmasked read, so the two agree to fp16 rounding: at most one ulp of the
         largest logit (|x| ~ 100 here, an ulp of 2**-4), measured -- tight enough
-        that a wrong page, which changes every logit, still fails.
+        that a wrong page, which changes every logit, still fails.  The CuTeDSL
+        Sm80-class kernels take the same bound on the MMA path
+        (``_PAGED_SUMS_DIFFER_SM``): their paged variant is one ulp off the dense.
         """
         if not torch.cuda.is_available():
             pytest.skip("needs CUDA")
@@ -441,7 +451,8 @@ class TestDecoderMerge:
 
         if not decode_kernel:
             monkeypatch.setattr(jf, "DECODE_KERNEL_SM", ())
-        exact = _get_target_sm() not in jf.DECODE_KERNEL_SM
+        sm = _get_target_sm()
+        exact = sm not in jf.DECODE_KERNEL_SM and sm not in _PAGED_SUMS_DIFFER_SM
 
         cfg = _tiny_config(d_model=128, decoder_attention_heads=2, max_target_positions=64)
         torch.manual_seed(21)
