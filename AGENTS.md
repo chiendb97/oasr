@@ -136,6 +136,7 @@ set -a; source .env; set +a          # cp .env.example .env first, and edit the 
 | Release metadata agrees (version, CUDA archs, Python classifiers) | `python scripts/check_release_metadata.py` |
 | Third-party licenses | `cd rust && cargo deny check licenses` · `python scripts/third_party_licenses.py` regenerates `THIRD_PARTY_LICENSES.md` |
 | Release wheels (manylinux, as CI builds them) | `python -m build --sdist` then `ci/wheels/build.sh` in the manylinux image · `python ci/wheels/check_wheel.py dist/*.whl` — see [`docs/releasing.md`](docs/releasing.md) |
+| Source tarball (the repo + the pinned CUTLASS headers, reproducible) | `ci/release/source_tarball.sh [REF] [OUTDIR]` · notes: `python scripts/release_notes.py X.Y.Z` |
 | Format C++/CUDA | `clang-format -i csrc/**/*.cu csrc/**/*.h csrc/**/*.cpp` — **`csrc/` only**, never `include/` (see below) |
 | Rust build / test / lint | `cd rust && cargo build --release && cargo test && cargo clippy --all-targets -- -D warnings` |
 | Serve a checkpoint | `oasr-server --ckpt-dir <dir> --service-mode offline --http-bind 127.0.0.1:8080 --grpc-bind 127.0.0.1:50051` |
@@ -727,7 +728,7 @@ Workflows in `.github/workflows/`:
 | `test-gpu.yml` | self-hosted `oasr-gpu` | nightly + manual — **do not add a `pull_request` trigger** |
 | `test-gpu-modal.yml` | Modal, one GPU per arch (sm_80/89/90/100/120) | manual only (`pr=<n>` tests a PR and posts a commit status) |
 | `docs.yml` | GitHub-hosted | PRs and pushes touching `docs/` or `mkdocs.yml`; deploys the site to GitHub Pages from `main` |
-| `release.yml` | GitHub-hosted (manylinux container) | a `v*` tag + manual — builds the sdist, the wheels and the container image, checks them, publishes to TestPyPI, then PyPI and GHCR on approval ([`docs/releasing.md`](docs/releasing.md)) |
+| `release.yml` | GitHub-hosted (manylinux container) | a `v*` tag + manual — builds the sdist, the wheels, the container image and the source tarball, checks them, drafts the GitHub Release, publishes to TestPyPI, then PyPI, GHCR and the release on approval ([`docs/releasing.md`](docs/releasing.md)) |
 
 Both GPU backends run the same per-family split from `ci/gpu_suites.py` with
 `--strict-assets`. Modal runs it across architectures — `modal run

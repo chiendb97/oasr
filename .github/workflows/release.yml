@@ -3,12 +3,15 @@ name: release
 # Builds every release artifact from one commit, checks it, and publishes it.
 #
 #   sdist ─► wheels (cp310–cp313, from the sdist) ─► check ─┬─► testpypi ─► verify-testpypi ─► pypi ─┐
-#                                                            └─► image (from the cp312 wheel) ─────────┴─► ghcr
+#                                                            ├─► image (from the cp312 wheel) ─────────┼─► ghcr ─┐
+#   source (repo + CUTLASS headers; must build a wheel) ─────┴─► github-release (draft) ─────────────────┴─────────┴─► publish-release
 #
 # * A `v*` tag runs all of it.  The tag must equal `v<oasr.__version__>`, and
 #   the CHANGELOG entry and CITATION.cff must be dated
 #   (scripts/check_release_metadata.py --release).  `pypi` waits for a
-#   reviewer (the environment's protection rule), and `ghcr` follows it.
+#   reviewer (the environment's protection rule); `ghcr` and the GitHub
+#   Release's publication follow it.  The release is a draft until then, with
+#   every artifact, SHA256SUMS and notes from CHANGELOG.md attached.
 # * "Run workflow" (workflow_dispatch) builds and checks without publishing.
 #   Tick `testpypi` to also upload a dev build, versioned X.Y.Z.dev<run number>,
 #   to TestPyPI -- the dry run of the publishing path, repeatable because each
@@ -394,3 +397,111 @@ jobs:
             -t "$IMAGE:$v" -t "$IMAGE:${v%.*}" -t "$IMAGE:latest" \
             "$IMAGE@${{ needs.image.outputs.digest }}"
           docker buildx imagetools inspect "$IMAGE:$v"
+
+  source:
+    name: source tarball
+    needs: sdist
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      # The pinned CUTLASS commit, for its headers.
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - name: Build the source tarball
+        run: ci/release/source_tarball.sh HEAD dist/
+
+      # The tarball is only worth attaching if it builds: a wheel from it alone,
+      # with no .git, in the same image the PyPI wheels come from.
+      - name: It builds a wheel
+        run: |
+          tarball=$(ls dist/oasr-*-src.tar.gz)
+          docker run --rm \
+            -v "$PWD:/src:ro" -v "$PWD/dist:/dist" \
+            -e OASR_SDIST="/dist/$(basename "$tarball")" -e PYTHONS=3.12 -e OUT=/dist/check \
+            "$MANYLINUX_IMAGE" bash /src/ci/wheels/build.sh
+          python3 ci/wheels/check_wheel.py dist/check/*.whl
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: dist/oasr-*-src.tar.gz
+          if-no-files-found: error
+
+  github-release:
+    name: draft the GitHub Release
+    needs: [sdist, check, source, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.sdist.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts
+            CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: release/
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: release/
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: release/
+
+      # Every file a user downloads, and the notes: the CHANGELOG entry plus how
+      # to install this exact version from each channel.
+      - name: SHA256SUMS and the notes
+        run: |
+          (cd release && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          python3 scripts/release_notes.py "$VERSION" --repo "${{ github.repository }}" \
+            --image-digest "${{ needs.image.outputs.digest }}" > notes.md
+
+      # A dry run stops here: the notes and the checksums are artifacts to read.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: |
+            notes.md
+            release/SHA256SUMS
+
+      # A draft is visible to the repository's maintainers only.  Re-running the
+      # workflow for the same tag replaces its files and notes.
+      - name: Draft the release
+        if: github.ref_type == 'tag'
+        run: |
+          tag=${{ github.ref_name }}
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$tag" release/* --clobber --repo "${{ github.repository }}"
+            gh release edit "$tag" --notes-file notes.md --repo "${{ github.repository }}"
+          else
+            gh release create "$tag" release/* --draft --verify-tag \
+              --title "OASR $VERSION" --notes-file notes.md --repo "${{ github.repository }}"
+          fi
+
+  publish-release:
+    name: publish the GitHub Release
+    needs: [github-release, pypi, ghcr]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # Last: the release page points at a PyPI version and an image tag, so it
+      # is published once both exist.
+      - name: Publish the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "${{ github.ref_name }}" --draft=false --latest --repo "${{ github.repository }}"

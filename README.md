@@ -140,7 +140,9 @@ pip install oasr-server              # the engine, the server and the CLI
 pip install "oasr-server[all]"       # + audio, Hub, tokenizers, fused attention, client libs
 ```
 
-From source, for development:
+From source, for development (or from the `oasr-X.Y.Z-src.tar.gz` attached to each
+[release](https://github.com/chiendb97/oasr/releases), which includes the CUTLASS headers that
+GitHub's own source archives leave out):
 
 ```bash
 git clone https://github.com/chiendb97/oasr.git && cd oasr
