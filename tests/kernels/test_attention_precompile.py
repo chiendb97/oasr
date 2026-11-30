@@ -70,6 +70,8 @@ class TestTableTiles:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 class TestPrecompile:
     def test_precompiled_variants_are_cache_hits_afterwards(self, monkeypatch):
+        if jit_attention._capability_probe()[1] != "cute":
+            pytest.skip("no CuTeDSL attention lane for this GPU (the fmha-arch gap)")
         monkeypatch.setattr("oasr.jit.attention_select._tier_views", lambda sm: [])
         compiled, failed = jit_attention.precompile_fmha_variants([_SIG])
         assert failed == 0
@@ -91,6 +93,12 @@ class TestPrecompile:
         after = jit_attention._compiled_fmha.cache_info()
         assert after.misses == before.misses
         assert after.hits == before.hits + 2
+
+    def test_a_gpu_without_the_lane_has_nothing_to_precompile(self, monkeypatch):
+        """Hopper and data-center Blackwell run attention on SDPA: an explicit
+        signature there is nothing to compile, not a failure per variant."""
+        monkeypatch.setattr(jit_attention, "_capability_probe", lambda: ((9, 0), "sdpa"))
+        assert jit_attention.precompile_fmha_variants([_SIG]) == (0, 0)
 
     def test_a_spent_budget_compiles_nothing(self, monkeypatch):
         monkeypatch.setattr("oasr.jit.attention_select._tier_views", lambda sm: [])

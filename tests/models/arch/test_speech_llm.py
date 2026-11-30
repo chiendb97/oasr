@@ -263,6 +263,14 @@ class TestTokenizerAddedTokens:
 # ---------------------------------------------------------------------------
 
 
+def _reference_wav(recorded: str) -> str:
+    """The reference recorded the capturing box's absolute paths.  Elsewhere -- a
+    CI asset volume -- the same LJSpeech clip is found by name under WAV_DIR."""
+    if os.path.exists(recorded):
+        return recorded
+    return os.path.join(assets.require("WAV_DIR"), os.path.basename(recorded))
+
+
 @needs_tiny
 @needs_tiny_ref
 class TestHFParityTinyFixture:
@@ -302,7 +310,7 @@ class TestHFParityTinyFixture:
 
         fcfg = loaded.feature_spec.to_feature_config()
         for i, row in enumerate(ref["rows"]):
-            a = torchaudio.load(ref["wavs"][i])[0].squeeze(0)
+            a = torchaudio.load(_reference_wav(ref["wavs"][i]))[0].squeeze(0)
             if i == 0:
                 a = a[: 16000 * 3]
             feats, flens = batched_whisper_logmel(a.unsqueeze(0), torch.tensor([a.numel()]), fcfg)

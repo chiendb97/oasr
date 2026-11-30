@@ -801,8 +801,12 @@ def precompile_fmha_variants(
     """
     import time
 
-    cap = _capability_probe()[0]
-    if cap is None:
+    cap, backend = _capability_probe()
+    # Only the CuTeDSL lane compiles per variant.  Where it is not this GPU's
+    # attention backend -- Hopper and data-center Blackwell (the ``fmha-arch``
+    # gap), or a pinned ``cxx`` / ``sdpa`` -- there is nothing to precompile, and
+    # trying would count every variant as a failure.
+    if cap is None or backend != "cute":
         return 0, 0
     sm = cap[0] * 10 + cap[1]
     sigs = list(_SEEN_SIGNATURES if signatures is None else signatures)
