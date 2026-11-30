@@ -2443,7 +2443,7 @@ Used by:
 - [base64 0.22.1](https://github.com/marshallpierce/rust-base64)
 - [bitflags 2.11.1](https://github.com/bitflags/bitflags)
 - [cfg-if 1.0.4](https://github.com/rust-lang/cfg-if)
-- [crossbeam-epoch 0.9.18](https://github.com/crossbeam-rs/crossbeam)
+- [crossbeam-epoch 0.9.21](https://github.com/crossbeam-rs/crossbeam)
 - [crossbeam-utils 0.8.21](https://github.com/crossbeam-rs/crossbeam)
 - [either 1.16.0](https://github.com/rayon-rs/either)
 - [equivalent 1.0.2](https://github.com/indexmap-rs/equivalent)
@@ -3821,7 +3821,7 @@ Used by:
 - [oasr-server-grpc 0.1.0](https://crates.io/crates/oasr-server-grpc)
 - [oasr-server-http 0.1.0](https://crates.io/crates/oasr-server-http)
 - [oasr-wire 0.1.0](https://crates.io/crates/oasr-wire)
-- [anyhow 1.0.102](https://github.com/dtolnay/anyhow)
+- [anyhow 1.0.105](https://github.com/dtolnay/anyhow)
 - [async-trait 0.1.89](https://github.com/dtolnay/async-trait)
 - [indoc 2.0.7](https://github.com/dtolnay/indoc)
 - [itoa 1.0.18](https://github.com/dtolnay/itoa)
@@ -4313,7 +4313,7 @@ SOFTWARE.
 
 Used by:
 
-- [h2 0.4.14](https://github.com/hyperium/h2)
+- [h2 0.4.21](https://github.com/hyperium/h2)
 
 ```text
 Copyright (c) 2017 h2 authors
@@ -5112,7 +5112,7 @@ Used by:
 
 - [tokio-stream 0.1.18](https://github.com/tokio-rs/tokio)
 - [tokio-util 0.7.18](https://github.com/tokio-rs/tokio)
-- [tokio 1.52.3](https://github.com/tokio-rs/tokio)
+- [tokio 1.54.1](https://github.com/tokio-rs/tokio)
 
 ```text
 MIT License

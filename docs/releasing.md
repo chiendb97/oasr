@@ -70,6 +70,13 @@ where the wheel was installed from the file with its dependencies from PyPI:
 `import oasr` reads the bundled sources, `_C` and `_core` load against the
 installed torch (2.12, CUDA 13), and the console scripts run.
 
+The `audit` job gates every publish step on the supply chain:
+`cargo deny check advisories bans sources` (RustSec advisories against `rust/Cargo.lock`;
+the reviewed exceptions, each with its reason, are in `rust/deny.toml`) and `gitleaks`
+over the whole history (reviewed false positives in `.gitleaksignore`). `pip-audit` runs
+on each clean install too, but only reports: what it finds comes from torch's own pins,
+which a release on one torch minor cannot move.
+
 The workflow has no GPU. On a GPU host, the same script compiles two kernels from
 an empty JIT cache and runs an in-process transcription:
 

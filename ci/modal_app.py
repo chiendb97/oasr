@@ -159,12 +159,19 @@ def _torch_arch_list(cmake_archs: str) -> str:
 #: CUDA 13, not 12.8: ``oasr.jit.core._GENCODE_TARGET`` builds sm_100 for the
 #: ``sm_100f`` family target, which nvcc 12.8 rejects ("Unsupported gpu
 #: architecture 'compute_100f'"), so a 12.8 image compiled nothing for a B200.
-#: cu130, not cu132 like the tuning image: cu132 has no torchaudio, which the
-#: models family needs.  The three wheels are pinned as a set -- torchaudio and
-#: torchcodec are built against one torch release each.
+#: torch 2.12 on cu130: the torch the release wheels are built against
+#: (ci/wheels/build.sh) and PyPI's CUDA 13.0 build, so the suite runs what ships.
+#: torchaudio has no release for 2.12 -- its last is 2.11, and that build's
+#: extension does not load against torch 2.12 -- so it is built from
+#: ``TORCHAUDIO_REF`` against this torch in a layer of its own, as the
+#: development image does (docker/common/install_pytorch.sh).  The suite needs it
+#: as an oracle and to read audio, on the CPU only, hence ``USE_CUDA=0``.
+#: torchcodec 0.13 is the release paired with 2.12; ``torchaudio.load`` routes
+#: through it.
 CUDA_IMAGE = os.environ.get("OASR_MODAL_CUDA_IMAGE", "nvidia/cuda:13.0.2-devel-ubuntu24.04")
 TORCH_INDEX = os.environ.get("OASR_MODAL_TORCH_INDEX", "https://download.pytorch.org/whl/cu130")
-TORCH_WHEELS = ("torch==2.11.0", "torchaudio==2.11.0", "torchcodec==0.11.0")
+TORCH_WHEELS = ("torch==2.12.1", "torchcodec==0.13.0")
+TORCHAUDIO_REF = "v2.11.0"
 
 
 def _cutlass_ref() -> str:
@@ -295,6 +302,12 @@ image = (
         "pybind11>=2.10",
         "ninja",
         "setuptools-rust>=1.10",
+    )
+    # torchaudio against the torch above (see TORCH_WHEELS): CPU ops only.
+    .run_commands(
+        "USE_CUDA=0 pip install --no-build-isolation --no-deps"
+        f" git+https://github.com/pytorch/audio.git@{TORCHAUDIO_REF}",
+        "python -c 'import torchaudio, torchaudio.compliance.kaldi; print(torchaudio.__version__)'",
     )
     # copy=True so the build below is baked into a cached layer.  A code change
     # re-runs only this final layer; the CUDA/Rust/torch layers stay cached.
