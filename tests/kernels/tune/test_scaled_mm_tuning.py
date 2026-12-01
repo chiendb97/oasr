@@ -245,6 +245,19 @@ class TestInt8Heuristic:
             cfg = jsm.heuristic_config(m, 18944, 3584, SM, NUM_SMS)
             assert 2 * m > cfg.block_m or cfg == jsm._T16, (m, cfg)
 
+    @pytest.mark.parametrize("m,n,k", [(24000, 256, 2048), (6000, 1024, 4096), (2048, 3584, 3584)])
+    def test_the_wide_tile_is_skipped_when_its_waves_cost_more(self, m, n, k):
+        """188 tiles of 128x256 on 170 SMs are two full waves; the same output as
+        376 tiles of 128x128 (two CTAs per SM) is one wave and a half-cost tail.
+        Measured 1.20-1.23x on the first two (RTX 5090, 2026-12-01)."""
+        cfg = jsm.heuristic_config(m, n, k, SM, NUM_SMS)
+        assert (cfg.block_m, cfg.block_n) == (128, 128), cfg
+
+    @pytest.mark.parametrize("m,n,k", [(3000, 1024, 4096), (24000, 1280, 5120)])
+    def test_the_wide_tile_keeps_a_wave_tie(self, m, n, k):
+        cfg = jsm.heuristic_config(m, n, k, SM, NUM_SMS)
+        assert (cfg.block_m, cfg.block_n) == (128, 256), cfg
+
     def test_deep_k_takes_the_deep_k_tile(self):
         assert jsm.heuristic_config(1024, 256, 2048, SM, NUM_SMS).block_k == 128
         assert jsm.heuristic_config(1024, 256, 256, SM, NUM_SMS).block_k == 64

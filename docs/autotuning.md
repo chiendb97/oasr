@@ -140,7 +140,17 @@ names a tile, or the heuristic (an illustrative entry):
 - **The `"heuristic"` sentinel.** The family's untuned selector is a shape
   heuristic. For int8 it is the ladder `_INT8_LADDER`: the largest tile that fills
   enough of the GPU for its K, within 1 % (geomean) of the best of 25 tiles
-  measured over five architectures' shapes. For fp8 it is the largest
+  measured over five architectures' shapes. Two refinements sit on it. Below
+  M = 16 a *GEMV* variant (`gemv_r<rows>_c<cols>_w<warps>`,
+  `include/oasr/scaled_mm/scaled_gemv.cuh`) comes first wherever the 16-row tile
+  would light a small part of the GPU (`_gemv_pick`: always at M <= 2, then only
+  while N is narrow or K deep): its CTAs own a few output channels each and their
+  warps split K, so a decode step streams the weight on every SM where the tile
+  reads it on N / 64 of them -- 1.03-2.2x at M <= 2 on the shipped decoders'
+  shapes. And the 128x256 rung yields to 128x128 when its one-CTA-per-SM waves
+  cost more than 128x128's two-per-SM ones (`_wide_tile_loses_the_tail`: 188
+  tiles on 170 SMs are two full waves; 1.20-1.23x at U2++'s and Nemotron's
+  `w_2`). `OASR_SCALED_MM_GEMV=0` keeps the heuristic off the GEMV. For fp8 it is the largest
   data-parallel tile still launching half a wave of CTAs. A region names
   `"heuristic"` where nothing beat it by the gate; the build keeps an entry even
   when every region does — `[[null, "heuristic"]]` says *measured*, which
@@ -153,16 +163,17 @@ names a tile, or the heuristic (an illustrative entry):
   per `(epoch, shape)` — one dict lookup per call — and recorded per resolution
   as tier `user` / `system` / `heuristic` in `oasr tune status` and
   `ASREngine.tuning_report()`. Every variant computes the same bits (an exact
-  int32 accumulator; Stream-K reduces int32 partials), so an entry changes speed,
-  never a transcript.
+  int32 accumulator; Stream-K reduces int32 partials; the GEMV's `dp4a` sums are
+  exact and its epilogue applies the tiled visitor tree's own functors to the same
+  fragments), so an entry changes speed, never a transcript.
 - **Census and build.** The shape recorder patches `oasr.scaled_mm` and
   `oasr.functionals.scaled_mm.{scaled_mm, scaled_mm_quant}` (the lanes call
   through the module), recording dtype `int8`. `oasr tune census --quantization
   int8_w8a8` probes a full-precision checkpoint quantized online; a quantized
   checkpoint needs no flag. `oasr tune build` then writes `scaled_mm.json` beside
   `gemm.json` (`--family scaled_mm` builds only it): every eligible variant is
-  measured at every point (the set is nine tiles: seven data-parallel, two
-  Stream-K — no pruning, no cost model),
+  measured at every point (the set is fourteen variants: seven data-parallel
+  tiles, five GEMV, two Stream-K — no pruning, no cost model),
   numerics-gated **bitwise** against the heuristic's variant, and partitioned
   against a `heuristic` pseudo-arm (`oasr/tune/build_scaled_mm.py`).
 - **fp8: a family of its own.** The fp8 e4m3 GEMM (`fp8_w8a8`) keeps its entries
