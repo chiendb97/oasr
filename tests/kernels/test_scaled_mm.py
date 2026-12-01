@@ -39,8 +39,12 @@ from oasr.functionals.scaled_mm import (
 from oasr.jit.gemm import _epilogue_covers_warp
 from oasr.jit.scaled_mm import (
     _EPILOGUE_ELEMENT_BITS,
+    _T16,
     LANE_ID,
+    ScaledGemvConfig,
+    _gemv_pick,
     get_production_configs,
+    heuristic_config,
     lane_available,
     scaled_mm_func_name,
     scaled_mm_quant_func_name,
@@ -94,6 +98,8 @@ class TestEveryCompiledVariantIsCorrect:
         A property of the ``mma.sync`` lane's warp tiles (a native lane has none).
         """
         for cfg in get_production_configs(lane=LANE_ID["int8"]).values():
+            if isinstance(cfg, ScaledGemvConfig):
+                continue  # no warp tile: one thread stores each four-channel fragment
             assert _epilogue_covers_warp(cfg.tile, element_bits=_EPILOGUE_ELEMENT_BITS), cfg
 
 
@@ -150,6 +156,129 @@ class TestFunctional:
     def test_unknown_activation_is_refused(self):
         with pytest.raises(ValueError, match="cannot fuse"):
             activation_id("tanh")
+
+
+def _gemv_configs():
+    return {
+        name: cfg
+        for name, cfg in get_production_configs(lane=LANE_ID["int8"]).items()
+        if isinstance(cfg, ScaledGemvConfig)
+    }
+
+
+class TestSmallMGemv:
+    """The small-M variants (``scaled_gemv.cuh``) compute the tiled kernel's bits.
+
+    The exact int32 accumulator makes the sum order-free, and the epilogue is the
+    tiled visitor tree's own functors over the same fragments; a mismatch here
+    (a functor applied on a scalar instead of an ``Array``, an FMA left
+    uncontracted) is what would make a model's output depend on whether its M
+    picked the GEMV.
+    """
+
+    @pytest.mark.parametrize(
+        "m,n,k",
+        [
+            (1, 512, 2048),
+            (3, 384, 1536),
+            (7, 1280, 5120),
+            (16, 256, 256),
+            (5, 2048, 512),
+            (2, 264, 400),
+        ],
+    )
+    def test_bitwise_equal_to_the_tiled_kernel(self, m, n, k):
+        mod = _get_scaled_mm_module("int8", LANE_ID["int8"])
+        tiled = getattr(mod, scaled_mm_func_name(_T16))
+        tiled_q = getattr(mod, scaled_mm_quant_func_name(_T16))
+        a, b, a_scale, b_scale, _ = _operands(m, n, k, torch.float16, seed=m * 31 + n)
+        a_tensor = a_scale[:1].contiguous()
+        mul = torch.rand(n, device="cuda") * 40.0 + 1.0
+        for name, cfg in _gemv_configs().items():
+            fn = getattr(mod, scaled_mm_func_name(cfg))
+            fn_q = getattr(mod, scaled_mm_quant_func_name(cfg))
+            for dtype in _DTYPES:
+                bias = (torch.randn(n, device="cuda") * 3.0).to(dtype)
+                for act in _ACTIVATIONS:
+                    for sa in (a_scale, a_tensor):
+                        for bias_or_none in (bias, None):
+                            ref = torch.empty(m, n, dtype=dtype, device="cuda")
+                            got = torch.full((m, n), float("nan"), dtype=dtype, device="cuda")
+                            tiled(ref, a, b, sa, b_scale, bias_or_none, activation_id(act))
+                            fn(got, a, b, sa, b_scale, bias_or_none, activation_id(act))
+                            assert torch.equal(ref.view(torch.int16), got.view(torch.int16)), (
+                                name,
+                                dtype,
+                                act,
+                                sa.numel(),
+                                bias_or_none is None,
+                            )
+                            code = 0 if dtype == torch.float16 else 1
+                            ref_q = torch.empty(m, n, dtype=torch.int8, device="cuda")
+                            got_q = torch.full((m, n), 99, dtype=torch.int8, device="cuda")
+                            tiled_q(
+                                ref_q,
+                                a,
+                                b,
+                                sa,
+                                b_scale,
+                                bias_or_none,
+                                mul,
+                                activation_id(act),
+                                code,
+                            )
+                            fn_q(
+                                got_q,
+                                a,
+                                b,
+                                sa,
+                                b_scale,
+                                bias_or_none,
+                                mul,
+                                activation_id(act),
+                                code,
+                            )
+                            assert torch.equal(ref_q, got_q), (name, dtype, act, "q8")
+
+    @pytest.mark.parametrize("n,k", [(512, 2048), (256, 256)])
+    def test_a_row_is_the_same_on_either_side_of_the_gemv_boundary(self, n, k):
+        """M=1 runs the GEMV, M=1000 a tiled kernel: the row's bits do not move."""
+        assert isinstance(select_config(1, n, k), ScaledGemvConfig)
+        assert not isinstance(select_config(1000, n, k), ScaledGemvConfig)
+        a, b, a_scale, b_scale, bias = _operands(1000, n, k, torch.bfloat16, seed=n)
+        full = oasr.scaled_mm(a, b, a_scale, b_scale, bias, "gelu", out_dtype=torch.bfloat16)
+        for r in (0, 333, 999):
+            one = oasr.scaled_mm(
+                a[r : r + 1].contiguous(),
+                b,
+                a_scale[r : r + 1].contiguous(),
+                b_scale,
+                bias,
+                "gelu",
+                out_dtype=torch.bfloat16,
+            )
+            assert torch.equal(one[0], full[r])
+
+    def test_the_heuristic_takes_it_only_at_small_m(self):
+        for n, k in ((256, 256), (512, 2048), (18944, 3584), (1280, 5120)):
+            assert isinstance(heuristic_config(1, n, k, 120, 170), ScaledGemvConfig)
+            assert isinstance(heuristic_config(2, n, k, 120, 170), ScaledGemvConfig)
+            assert not isinstance(heuristic_config(17, n, k, 120, 170), ScaledGemvConfig)
+        # A wide layer at M = 8 fills the GPU with tiled CTAs already.
+        assert not isinstance(heuristic_config(8, 5120, 1280, 120, 170), ScaledGemvConfig)
+        # Past the exact int32 range the tiled kernel's saturating MMA keeps it.
+        assert _gemv_pick(1, 8, 131072, 170) is None
+
+    def test_a_k_past_the_exact_range_is_refused(self):
+        cfg = next(iter(_gemv_configs().values()))
+        fn = getattr(_get_scaled_mm_module("int8", LANE_ID["int8"]), scaled_mm_func_name(cfg))
+        k = 131072  # 128 * 128 * 131072 == 2**31: one past int32
+        a = torch.ones(1, k, dtype=torch.int8, device="cuda")
+        b = torch.ones(8, k, dtype=torch.int8, device="cuda")
+        out = torch.empty(1, 8, dtype=torch.float16, device="cuda")
+        one = torch.ones(1, device="cuda")
+        with pytest.raises(RuntimeError, match="gemv"):
+            fn(out, a, b, one, torch.ones(8, device="cuda"), None, activation_id(None))
 
 
 class TestContract:

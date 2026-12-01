@@ -56,7 +56,7 @@ oasr quantize $CKPT_DIR /path/to/u2pp_w8a8_sq \
 |---|---|
 | `int8_w8a8_rtn`, `fp8_w8a8_rtn` | Round-to-nearest weights, per-token activations: online quantization, saved.  No calibration |
 | `smoothquant_w8a8`, `smoothquant_fp8_w8a8` | [SmoothQuant](#smoothquant), then per-token activations |
-| `smoothquant_w8a8_fused`, `smoothquant_fp8_w8a8_fused` | As above, plus a calibrated static input scale on each GEMM-chain consumer (the FFN's second GEMM), so the GEMM before it emits 8-bit output ([Fewer quantize launches](#fewer-quantize-launches)).  The fastest recipe |
+| `smoothquant_w8a8_fused`, `smoothquant_fp8_w8a8_fused` | As above, plus a calibrated static input scale on each GEMM-chain consumer (the FFN's second GEMM), so the GEMM before it emits 8-bit output ([Fewer quantize launches](#fewer-quantize-launches)).  The fastest recipe, and the least robust to audio unlike the calibration set ([Choosing a recipe](#choosing-a-recipe)) |
 
 A checkpoint written by `oasr quantize` is served quantized with **no flag**: its
 `oasr_config.json` carries the spec, and the spec is authoritative.  Naming one of
@@ -87,6 +87,29 @@ runs.  The accuracy and engine benchmark families take `--quantization`.
   quantized GEMMs.  Attention, norms, depthwise convolutions and the decode
   search stay at full precision, so a small encoder gains less than a large
   model.
+
+### Choosing a recipe
+
+`smoothquant_w8a8` keeps every activation scale per token, and costs nothing
+measurable on clean or noisy speech.  The `_fused` recipes trade that for one
+static per-tensor scale on each FFN's second GEMM: one number for every frame
+of every utterance, so it either clips the loud frames of noisy audio or wastes
+the int8 range on the quiet ones.  No clip rule recovers it, and neither does
+calibrating on the serving domain.  Nemotron, WER (%) on 16 LibriSpeech
+test-other speakers, calibrated on 128 utterances (2026-12-01):
+
+| | FP | `smoothquant_w8a8` | `_fused`, dev-clean calibration | `_fused`, calibrated on the other 17 test-other speakers |
+|---|---|---|---|---|
+| streaming | 7.32 | 7.25 | 7.51 | 7.51 |
+| offline | 7.38 | 7.40 | 7.59 | 7.60 |
+
+(Over all of test-other, an absmax clip is worse still: 8.39 streaming.)  What
+the fused recipe buys is the FFN hidden activation's quantize launch and its
+round trip through memory: offline backlog throughput +9 % over the per-token
+kernels on the U2++ Conformer and +1 % on Nemotron (RTX 5090, against online
+`int8_w8a8`, which runs the same kernels as `smoothquant_w8a8`).  Use
+`smoothquant_w8a8` where the audio varies, and the fused recipe where it is
+close to the calibration set and the speed matters.
 
 ### Accuracy
 
@@ -376,6 +399,19 @@ so a row's result does not depend on the batch.  The quantizing epilogue of a
 GEMM chain stores 8-bit output through TMA, which needs `N % 16 == 0`; a
 producer with another N runs the GEMM and the quantize as two launches, with the
 same bits.  `ASREngine.quantization_info()` names the kernel each layer runs.
+
+At a decode step or a streaming chunk (M <= 16) the tiled int8 kernel is
+latency-bound: its 16-row tiles number N / 64, each walking all of K, so a
+512-wide layer reads its weight on 8 SMs.  The `mma.sync` int8 lane therefore
+also builds *GEMV* variants (`include/oasr/scaled_mm/scaled_gemv.cuh`): each CTA
+owns four or eight output channels and its warps split K with `dp4a`, so the
+weight streams through every SM.  The shape heuristic takes one at M <= 2 and,
+up to M = 16, while the layer is narrow or deep (1.03-2.2x at M <= 2 on the
+shipped decoders' shapes; Whisper large-v3 single-request latency 1.13x).  The
+sums are exact and the epilogue applies the tiled kernel's own functors, so a
+row's bits do not depend on which kernel its M picked.  `OASR_SCALED_MM_GEMV=0`
+keeps the heuristic off them.  fp8 has no GEMV: its fp32 accumulator's bits
+depend on the summation order.
 
 A device runs its architecture family's kernels (sm_121 the sm_120 ones, sm_87
 the sm_86 ones).  A GEMM needs `in_features % 16 == 0` and

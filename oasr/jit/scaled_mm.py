@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
@@ -233,8 +234,51 @@ class NativeScaledMmConfig:
         return 2 if self.schedule == "2sm" else 1
 
 
-#: Either generation's config.
-AnyScaledMmConfig = Union[ScaledMmConfig, NativeScaledMmConfig]
+@dataclass(frozen=True)
+class ScaledGemvConfig:
+    """The int8 ``mma.sync`` lane's small-M variant (``include/oasr/scaled_mm/scaled_gemv.cuh``).
+
+    ``rows`` x ``cols`` outputs per CTA, ``warps`` warps splitting K: the grid is
+    ``N / cols`` CTAs however small M is, where a tiled kernel's output tiles
+    number ``N / 64`` and each walks all of K.  ``dp4a`` into an exact int32 and the
+    tiled epilogue's own functors, so it computes the tiled kernel's bits; it is
+    one more production variant of the lane, picked by M (:func:`_select_int8`)
+    or by a tuning entry.  int8 only: an fp8 accumulator's bits depend on order.
+    """
+
+    rows: int
+    cols: int
+    warps: int
+
+    #: Not a split of the tiled kernel's: no Stream-K variant, no fp8 one.
+    stream_k = False
+    fp8 = False
+    sms_per_tile = 1
+
+    @property
+    def fmt(self) -> str:
+        return "int8"
+
+    @property
+    def lane(self) -> str:
+        return LANE_ID["int8"]
+
+    @property
+    def compile_name(self) -> str:
+        return f"gemv_r{self.rows}_c{self.cols}_w{self.warps}"
+
+    # The shape the heuristic's CTA arithmetic reads (``_ctas``).
+    @property
+    def block_m(self) -> int:
+        return self.rows
+
+    @property
+    def block_n(self) -> int:
+        return self.cols
+
+
+#: Any generation's config.
+AnyScaledMmConfig = Union[ScaledMmConfig, NativeScaledMmConfig, ScaledGemvConfig]
 
 
 #: The int8 data-parallel tiles.  A Conformer-width GEMM has K = 256: two to four
@@ -284,6 +328,9 @@ class _Rung:
     #: Served instead when the tile's CTAs do not cover every SM once: with one
     #: CTA per SM, a deeper pipeline beats the second CTA that is never there.
     sparse: Optional[ScaledMmConfig] = None
+    #: Skip the rung when its one-CTA-per-SM waves cost more than the next rung's
+    #: two-per-SM tile would (:func:`_wide_tile_loses_the_tail`).
+    wave_check: bool = False
 
 
 #: The int8 shape heuristic, largest tile first: the first rung whose tile is less
@@ -294,12 +341,89 @@ class _Rung:
 #: worst 1.23x (the previous half-wave rule over the previous set: 5.4 %, worst
 #: 1.47x; on the Conformer widths 0.5 % vs 7.4 %).
 _INT8_LADDER: Tuple[_Rung, ...] = (
-    _Rung(_T128X256, 0.5, min_k=2048),
+    _Rung(_T128X256, 0.5, min_k=2048, wave_check=True),
     _Rung(_T128, 0.5, sparse=_T128_SPARSE),
     _Rung(_T64X128, 0.5),
     _Rung(_T64_DEEP_K, 0.2, min_k=1024),
     _Rung(_T64, 0.25, max_k=1024),
 )
+
+#: The small-M (GEMV) variants of the int8 lane, :class:`ScaledGemvConfig`.  At a
+#: decode step or a streaming chunk of an utterance or two the tiled kernel is
+#: latency-bound: ``_T16`` launches ``N / 64`` CTAs, each walking all of K, so a
+#: 512-wide layer reads its weight on 8 SMs.  Measured on an RTX 5090
+#: (2026-12-01, graph-captured, the weight cold in L2; 14 shapes of the shipped
+#: decoders -- Whisper-tiny / large-v3, Paraformer, Qwen2-7B -- at M = 1..16):
+#: 1.03-2.2x the tiled kernel at M <= 2 on every shape, the same weight bandwidth
+#: (~1.6 TB/s) on the largest, and ahead at M <= 16 while N is narrow.
+_GEMV_R1 = ScaledGemvConfig(1, 4, 4)
+_GEMV_R1_DEEP = ScaledGemvConfig(1, 4, 8)
+_GEMV_R2 = ScaledGemvConfig(2, 4, 8)
+_GEMV_R4 = ScaledGemvConfig(4, 4, 8)
+_GEMV_R4_WIDE = ScaledGemvConfig(4, 8, 8)
+_GEMV_PRODUCTION: Tuple[ScaledGemvConfig, ...] = (
+    _GEMV_R1,
+    _GEMV_R1_DEEP,
+    _GEMV_R2,
+    _GEMV_R4,
+    _GEMV_R4_WIDE,
+)
+
+#: Above this M the tiled kernel's 16-row tile is no longer mostly padding.
+_GEMV_MAX_M = 16
+
+#: The deepest K the GEMV's exact int32 dot product serves (``scaled_gemv.cuh``'s
+#: ``kMaxK``: ``128 * 128 * K < 2**31`` at a multiple of 16).
+_GEMV_MAX_K = 131056
+
+#: ``OASR_SCALED_MM_GEMV=0`` (read once at import) keeps the shape heuristic off
+#: the GEMV variants -- the A/B and rollback switch.  Numerics are unchanged
+#: either way (every variant computes the same bits); a tuning entry that names a
+#: GEMV variant still serves it.
+_GEMV_ENABLED = os.environ.get("OASR_SCALED_MM_GEMV", "1").strip().lower() not in (
+    "0",
+    "off",
+    "false",
+    "no",
+)
+
+
+def _gemv_pick(m: int, n: int, k: int, num_sms: int) -> Optional[ScaledGemvConfig]:
+    """The GEMV variant for ``[m, k] @ [n, k]ᵀ``, or ``None`` where the tiled kernel wins.
+
+    The tiled kernel's grid at this M is ``ceil(m / 16) * n / 64`` CTAs; the GEMV
+    wins while that lights a small part of the GPU (its weight is read by a few
+    SMs, each walking K), and the deeper K is, the longer that walk -- while the
+    GEMV's own cost grows with M (its rows re-read the weight from L2, its
+    reduction is per output).  Fitted to the sweep above; at M <= 2 it is never
+    slower.  A tuning entry overrides it per shape.
+    """
+    if not _GEMV_ENABLED or m > _GEMV_MAX_M or k > _GEMV_MAX_K:
+        return None
+    tiled = -(-m // 16) * -(-n // 64)  # _T16's CTAs at this M
+    deep = k >= 4 * n
+    if m <= 2:
+        eligible = True
+    elif m <= 4:
+        eligible = 7 * tiled <= num_sms or deep
+    elif m <= 8:
+        eligible = 21 * tiled <= num_sms or (7 * tiled <= num_sms and deep)
+    else:
+        eligible = 21 * tiled <= num_sms and deep
+    if not eligible:
+        return None
+    if m <= 2:
+        return _GEMV_R1_DEEP if k >= 1024 else _GEMV_R1
+    if m <= 4:
+        if n * k >= 1 << 21:
+            return _GEMV_R2
+        return _GEMV_R1_DEEP if k >= 1024 else _GEMV_R1
+    if m <= 8:
+        if n * k >= 1 << 22:
+            return _GEMV_R4_WIDE
+        return _GEMV_R2 if k >= 1024 else _GEMV_R1
+    return _GEMV_R4
+
 
 #: The Stream-K variants.  Exact (the partials are int32), so a Stream-K choice
 #: never changes a bit -- but it is a *measured* choice only: the shape heuristic
@@ -339,7 +463,9 @@ _FP8_PRODUCTION: Tuple[ScaledMmConfig, ...] = (
 )
 
 
-def _buildable(cfg: ScaledMmConfig, sm: int) -> bool:
+def _buildable(cfg: Union[ScaledMmConfig, ScaledGemvConfig], sm: int) -> bool:
+    if isinstance(cfg, ScaledGemvConfig):
+        return not cfg.fp8  # dp4a and a few KiB of shared memory: every SM the lane serves
     limit = _SM_MAX_SMEM_BYTES.get(sm, 100 * 1024)
     if _smem_bytes(cfg.block_m, cfg.block_n, cfg.block_k, cfg.stages, dtype_bytes=1) > limit:
         return False
@@ -502,7 +628,9 @@ def _production_configs(sm: int, fmt: str, lane: str) -> Tuple[AnyScaledMmConfig
             for bm, bn, cm, cn, schedule in _NATIVE_TILES[sm]
         )
         return tuple(cfg for cfg in native if _native_buildable(cfg))
-    space = _FP8_PRODUCTION if fmt == "fp8" else _PRODUCTION + _STREAMK_PRODUCTION
+    space: Tuple[Union[ScaledMmConfig, ScaledGemvConfig], ...] = (
+        _FP8_PRODUCTION if fmt == "fp8" else _PRODUCTION + _GEMV_PRODUCTION + _STREAMK_PRODUCTION
+    )
     return tuple(cfg for cfg in space if _buildable(cfg, sm))
 
 
@@ -531,9 +659,31 @@ def _ctas(m: int, n: int, cfg: AnyScaledMmConfig) -> int:
     return -(-m // cfg.block_m) * -(-n // cfg.block_n)
 
 
+def _wide_tile_loses_the_tail(m: int, n: int, num_sms: int) -> bool:
+    """Whether 128x256's waves cost more than 128x128's at this M and N.
+
+    In units of one 128x128 tile at a whole SM: a 128x256 tile (one CTA per SM)
+    is two units and every wave is paid in full; 128x128 runs two CTAs per SM,
+    so a full wave is two units and a tail of at most one CTA per SM only one.
+    188 tiles of 128x256 on 170 SMs are two waves -- four units -- where the same
+    output in 376 tiles of 128x128 is three: 1.20-1.23x measured (U2++ ``w_2`` at
+    M = 24000, Nemotron's at M = 6000), and the same shape of loss is the
+    previous sweep's two worst 128x256 picks (1.12x, 1.15x).  A tie keeps the
+    wider tile, whose operand reuse is worth more.
+    """
+    wide = 2 * -(-(-(-m // 128) * -(-n // 256)) // num_sms)
+    tiles = -(-m // 128) * -(-n // 128)
+    full, rem = divmod(tiles, 2 * num_sms)
+    narrow = 2 * full + (0 if rem == 0 else (1 if rem <= num_sms else 2))
+    return wide > narrow
+
+
 def _select_int8(
     m: int, n: int, k: int, num_sms: int, built: Dict[str, AnyScaledMmConfig]
-) -> ScaledMmConfig:
+) -> Union[ScaledMmConfig, ScaledGemvConfig]:
+    gemv = _gemv_pick(m, n, k, num_sms)
+    if gemv is not None and gemv.compile_name in built:
+        return gemv
     for rung in _INT8_LADDER:
         if k < rung.min_k or (rung.max_k is not None and k >= rung.max_k):
             continue
@@ -541,6 +691,8 @@ def _select_int8(
             continue
         ctas = _ctas(m, n, rung.tile)
         if ctas < rung.min_ctas_per_sm * num_sms:
+            continue
+        if rung.wave_check and _wide_tile_loses_the_tail(m, n, num_sms):
             continue
         pick = rung.sparse if rung.sparse is not None and ctas < num_sms else rung.tile
         if pick.compile_name in built:
@@ -742,6 +894,14 @@ def config_id(cfg: AnyScaledMmConfig) -> str:
 
 def config_to_params(cfg: AnyScaledMmConfig) -> Dict[str, object]:
     """A config as the explicit parameter dict a tuning file stores."""
+    if isinstance(cfg, ScaledGemvConfig):
+        return {
+            "kind": "gemv",
+            "lane": cfg.lane,
+            "rows": cfg.rows,
+            "cols": cfg.cols,
+            "warps": cfg.warps,
+        }
     if isinstance(cfg, NativeScaledMmConfig):
         return {
             "kind": "cutlass",
@@ -764,6 +924,14 @@ def config_from_params(params: Dict[str, object]) -> AnyScaledMmConfig:
     """Inverse of :func:`config_to_params`."""
     lanes = {lane: fmt for fmt, lane in LANE_ID.items()}
     lane = params.get("lane")
+    if params.get("kind") == "gemv":
+        if lane != LANE_ID["int8"]:
+            raise ValueError(f"a gemv config belongs to the {LANE_ID['int8']} lane: {params}")
+        return ScaledGemvConfig(
+            rows=int(params["rows"]),  # type: ignore[call-overload]
+            cols=int(params["cols"]),  # type: ignore[call-overload]
+            warps=int(params["warps"]),  # type: ignore[call-overload]
+        )
     if params.get("kind") == "cutlass" and lane in _NATIVE_LANE_KEY:
         sm, fmt = _NATIVE_LANE_KEY[str(lane)]
         tile = [int(v) for v in params["tile"]]  # type: ignore[attr-defined]
@@ -855,8 +1023,10 @@ def scaled_mm_impl_hash() -> str:
     paths = [
         env.OASR_TEMPLATE_DIR / "scaled_mm_cutlass_template.cu.jinja",
         env.OASR_TEMPLATE_DIR / "scaled_mm_cutlass_template_sm90.cu.jinja",
+        env.OASR_TEMPLATE_DIR / "scaled_gemv_template.cu.jinja",
     ]
-    paths += sorted((env.OASR_INCLUDE_DIR / "oasr" / "scaled_mm").glob("*.h"))
+    family = env.OASR_INCLUDE_DIR / "oasr" / "scaled_mm"
+    paths += sorted([*family.glob("*.h"), *family.glob("*.cuh")])
     return hash_paths(paths)
 
 
@@ -951,7 +1121,7 @@ def _unusable_reason(op: str, choice, sm: int, lane: Optional[str] = None) -> Op
     """Why *choice* cannot be dispatched for *op* on *sm*'s *lane* (``None``: it can)."""
     if choice == HEURISTIC_ID:
         return None
-    if not isinstance(choice, (ScaledMmConfig, NativeScaledMmConfig)):
+    if not isinstance(choice, (ScaledMmConfig, NativeScaledMmConfig, ScaledGemvConfig)):
         return "cannot be decoded as a scaled_mm config"
     fmt = op_format(op)
     if choice.fmt != fmt:
@@ -1015,7 +1185,7 @@ def _resolve(
     if hit is not None:
         tier, choice = hit
         record_tier(family, op, tier)
-        if isinstance(choice, (ScaledMmConfig, NativeScaledMmConfig)):
+        if isinstance(choice, (ScaledMmConfig, NativeScaledMmConfig, ScaledGemvConfig)):
             return choice
         return _select(m, n, k, sm, num_sms, fmt, lane)  # the heuristic sentinel
     record_tier(family, op, "heuristic")
@@ -1094,6 +1264,9 @@ def _render_variants(configs: Dict[str, AnyScaledMmConfig]) -> List:
         if isinstance(cfg, NativeScaledMmConfig):
             paths.append(_render_native_variant(cfg))
             continue
+        if isinstance(cfg, ScaledGemvConfig):
+            paths.append(_render_gemv_variant(cfg, sm))
+            continue
         variant = f"scaled_mm_sm{sm}_{name}"
         rendered = render_template(
             "scaled_mm_cutlass_template.cu.jinja",
@@ -1114,6 +1287,23 @@ def _render_variants(configs: Dict[str, AnyScaledMmConfig]) -> List:
         )
         paths.append(GeneratedSource(f"{variant}.cu", rendered))
     return paths
+
+
+def _render_gemv_variant(cfg: ScaledGemvConfig, sm: int) -> GeneratedSource:
+    from .templates import render_template
+
+    variant = f"scaled_mm_sm{sm}_{cfg.compile_name}"
+    rendered = render_template(
+        "scaled_gemv_template.cu.jinja",
+        op_name=variant,
+        rows=cfg.rows,
+        cols=cfg.cols,
+        warps=cfg.warps,
+        func_name=scaled_mm_func_name(cfg),
+        quant_func_name=scaled_mm_quant_func_name(cfg),
+        sm_version=sm,
+    )
+    return GeneratedSource(f"{variant}.cu", rendered)
 
 
 def _render_native_variant(cfg: NativeScaledMmConfig) -> GeneratedSource:

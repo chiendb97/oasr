@@ -74,6 +74,23 @@ __device__ __forceinline__ int8_t quantizeInt8(float x, float inv) {
     return QuantTraits<int8_t>::quantize(x, inv);
 }
 
+// Eight per-channel fp32 multipliers (a smoother, a static multiplier) as two
+// 16-byte loads.  ``p`` must be 16-byte aligned: the 8-wide launchers take this
+// path only when the multiplier is (``QuantizePerToken`` / ``QuantizeStatic``),
+// so every 8-wide vector's multipliers are one aligned 32-byte run.
+__device__ __forceinline__ void loadMul8(const float* __restrict__ p, float (&m)[8]) {
+    const float4 lo = __ldg(reinterpret_cast<const float4*>(p));
+    const float4 hi = __ldg(reinterpret_cast<const float4*>(p) + 1);
+    m[0] = lo.x;
+    m[1] = lo.y;
+    m[2] = lo.z;
+    m[3] = lo.w;
+    m[4] = hi.x;
+    m[5] = hi.y;
+    m[6] = hi.z;
+    m[7] = hi.w;
+}
+
 template <typename T, int VecSize, bool kSmooth>
 __device__ __forceinline__ void loadRowVec(const T* __restrict__ row_input,
                                            const float* __restrict__ smooth_inv, int vec_idx,
@@ -84,11 +101,22 @@ __device__ __forceinline__ void loadRowVec(const T* __restrict__ row_input,
     } else {
         v.load(row_input + vec_idx * VecSize);
     }
+    [[maybe_unused]] float s[VecSize];
+    if constexpr (kSmooth) {
+        if constexpr (VecSize == 8) {
+            loadMul8(smooth_inv + vec_idx * VecSize, s);
+        } else {
+#pragma unroll
+            for (int j = 0; j < VecSize; ++j) {
+                s[j] = smooth_inv[vec_idx * VecSize + j];
+            }
+        }
+    }
 #pragma unroll
     for (int j = 0; j < VecSize; ++j) {
         x[j] = static_cast<float>(v[j]);
         if constexpr (kSmooth) {
-            x[j] = __fmul_rn(x[j], smooth_inv[vec_idx * VecSize + j]);
+            x[j] = __fmul_rn(x[j], s[j]);
         }
     }
 }
@@ -220,19 +248,11 @@ __global__ void quantizePerTokenKernel(const T* __restrict__ input,
 
     float local_max = 0.0f;
     for (int i = threadIdx.x; i < vec_count; i += blockDim.x) {
-        oasr::Vec<T, VecSize> v;
-        if constexpr (VecSize == 1) {
-            v[0] = row_input[i];
-        } else {
-            v.load(row_input + i * VecSize);
-        }
+        float x[VecSize];
+        loadRowVec<T, VecSize, kSmooth>(row_input, smooth_inv, i, x);
 #pragma unroll
         for (int j = 0; j < VecSize; ++j) {
-            float x = static_cast<float>(v[j]);
-            if constexpr (kSmooth) {
-                x = __fmul_rn(x, smooth_inv[i * VecSize + j]);
-            }
-            local_max = fmaxf(local_max, fabsf(x));
+            local_max = fmaxf(local_max, fabsf(x[j]));
         }
     }
     float amax = blockReduceMax(local_max);
@@ -245,29 +265,9 @@ __global__ void quantizePerTokenKernel(const T* __restrict__ input,
     const float inv = __fdiv_rn(kMax, smem_amax);
 
     for (int i = threadIdx.x; i < vec_count; i += blockDim.x) {
-        oasr::Vec<T, VecSize> v;
-        if constexpr (VecSize == 1) {
-            v[0] = row_input[i];
-        } else {
-            v.load(row_input + i * VecSize);
-        }
-        OutT q[VecSize];
-#pragma unroll
-        for (int j = 0; j < VecSize; ++j) {
-            float x = static_cast<float>(v[j]);
-            if constexpr (kSmooth) {
-                x = __fmul_rn(x, smooth_inv[i * VecSize + j]);
-            }
-            q[j] = QuantTraits<OutT>::quantize(x, inv);
-        }
-        if constexpr (VecSize == 8) {
-            *reinterpret_cast<int2*>(row_output + i * VecSize) = *reinterpret_cast<int2*>(q);
-        } else {
-#pragma unroll
-            for (int j = 0; j < VecSize; ++j) {
-                row_output[i * VecSize + j] = q[j];
-            }
-        }
+        float x[VecSize];
+        loadRowVec<T, VecSize, kSmooth>(row_input, smooth_inv, i, x);
+        storeRowVec<OutT, VecSize>(row_output, i, x, inv);
     }
 }
 
@@ -339,8 +339,11 @@ cudaError_t QuantizePerToken(const T* input, const float* smooth_inv, OutT* outp
     if (num_rows == 0) {
         return cudaSuccess;
     }
+    // The 8-wide path loads 16 bytes of input, stores 8 bytes of output and
+    // reads the smoother 16 bytes at a time (``loadMul8``).
     const bool vec8 = hidden_size % 8 == 0 && reinterpret_cast<uintptr_t>(input) % 16 == 0 &&
-                      reinterpret_cast<uintptr_t>(output) % 8 == 0;
+                      reinterpret_cast<uintptr_t>(output) % 8 == 0 &&
+                      reinterpret_cast<uintptr_t>(smooth_inv) % 16 == 0;
     dim3 grid(static_cast<unsigned int>(num_rows));
     if (vec8) {
         const bool resident =
@@ -387,30 +390,50 @@ cudaError_t QuantizePerToken(const T* input, const float* smooth_inv, OutT* outp
 // for bit.
 // =============================================================================
 
+// Thread ``(x, y)`` of the grid owns one column -- a vector of ``VecSize``
+// channels -- and walks the rows: its multipliers are loaded once, and no
+// per-element division or modulo recovers the channel.  A warp spans 32
+// consecutive column vectors of one row (512 contiguous bytes of fp16 input on
+// the 8-wide path).
 template <typename T, typename OutT, int VecSize>
 __global__ void quantizeStaticKernel(const T* __restrict__ input, const float* __restrict__ mul,
-                                     OutT* __restrict__ output, int64_t num_vecs,
+                                     OutT* __restrict__ output, int64_t num_rows,
                                      int vecs_per_row) {
-    for (int64_t v = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; v < num_vecs;
-         v += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        const int col_vec = static_cast<int>(v % vecs_per_row);
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= vecs_per_row) {
+        return;
+    }
+    float m[VecSize];
+    if constexpr (VecSize == 8) {
+        loadMul8(mul + col * VecSize, m);
+    } else {
+#pragma unroll
+        for (int j = 0; j < VecSize; ++j) {
+            m[j] = mul[col * VecSize + j];
+        }
+    }
+    const int64_t row_stride = static_cast<int64_t>(gridDim.y) * blockDim.y;
+    const int64_t hidden = static_cast<int64_t>(vecs_per_row) * VecSize;
+    for (int64_t r = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y; r < num_rows;
+         r += row_stride) {
+        const int64_t off = r * hidden + static_cast<int64_t>(col) * VecSize;
         oasr::Vec<T, VecSize> x;
         if constexpr (VecSize == 1) {
-            x[0] = input[v];
+            x[0] = input[off];
         } else {
-            x.load(input + v * VecSize);
+            x.load(input + off);
         }
         OutT q[VecSize];
 #pragma unroll
         for (int j = 0; j < VecSize; ++j) {
-            q[j] = QuantTraits<OutT>::quantize(static_cast<float>(x[j]), mul[col_vec * VecSize + j]);
+            q[j] = QuantTraits<OutT>::quantize(static_cast<float>(x[j]), m[j]);
         }
         if constexpr (VecSize == 8) {
-            *reinterpret_cast<int2*>(output + v * VecSize) = *reinterpret_cast<int2*>(q);
+            *reinterpret_cast<int2*>(output + off) = *reinterpret_cast<int2*>(q);
         } else {
 #pragma unroll
             for (int j = 0; j < VecSize; ++j) {
-                output[v * VecSize + j] = q[j];
+                output[off + j] = q[j];
             }
         }
     }
@@ -419,25 +442,30 @@ __global__ void quantizeStaticKernel(const T* __restrict__ input, const float* _
 template <typename T, typename OutT>
 cudaError_t QuantizeStatic(const T* input, const float* mul, OutT* output, int64_t num_rows,
                            int hidden_size, cudaStream_t stream) {
-    const int64_t numel = num_rows * hidden_size;
-    if (numel == 0) {
+    if (num_rows == 0 || hidden_size == 0) {
         return cudaSuccess;
     }
     const bool vec8 = hidden_size % 8 == 0 && reinterpret_cast<uintptr_t>(input) % 16 == 0 &&
-                      reinterpret_cast<uintptr_t>(output) % 8 == 0;
-    constexpr int kThreads = 256;
-    // Enough CTAs to fill the device a few times over; the grid-stride loop
-    // takes the rest.
+                      reinterpret_cast<uintptr_t>(output) % 8 == 0 &&
+                      reinterpret_cast<uintptr_t>(mul) % 16 == 0;
+    const int vecs_per_row = vec8 ? hidden_size / 8 : hidden_size;
+    // 32 columns x 8 rows per CTA.  Enough CTAs to fill the device a few times
+    // over (``kMaxBlocks``); each thread's row loop takes the rest.
+    constexpr int kCols = 32;
+    constexpr int kRows = 8;
     constexpr int64_t kMaxBlocks = 4096;
+    const int64_t grid_x = (vecs_per_row + kCols - 1) / kCols;
+    const int64_t want_y = (num_rows + kRows - 1) / kRows;
+    const int64_t cap_y = std::max<int64_t>(1, std::min<int64_t>(65535, kMaxBlocks / grid_x));
+    const dim3 grid(static_cast<unsigned int>(grid_x),
+                    static_cast<unsigned int>(std::min<int64_t>(want_y, cap_y)));
+    const dim3 block(kCols, kRows);
     if (vec8) {
-        const int64_t num_vecs = numel / 8;
-        const int64_t blocks = std::min<int64_t>((num_vecs + kThreads - 1) / kThreads, kMaxBlocks);
-        quantizeStaticKernel<T, OutT, 8><<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
-            input, mul, output, num_vecs, hidden_size / 8);
+        quantizeStaticKernel<T, OutT, 8>
+            <<<grid, block, 0, stream>>>(input, mul, output, num_rows, vecs_per_row);
     } else {
-        const int64_t blocks = std::min<int64_t>((numel + kThreads - 1) / kThreads, kMaxBlocks);
-        quantizeStaticKernel<T, OutT, 1><<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
-            input, mul, output, numel, hidden_size);
+        quantizeStaticKernel<T, OutT, 1>
+            <<<grid, block, 0, stream>>>(input, mul, output, num_rows, vecs_per_row);
     }
     return cudaGetLastError();
 }
