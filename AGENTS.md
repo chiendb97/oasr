@@ -136,6 +136,7 @@ set -a; source .env; set +a          # cp .env.example .env first, and edit the 
 | Release metadata agrees (version, CUDA archs, Python classifiers) | `python scripts/check_release_metadata.py` |
 | Third-party licenses | `cd rust && cargo deny check licenses` · `python scripts/third_party_licenses.py` regenerates `THIRD_PARTY_LICENSES.md` |
 | Release wheels (manylinux, as CI builds them) | `python -m build --sdist` then `ci/wheels/build.sh` in the manylinux image · `python ci/wheels/check_wheel.py dist/*.whl` — see [`docs/releasing.md`](docs/releasing.md) |
+| Development image (toolchains only; the checkout is mounted) | `docker build -f docker/Dockerfile.dev -t oasr-dev:local .` · `docker run --rm --gpus all oasr-dev:local oasr-dev-validate --gpu` · re-lock its Python with `docker/dev/lock.sh` — see [`docs/development_image.md`](docs/development_image.md) |
 | Source tarball (the repo + the pinned CUTLASS headers, reproducible) | `ci/release/source_tarball.sh [REF] [OUTDIR]` · notes: `python scripts/release_notes.py X.Y.Z` |
 | Format C++/CUDA | `clang-format -i csrc/**/*.cu csrc/**/*.h csrc/**/*.cpp` — **`csrc/` only**, never `include/` (see below) |
 | Rust build / test / lint | `cd rust && cargo build --release && cargo test && cargo clippy --all-targets -- -D warnings` |
@@ -860,6 +861,7 @@ before process start.
 | [`docs/ctc_decoder_gpu.md`](docs/ctc_decoder_gpu.md) | GPU CTC prefix beam search |
 | [`docs/wfst_decoder_gpu.md`](docs/wfst_decoder_gpu.md) | In-tree GPU WFST decoder |
 | [`docs/serving.md`](docs/serving.md) | Rust front-end, HTTP/gRPC APIs, dispatcher, deployment |
+| [`docs/development_image.md`](docs/development_image.md) | The development image (`docker/Dockerfile.dev`): contents, layout, running without root, building, validating, tags, publishing |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Benchmark recipes and measurement protocol |
 | [`docs/asrbench.md`](docs/asrbench.md) | The ASR inference suite: datasets, workloads, protocols, backends, results, regression gating |
 | [`docs/ci.md`](docs/ci.md) | The five workflows, the asset gate, the accuracy gate, why mypy is a ratchet |

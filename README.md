@@ -189,9 +189,9 @@ prints its help. It needs an NVIDIA driver that supports CUDA 13 (R580 or newer)
   `--http-bind`. The server runs as UID 1000, not root.
 
 To build it yourself: `docker build -t oasr docker/` installs the latest release from PyPI
-(`--build-arg OASR_VERSION=0.1.0` pins one). `docker/Dockerfile.dev` is the development image: an
-editable install of this checkout, with the k2-backed WFST decoder
-(`docker build -f docker/Dockerfile.dev -t oasr-dev .`).
+(`--build-arg OASR_VERSION=0.1.0` pins one). `docker/Dockerfile.dev` is the development image:
+the CUDA toolkit, the locked Python environment, Rust and the debugging tools, with a checkout
+mounted at run time ([docs/development_image.md](docs/development_image.md)).
 
 ---
 

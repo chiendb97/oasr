@@ -169,7 +169,7 @@ def _torch_arch_list(cmake_archs: str) -> str:
 #: torchaudio has no release for 2.12 -- its last is 2.11, and that build's
 #: extension does not load against torch 2.12 -- so it is built from
 #: ``TORCHAUDIO_REF`` against this torch in a layer of its own, as the
-#: development image does (docker/common/install_pytorch.sh).  The suite needs it
+#: development image does (docker/Dockerfile.dev).  The suite needs it
 #: as an oracle and to read audio, on the CPU only, hence ``USE_CUDA=0``.
 #: torchcodec 0.13 is the release paired with 2.12; ``torchaudio.load`` routes
 #: through it.

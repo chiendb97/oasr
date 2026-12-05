@@ -1,81 +1,273 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.28
 # ---------------------------------------------------------------------------
-# Development image for OASR: an editable install of this checkout on a
-# nightly torch, with the k2-backed WFST decoder and a Rust toolchain.
-# Build with: docker build -f docker/Dockerfile.dev -t oasr-dev .
+# OASR development image: everything needed to build, test, profile and debug
+# OASR -- and no OASR.
 #
-# The released image is docker/Dockerfile, which installs the published wheel.
+#   docker build -f docker/Dockerfile.dev -t oasr-dev:local .
+#   docker run --rm --gpus all oasr-dev:local oasr-dev-validate --gpu
+#
+# The checkout, the datasets and the checkpoints are mounted at run time, so a
+# code change never needs a rebuild; inside the container, `pip install
+# --no-build-isolation --no-deps -e .` builds oasr._C and oasr._core against
+# this environment.  The image changes only when this file, docker/dev/ or the
+# lock does.
+#
+# docs/development_image.md covers the build arguments, validation, tags and
+# publishing.  docker/Dockerfile is the release image (oasr-server from the
+# wheel), a different thing.
+#
+# Stages -- BuildKit builds only those the final one needs, independent ones in
+# parallel:
+#
+#   system      OS packages, Rust, Node.js, the user         FROM the CUDA image
+#   cutlass     the pinned CUTLASS headers                   FROM system
+#   torchaudio  a torchaudio wheel, built against the lock   FROM system
+#   python      /opt/venv: the lock, plus that wheel         FROM system
+#   k2-build    a k2 wheel (WITH_K2=1 only)                  FROM python
+#   dev         the image                                    FROM python
+#
+# Steps: each RUN runs one script of docker/dev/steps/, which says what it does
+# and why.  A RUN bind-mounts only its own script, so editing one rebuilds that
+# step and what comes after it, not the steps before.  Every version and
+# checksum stays here, as an ARG the step reads from its environment; a script
+# fails at once on an input its stage did not declare.
 # ---------------------------------------------------------------------------
 
-ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.03-py3
+# devel, not runtime: the JIT runs nvcc on first call.  13.0 is the toolkit
+# PyPI's torch 2.12 is built for, and the one CI and the release image use.
+ARG BASE_IMAGE=nvidia/cuda:13.0.2-devel-ubuntu24.04
+ARG UV_VERSION=0.13.8
+# 1 adds k2 (FSA library: WFST graph export, the k2 reference tests,
+# OASR_USE_K2=1 builds).  A CUDA build of ~30 min, so off by default.
+ARG WITH_K2=0
+# The image's user.  Any other UID can run it too: everything a session writes
+# is writable by every UID, and one running with group 0 (Kubernetes'
+# runAsUser, `docker run --user UID:0`) also gets a passwd entry.  Match these
+# to your own IDs (`--build-arg DEV_UID=$(id -u) --build-arg DEV_GID=$(id -g)`)
+# only if files the container creates in a mount should carry them by default.
+ARG DEV_USER=dev
+ARG DEV_UID=1000
+ARG DEV_GID=1000
 
-# ---------------------------------------------------------------------------
-# Stage 1 – torch base (shared by builder and runtime to ensure ABI parity)
-# ---------------------------------------------------------------------------
-FROM ${BASE_IMAGE} AS torch-base
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 
-ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/nightly/cu132
+# ===========================================================================
+# system: OS packages, the non-Python toolchains and the user.  Rarely changes.
+# ===========================================================================
+FROM ${BASE_IMAGE} AS system
 
-RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
-    TORCH_INDEX_URL=${TORCH_INDEX_URL} \
-    bash /opt/docker/common/install.sh --pytorch
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG DEBIAN_FRONTEND=noninteractive
+ENV LANG=C.UTF-8 \
+    TZ=Etc/UTC
 
-# ---------------------------------------------------------------------------
-# Stage 2 – build base (torch-base + build tools + build-time Python deps)
-# ---------------------------------------------------------------------------
-FROM torch-base AS build-base
+# Every system package, installed now: many hosts give no way to become root at
+# run time.  Ubuntu's packages are unpinned, to take its security fixes.
+RUN --mount=type=bind,source=docker/dev/steps/system-packages.sh,target=/tmp/steps/system-packages.sh \
+    bash /tmp/steps/system-packages.sh
 
-RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
-    bash /opt/docker/common/install.sh --build_deps
+# The CUDA tools debugging and profiling rely on; the build fails without them.
+RUN --mount=type=bind,source=docker/dev/steps/cuda-tools.sh,target=/tmp/steps/cuda-tools.sh \
+    bash /tmp/steps/cuda-tools.sh
 
-# ---------------------------------------------------------------------------
-# Stage 3 – build k2
-# ---------------------------------------------------------------------------
-FROM build-base AS k2-builder
+# Nsight Systems CLI, from NVIDIA's devtools repository, whose key is checked
+# against this fingerprint.  Empty NSYS_PACKAGE skips it.
+ARG NSYS_PACKAGE=nsight-systems-cli-2026.5.1
+ARG NVIDIA_DEVTOOLS_FINGERPRINT=AE09FE4BBD223A84B2CCFCE3F60F4B3D7FA2AF80
+RUN --mount=type=bind,source=docker/dev/steps/nsys.sh,target=/tmp/steps/nsys.sh \
+    bash /tmp/steps/nsys.sh
 
-ARG K2_REPO=https://github.com/chiendb97/k2.git
-ARG K2_BRANCH=feat/cuda13
-
-RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
-    K2_REPO=${K2_REPO} \
-    K2_BRANCH=${K2_BRANCH} \
-    bash /opt/docker/common/install.sh --k2
-
-# ---------------------------------------------------------------------------
-# Stage 4 – runtime image
-# ---------------------------------------------------------------------------
-FROM torch-base AS runtime
-
-COPY --from=k2-builder /opt/k2-install/ /usr/local/
-
-COPY --from=k2-builder /opt/k2-src /opt/k2-src
-
-ENV K2_SOURCE_DIR=/opt/k2-src
-
-# Refresh the linker cache so libk2_*.so are found at runtime
-RUN ldconfig
-
+# Rust: rustup-init at a pinned version and checksum, and one pinned toolchain.
+# RUSTUP_TOOLCHAIN outranks rust/rust-toolchain.toml's `stable`, so cargo never
+# fetches another toolchain behind your back; rebuild with a newer RUST_VERSION
+# to follow CI's stable.
+ARG RUSTUP_VERSION=1.29.3
+ARG RUSTUP_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+ARG RUST_VERSION=1.100.1
+ARG DEV_UID
 ENV RUSTUP_HOME=/opt/rust/rustup \
     CARGO_HOME=/opt/rust/cargo \
-    PATH=/opt/rust/cargo/bin:$PATH
+    PATH=/opt/rust/cargo/bin:${PATH}
+RUN --mount=type=bind,source=docker/dev/steps/rust.sh,target=/tmp/steps/rust.sh \
+    bash /tmp/steps/rust.sh
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
 
-RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
-    bash /opt/docker/common/install.sh --rust
+# cargo-deny and cargo-about, at the versions .github/workflows/lint.yml pins.
+ARG CARGO_DENY_VERSION=0.22.2
+ARG CARGO_DENY_SHA256=9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+ARG CARGO_ABOUT_VERSION=0.9.3
+ARG CARGO_ABOUT_SHA256=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+RUN --mount=type=bind,source=docker/dev/steps/cargo-tools.sh,target=/tmp/steps/cargo-tools.sh \
+    bash /tmp/steps/cargo-tools.sh
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        protobuf-compiler \
-        pkg-config \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir "setuptools>=77.0" "setuptools-rust>=1.10"
+# grpcurl, for the gRPC API (Ubuntu does not package it).
+ARG GRPCURL_VERSION=1.9.4
+ARG GRPCURL_SHA256=97e13d58d2733a0e62cd2571d1d5f0c02823f0d25282f08bddedf1ad9c5d1736
+RUN --mount=type=bind,source=docker/dev/steps/grpcurl.sh,target=/tmp/steps/grpcurl.sh \
+    bash /tmp/steps/grpcurl.sh
 
-# Copy OASR source (see .dockerignore for exclusions)
-WORKDIR /workspace/oasr
-COPY . .
+# Node.js LTS, for agent CLIs and editor servers; none is installed.
+ARG NODE_VERSION=26.13.1
+ARG NODE_SHA256=5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864
+ENV PATH=/opt/node/bin:${PATH}
+RUN --mount=type=bind,source=docker/dev/steps/node.sh,target=/tmp/steps/node.sh \
+    bash /tmp/steps/node.sh
 
-# --no-deps: torch comes from the base stage (a nightly), which pyproject's
-# `torch>=2.12,<2.13` would otherwise replace.
-RUN OASR_USE_K2=1 \
-    K2_SOURCE_DIR=/opt/k2-src \
-    pip install --no-build-isolation --no-deps -e .
+# The user, and the directories a session writes to, writable by any UID.
+ARG DEV_USER
+ARG DEV_UID
+ARG DEV_GID
+RUN --mount=type=bind,source=docker/dev/steps/user.sh,target=/tmp/steps/user.sh \
+    bash /tmp/steps/user.sh
 
+COPY --from=uv /uv /uvx /usr/local/bin/
+
+# ===========================================================================
+# cutlass: the headers of the CUTLASS commit 3rdparty/cutlass pins, as a
+# fallback for a checkout cloned without its submodule.  Keep CUTLASS_REF in
+# step with `git ls-tree HEAD 3rdparty/cutlass`.
+# ===========================================================================
+FROM system AS cutlass
+ARG CUTLASS_REF=e05f953a5b3d38adc240df2ff928e0421c2abba3
+RUN --mount=type=bind,source=docker/dev/steps/cutlass.sh,target=/tmp/steps/cutlass.sh \
+    bash /tmp/steps/cutlass.sh
+
+# ===========================================================================
+# torchaudio: no release loads against torch 2.12, so a wheel is built from
+# source against the locked torch, CPU ops only, as CI does.  The wheel is all
+# that leaves this stage.
+# ===========================================================================
+FROM system AS torchaudio
+ARG TORCHAUDIO_REF=v2.11.0
+RUN --mount=type=cache,id=oasr-dev-uv,target=/root/.cache/uv \
+    --mount=type=bind,source=docker/dev/requirements.txt,target=/tmp/requirements.txt \
+    --mount=type=bind,source=docker/dev/steps/torchaudio.sh,target=/tmp/steps/torchaudio.sh \
+    bash /tmp/steps/torchaudio.sh /tmp/requirements.txt
+
+# ===========================================================================
+# python: the locked environment in /opt/venv, hash-checked, plus torchaudio.
+# ===========================================================================
+FROM system AS python
+ARG DEV_UID
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:${PATH}
+RUN --mount=type=cache,id=oasr-dev-uv,target=/root/.cache/uv \
+    --mount=type=bind,source=docker/dev/requirements.txt,target=/tmp/requirements.txt \
+    --mount=type=bind,from=torchaudio,source=/wheels,target=/tmp/torchaudio \
+    --mount=type=bind,source=docker/dev/steps/python-env.sh,target=/tmp/steps/python-env.sh \
+    bash /tmp/steps/python-env.sh /tmp/requirements.txt /tmp/torchaudio
+
+# ===========================================================================
+# k2 (WITH_K2=1): built against the venv's torch, as a wheel, with its source
+# tree, which OASR_USE_K2=1 builds compile against.  k2-none stands in when
+# WITH_K2=0.
+# ===========================================================================
+FROM python AS k2-build
+ARG K2_REPO=https://github.com/chiendb97/k2.git
+# feat/cuda13: k2 with the CUDA 13 / torch 2.12 fixes upstream does not have.
+ARG K2_REF=5c9e9493279068c0341ddd66d47b5d7700da4855
+# nvcc jobs; each CUDA TU of k2 takes a few GiB of host memory.
+ARG K2_JOBS=16
+RUN --mount=type=bind,source=docker/dev/steps/k2-build.sh,target=/tmp/steps/k2-build.sh \
+    bash /tmp/steps/k2-build.sh
+
+FROM system AS k2-none
+RUN mkdir -p /out
+
+FROM k2-none AS k2-0
+FROM k2-build AS k2-1
+FROM k2-${WITH_K2} AS k2
+
+# ===========================================================================
+# dev: the image.
+# ===========================================================================
+FROM python AS dev
+
+ARG DEV_USER
+ARG DEV_UID
+ARG DEV_GID
+
+# k2 into the venv, when the k2 stage built it.
+RUN --mount=type=cache,id=oasr-dev-uv,target=/root/.cache/uv \
+    --mount=type=bind,from=k2,source=/out,target=/tmp/k2 \
+    --mount=type=bind,source=docker/dev/steps/k2-install.sh,target=/tmp/steps/k2-install.sh \
+    bash /tmp/steps/k2-install.sh /tmp/k2
+
+COPY --from=cutlass /opt/cutlass /opt/cutlass
+COPY --chmod=0755 docker/dev/entrypoint.sh /usr/local/bin/oasr-dev-entrypoint
+COPY --chmod=0755 docker/dev/validate.sh /usr/local/bin/oasr-dev-validate
+COPY --chmod=0644 docker/dev/bashrc.sh /etc/oasr-dev/bashrc.sh
+
+# gdb-attach and py-spy-attach: copies carrying CAP_SYS_PTRACE, for attaching
+# to a process the session did not start, where the runtime allows it.
+RUN --mount=type=bind,source=docker/dev/steps/attach-tools.sh,target=/tmp/steps/attach-tools.sh \
+    bash /tmp/steps/attach-tools.sh
+
+# Everything written at run time goes under /cache, one directory to mount as a
+# persistent volume: compiled kernels (OASR_JIT_DIR) alone save tens of minutes
+# of nvcc per architecture on the next container.  XDG_CACHE_HOME takes the
+# rest (pip, uv, ccache, pre-commit, torch hub), and CARGO_HOME the crate
+# registry (the toolchain stays in /opt/rust, its proxies on PATH; what `cargo
+# install` adds lands in /cache/cargo/bin, last on PATH so it never shadows a
+# pinned tool).  The cargo target directory is the exception: rustc's
+# build-script probes break on NFS, which is where a checkout or a cache volume
+# often lives, so it stays on the container's disk (the same path the
+# repository's own .cargo/config.toml uses).
+#
+# USER and LOGNAME: a UID with no passwd entry (one run with a GID other than 0)
+# would make getpass.getuser(), which torch.compile calls, raise; it reads these
+# first.  Set here, not in the entrypoint, which `docker exec` and IDE attaches
+# skip.
+ENV HOME=/home/${DEV_USER} \
+    USER=${DEV_USER} \
+    LOGNAME=${DEV_USER} \
+    XDG_CACHE_HOME=/cache \
+    OASR_JIT_DIR=/cache/oasr/jit \
+    HF_HOME=/cache/huggingface \
+    TRITON_CACHE_DIR=/cache/triton \
+    TORCHINDUCTOR_CACHE_DIR=/cache/torchinductor \
+    CUDA_CACHE_PATH=/cache/nv/ComputeCache \
+    CARGO_HOME=/cache/cargo \
+    CARGO_TARGET_DIR=/tmp/oasr-cargo-target \
+    CMAKE_C_COMPILER_LAUNCHER=ccache \
+    CMAKE_CXX_COMPILER_LAUNCHER=ccache \
+    NPM_CONFIG_PREFIX=/home/${DEV_USER}/.local \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONUNBUFFERED=1 \
+    EDITOR=vim \
+    PATH=/home/${DEV_USER}/.local/bin:${PATH}:/cache/cargo/bin
+
+# The environment above, for login shells (generated from it), and the
+# interactive shells' setup (/etc/oasr-dev/bashrc.sh).
+RUN --mount=type=bind,source=docker/dev/steps/shell-env.sh,target=/tmp/steps/shell-env.sh \
+    bash /tmp/steps/shell-env.sh
+
+# What this image is, for whoever has to reproduce a result made in it.
+ARG BASE_IMAGE
+ARG IMAGE_VERSION=dev
+ARG VCS_REF=unknown
+RUN --mount=type=bind,source=docker/dev/steps/build-info.sh,target=/tmp/steps/build-info.sh \
+    bash /tmp/steps/build-info.sh
+
+# Last, so no step above can undo it: the cache directories, and the check that
+# every tree a session writes is writable by any UID.
+RUN --mount=type=bind,source=docker/dev/steps/finalize.sh,target=/tmp/steps/finalize.sh \
+    bash /tmp/steps/finalize.sh
+
+LABEL org.opencontainers.image.title="oasr-dev" \
+      org.opencontainers.image.description="OASR development environment: CUDA 13 toolkit, torch, Rust and the debugging tools, with the source mounted at run time" \
+      org.opencontainers.image.source="https://github.com/chiendb97/oasr" \
+      org.opencontainers.image.documentation="https://github.com/chiendb97/oasr/blob/main/docs/development_image.md" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${IMAGE_VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.base.name="${BASE_IMAGE}"
+
+# Numeric, so Kubernetes' runAsNonRoot can verify it without reading /etc/passwd.
+USER ${DEV_UID}:${DEV_GID}
+WORKDIR /workspace
+
+# tini reaps the orphans that exec'd shells, test runners and agents leave
+# behind; the NVIDIA entrypoint after it checks the driver and runs the command.
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/oasr-dev-entrypoint"]
 CMD ["/bin/bash"]

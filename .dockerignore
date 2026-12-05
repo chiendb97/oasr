@@ -1,26 +1,20 @@
-# Docker build context exclusions
-# For docker/Dockerfile.dev, whose context is the repository root:
-#   docker build -f docker/Dockerfile.dev -t oasr-dev .
-# (docker/Dockerfile, the release image, uses docker/ as its context.)
+# Build context of docker/Dockerfile.dev, which is the repository root:
+#
+#     docker build -f docker/Dockerfile.dev -t oasr-dev:local .
+#
+# The development image carries no source -- a checkout is mounted at run time
+# -- so the context is an allow-list: everything is excluded, then the files the
+# Dockerfile reads are let back in.  The upload stays a few hundred KB however
+# large build/, .artifacts/ or 3rdparty/ grow, nothing local (.env, checkpoints,
+# profiles) can reach an image, and an unrelated edit never invalidates a layer.
+# A new COPY or --mount source in docker/Dockerfile.dev needs its line here.
+#
+# docker/Dockerfile, the release image, builds with docker/ as its context and
+# does not read this file.
 
-# Build artifacts
-build/
-*.egg-info/
-__pycache__/
-**/__pycache__/
-*.pyc
-*.pyo
-
-# Large third-party sources (k2 is cloned fresh inside the image)
-3rdparty/k2/
-3rdparty/k2_install/
-3rdparty/cutlass/
-
-# Editor / IDE tooling
-.clangd
-compile_commands.json
-.vscode/
-.idea/
-
-# Git history (not needed in image)
-.git/
+*
+!docker/dev/requirements.txt
+!docker/dev/entrypoint.sh
+!docker/dev/validate.sh
+!docker/dev/bashrc.sh
+!docker/dev/steps
