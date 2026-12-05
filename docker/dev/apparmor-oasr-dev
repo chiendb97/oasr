@@ -1,0 +1,56 @@
+# AppArmor profile for a container of the OASR development image
+# (docker/Dockerfile.dev).  It is a node-level file, not part of the image:
+#
+#     sudo install -m 0644 docker/dev/apparmor-oasr-dev /etc/apparmor.d/oasr-dev
+#     sudo apparmor_parser -r -W /etc/apparmor.d/oasr-dev
+#
+# on every node that runs the container, then select it:
+#
+#     Kubernetes >= 1.30   securityContext.appArmorProfile:
+#                            {type: Localhost, localhostProfile: oasr-dev}
+#     Kubernetes < 1.30    annotation container.apparmor.security.beta.kubernetes.io/<container>:
+#                            localhost/oasr-dev
+#     Docker               --security-opt apparmor=oasr-dev
+#
+# It is containerd's default profile (cri-containerd.apparmor.d) with one
+# change: `signal` and `ptrace` are not restricted to peers carrying the
+# profile's own name.  Shells entered with `kubectl exec` can carry a stacked
+# label (cri-containerd.apparmor.d//&unconfined) that fails that peer match, and
+# then kill() -- even of one's own child -- and ptrace return EACCES: no
+# Popen.terminate, no timeout, no gdb, cuda-gdb, py-spy or nsys launch, and a
+# strace that hangs beyond reach.  Everything else the default denies (mounts,
+# writes to /proc/sys and /sys, /proc/kcore) stays denied; yama's ptrace_scope,
+# capabilities and seccomp still apply on top.
+
+#include <tunables/global>
+
+profile oasr-dev flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  capability,
+  file,
+  umount,
+
+  # Processes in the container, and the runtime, may signal and trace each other.
+  signal,
+  ptrace,
+
+  deny @{PROC}/* w,
+  deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  deny mount,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+}

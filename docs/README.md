@@ -55,6 +55,7 @@ start, see the [project README](../README.md).
 |---|---|
 | [serving.md](serving.md) | `oasr-server`: the Rust workspace, HTTP + gRPC APIs, dispatcher, limits, metrics, deployment topology |
 | [releasing.md](releasing.md) | Publishing a release: what PyPI, GHCR and the GitHub Release get, how the manylinux wheels, the container image and the source tarball are built and checked, the one-time setup, the steps of a release |
+| [development_image.md](development_image.md) | The development image: what `docker/Dockerfile.dev` holds and where, mounting a checkout, running it without root, building, validating, tagging and publishing it to Docker Hub |
 
 ## Writing docs
 

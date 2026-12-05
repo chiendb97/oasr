@@ -99,8 +99,10 @@ because the JIT needs `nvcc` and the toolkit headers at run time — and install
 `nvidia-cutlass-dsl` pinned to the CUTLASS release the kernel headers come from. The
 notices are copied to `/usr/share/doc/oasr/`. The server runs as UID 1000 under `tini`,
 with `OASR_JIT_DIR` and `HF_HOME` under `/cache` (one volume keeps both compiled
-kernels and downloaded checkpoints), ports 8080 and 50051, and a health check on
-`/readyz`. `docker/Dockerfile.dev` is a separate, development image.
+kernels and downloaded checkpoints; writable by group 0 too, so another UID can run it
+the way Kubernetes' `runAsUser` does), ports 8080 and 50051, and a health check on
+`/readyz`. `docker/Dockerfile.dev` is a separate image, for development; see
+[Development image](development_image.md).
 
 The image is built **once**. The `image` job builds it from the cp312 wheel that the
 PyPI jobs check (`--build-context wheels=dist/`; without that context the Dockerfile

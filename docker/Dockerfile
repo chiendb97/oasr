@@ -9,7 +9,9 @@
 #
 # The release workflow builds it the third way, from the wheel it just checked,
 # so the image and PyPI ship the same bytes.  docker/Dockerfile.dev is the
-# development image (an editable install of a checkout).
+# development image, a different one on the same base: the toolchains and the
+# locked environment, with a checkout mounted at run time and no OASR in it
+# (docs/development_image.md).
 
 # The CUDA *devel* image, not -runtime: OASR compiles its kernels for the GPU
 # it finds, on first use, with nvcc and the toolkit headers.  13.0 is the CUDA
@@ -77,15 +79,18 @@ RUN set -eu; \
     ls /usr/share/doc/oasr
 
 # Not root.  Ubuntu's image ships an `ubuntu` user at UID 1000; OASR takes the UID.
+# /cache is group 0's as well, as in the development image: Kubernetes runs a
+# pod's `runAsUser` with group 0 unless `runAsGroup` says otherwise, so a UID
+# the image never created can still write the kernels and checkpoints.
 RUN userdel --remove ubuntu 2>/dev/null || true; \
     useradd --create-home --uid 1000 --shell /usr/sbin/nologin oasr \
  && mkdir -p /cache/oasr-jit /cache/huggingface \
- && chown -R oasr:oasr /cache
+ && chown -R oasr:0 /cache && chmod -R g=u /cache
 
 # Compiled kernels and downloaded checkpoints, in one directory to mount:
 # `-v oasr-cache:/cache` keeps both across containers, so only the first start
 # compiles and downloads.  A named volume takes this ownership on first use; a
-# host directory must be writable by UID 1000.
+# host directory must be writable by UID 1000, or by group 0 for another UID.
 ENV OASR_JIT_DIR=/cache/oasr-jit \
     HF_HOME=/cache/huggingface
 

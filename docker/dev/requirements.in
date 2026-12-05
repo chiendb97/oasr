@@ -1,0 +1,118 @@
+# Python environment of the development image (docker/Dockerfile.dev).
+#
+# This is the editable half.  docker/dev/lock.sh compiles it into
+# requirements.txt -- every transitive package pinned, with hashes -- and the
+# image installs only that file, so two builds of one commit get the same bytes.
+# Edit here, re-lock, commit both:
+#
+#     docker/dev/lock.sh
+#
+# OASR itself is not listed: the image carries no source.  A mounted checkout is
+# installed into this environment with `pip install --no-build-isolation
+# --no-deps -e .`, which is why the build-system requirements are here too.
+
+# The pins CI gates on: the lint/test toolchain, the docs build, and the
+# environment the mypy ratchet's counts were taken in (numpy above all).
+-r ../../requirements-dev.txt
+-r ../../requirements-docs.txt
+-c ../../ci/mypy-requirements.txt
+
+# ---- torch --------------------------------------------------------------------
+# The minor oasr._C links against (pyproject: torch>=2.12,<2.13).  PyPI's 2.12
+# wheels are the CUDA 13.0 build, the toolkit of the base image, and the torch
+# CI runs (ci/modal_app.py::TORCH_WHEELS).
+torch==2.12.1
+# torchaudio.load decodes through it, on the CPU, with FFmpeg's shared libraries.
+torchcodec==0.13.0
+# torchaudio has no release for 2.12; the Dockerfile builds v2.11.0 from source.
+
+# ---- oasr-server's runtime dependencies (pyproject [project.dependencies]) -----
+numpy
+# What the JIT is developed and tuned against (ci/modal_app.py).
+apache-tvm-ffi==0.1.10
+jinja2
+PyYAML
+ninja
+filelock
+packaging
+
+# ---- the [all] extras: audio, serving, hub, tokenizers, attention -------------
+soundfile
+soxr
+librosa
+httpx
+websockets
+huggingface_hub
+safetensors
+sentencepiece
+tokenizers
+# The CuTeDSL half of CUTLASS, in step with the 3rdparty/cutlass submodule
+# (v4.6.1) as CI pins it.  It requires protobuf 6, which is what holds
+# grpcio-tools below to a protobuf-6 release.
+nvidia-cutlass-dsl==4.6.1
+
+# ---- [build-system] requires ------------------------------------------------------
+# `pip install -e . --no-build-isolation` finds these in the environment rather
+# than building an isolated one; setup.py must import torch to find its CMake
+# prefix, which an isolated build cannot.
+setuptools>=77.0
+wheel
+# <4: CMake 4 refuses `cmake_minimum_required(VERSION <3.5)`, which third-party
+# trees built in this environment (k2's fetched dependencies) still declare.
+cmake>=3.18,<4
+pybind11>=2.10
+setuptools-rust>=1.10
+pip
+
+# ---- test oracles and benchmark harnesses -------------------------------------
+# HF reference models (Whisper, Qwen2-Audio parity) and the WER normalizer.
+transformers
+# The WeNet reference sources the decoder parity test imports.
+typeguard
+scipy
+matplotlib
+pyarrow
+psutil
+nvidia-ml-py
+grpcio
+grpcio-tools
+requests
+# The Modal GPU matrix: ci/modal_app.py and ci/modal_tune.py (which imports
+# aiohttp itself).  Modal retires old clients: `pip install -U modal` if it
+# refuses this one.
+modal
+aiohttp
+# `pytest -n N` for CPU-bound test runs.
+pytest-xdist
+# Declared by k2's wheel (WITH_K2=1 builds), which is installed --no-deps.
+graphviz
+# Not here: nvidia-matmul-heuristics (scripts/analyze_asr_cutlass_configs.py).
+# Its license allows redistribution only inside an application, and the image is
+# meant to be publishable; `pip install nvidia-matmul-heuristics` needs no root.
+
+# ---- release checks (docs/releasing.md) ----------------------------------------
+# The sdist build and the checks release.yml runs on the wheels; the wheels
+# themselves are built in the manylinux image (ci/wheels/build.sh).
+build
+twine
+check-wheel-contents
+auditwheel
+
+# ---- interactive development, debugging and profiling -------------------------
+pre-commit
+ipython
+debugpy
+# Sampling profiler: Python and native frames, attach or launch.  It reads the
+# target under ptrace rules, so a runtime that denies ptrace denies it too.
+py-spy
+# In-process sampling profiler: needs neither ptrace nor perf events, so it
+# still works where py-spy and perf are refused.
+pyinstrument
+# Heap profiler for Python and native allocations (pinned staging, workspace
+# caches, the decode path's per-request objects).
+memray
+# Per-line timings of a decorated function (@profile, kernprof -l).
+line_profiler
+# NVTX ranges with domains and payloads for nsys timelines
+# (torch.cuda.nvtx covers only push/pop).
+nvtx
