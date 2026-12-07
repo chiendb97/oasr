@@ -482,8 +482,15 @@ class GraphedOfflineForward:
         a function of the utterance alone, up to one bucket.
 
         ``lengths`` is returned unchanged; the valid extent is unaffected.
+
+        Gated on the cache's *configuration* (``_enabled``), not on
+        :attr:`enabled`: a run-time disable -- a capture OOM, an uncapturable
+        forward -- turns capture off for the rest of the engine's life, and if it
+        also stopped the padding, every utterance after that event would be
+        decoded at ``max(lengths)`` instead of its bucket, i.e. differently from
+        the same utterance before it.
         """
-        if not self.enabled:
+        if not self._enabled:
             return features, lengths
         t_active = int(features.size(1))
         t_bucket = self.frame_bucket(t_active)
