@@ -245,6 +245,21 @@ class TestSelector:
         rules = jg._GEMM_HEURISTIC_RULES.get(_SM, {})
         if not rules:
             pytest.skip(f"no tuned rule table for sm_{_SM}")
+        # Whether the table names a member at all is a fact about its data, read
+        # here without the selector; the selector is what the test checks.  sm_90's
+        # table names none: its regions are cuBLAS or native wgmma tiles, and its
+        # batch-invariant class is the CUTLASS 2.x tiles.
+        named = [
+            cfg
+            for (op, _n, _k), regions in rules.items()
+            if op in ("gemm", "gemm_activation")
+            for _m, cfg in regions
+            if cfg is not jg.GEMM_DEFAULT
+            and not isinstance(cfg, str)
+            and jg.is_batch_invariant(cfg)
+        ]
+        if not named:
+            pytest.skip(f"the sm_{_SM} tuned table names no batch-invariant config to keep")
         kept = 0
         for (op, N, K), regions in rules.items():
             if op not in ("gemm", "gemm_activation"):
