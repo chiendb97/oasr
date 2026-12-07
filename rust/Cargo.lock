@@ -1293,6 +1293,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures",
+ "http-body 1.0.1",
  "metrics",
  "metrics-exporter-prometheus",
  "oasr-asr",
