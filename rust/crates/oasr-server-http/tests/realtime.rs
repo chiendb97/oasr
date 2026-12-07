@@ -274,3 +274,96 @@ async fn a_cut_session_is_told_the_server_is_going_away() {
         .await
         .expect("the cut session never ended");
 }
+
+/// Whether the session ends with a close frame (`true`) or a dropped
+/// connection (`false`), skipping any events before it.
+async fn ends_with_a_close_frame(ws: &mut Client) -> bool {
+    loop {
+        match tokio::time::timeout(REPLY, ws.next()).await {
+            Err(_) => panic!("the server neither closed nor hung up within {REPLY:?}"),
+            Ok(Some(Ok(Message::Close(_)))) => return true,
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(_))) | Ok(None) => return false,
+        }
+    }
+}
+
+/// Send `msg` -- as the session's first message, or after the handshake -- and
+/// assert the session ends on it with an `invalid_request_error` naming
+/// `needle`, then a close frame.
+async fn assert_rejected(mode: ServiceMode, handshake: bool, msg: Message, needle: &str) {
+    let addr = serve(mode, RouterLimits::default()).await;
+    let mut ws = if handshake {
+        configured(addr).await
+    } else {
+        connect(addr).await.unwrap()
+    };
+    let case = format!("{mode:?}, handshake {handshake}, {needle}");
+    ws.send(msg).await.unwrap();
+    let mut err = next_event(&mut ws)
+        .await
+        .unwrap_or_else(|| panic!("{case}: the session ended without saying why"));
+    // Audio as the first message configures the session with the defaults
+    // before it is decoded, so the handshake reply comes first.
+    if err["type"] == "transcription_session.created" {
+        err = next_event(&mut ws)
+            .await
+            .unwrap_or_else(|| panic!("{case}: the session ended without saying why"));
+    }
+    assert_eq!(err["type"], "error", "{case}: {err}");
+    assert_eq!(
+        err["error"]["type"], "invalid_request_error",
+        "{case}: {err}"
+    );
+    assert!(
+        err["error"]["message"].as_str().unwrap().contains(needle),
+        "{case}: {err}"
+    );
+    assert!(
+        ends_with_a_close_frame(&mut ws).await,
+        "{case}: the connection was dropped without a close frame"
+    );
+}
+
+/// A message the session cannot use ends it, and the client is told why.  It
+/// used to drop the connection without an event or a close frame -- to the
+/// client, an abnormal closure indistinguishable from a network failure.
+#[tokio::test]
+async fn an_unusable_client_message_is_reported_before_the_session_ends() {
+    let cases = [
+        (Message::text("{not json"), "malformed JSON"),
+        (
+            Message::text(r#"{"type":"input_audio_buffer.append","audio":"!!"}"#),
+            "base64",
+        ),
+        (
+            Message::text(r#"{"type":"session.update","session":{"sample_rate":"fast"}}"#),
+            "malformed session.update",
+        ),
+    ];
+    for mode in [ServiceMode::Streaming, ServiceMode::Offline] {
+        for handshake in [false, true] {
+            for (msg, needle) in cases.clone() {
+                assert_rejected(mode, handshake, msg, needle).await;
+            }
+        }
+    }
+}
+
+/// Audio that is not a whole number of samples is the client's error.  Checked
+/// on the offline surface, which decodes each chunk as it arrives; the
+/// streaming one decodes through the same helper, but only once an engine
+/// stream is open, which this worker-less pool refuses.
+#[tokio::test]
+async fn audio_that_is_not_whole_samples_is_reported() {
+    for handshake in [false, true] {
+        // Three bytes of the default LINEAR16: a sample and a half.
+        assert_rejected(
+            ServiceMode::Offline,
+            handshake,
+            Message::binary(vec![0u8; 3]),
+            "pcm decode",
+        )
+        .await;
+    }
+}
