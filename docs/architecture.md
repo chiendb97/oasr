@@ -82,7 +82,7 @@ Two attention gaps are declared:
 | Gap | Missing | Reached by |
 |---|---|---|
 | `fmha-head-dim` | head dims so wide that even a 1-deep cp.async ring overflows smem: **>384** on sm_86/89/120's 98 KiB budget, **>640** on sm_80's 162 KiB | nothing in-tree |
-| `fmha-arch` | any fused attention on sm_90 / sm_100: neither attention lane (CuTeDSL, C++ CuTe) is built for Hopper or data-center Blackwell, so masked attention there is SDPA with the mask materialized | every padded or windowed attention call on an H100 / B200 |
+| `fmha-arch` | any fused attention on sm_100: neither attention lane (CuTeDSL, C++ CuTe) is built for data-center Blackwell, so masked attention there is SDPA with the mask materialized (Hopper runs the C++ lane) | every padded or windowed attention call on a B200 |
 
 A process that runs SDPA by choice (`OASR_ATTN_BACKEND=sdpa`, or no CuTeDSL) is
 counted as the policy `fmha-backend-sdpa`, not as either gap.

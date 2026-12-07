@@ -113,17 +113,17 @@ KERNEL_GAPS: Dict[str, KernelGap] = {
             id="fmha-arch",
             what=(
                 "fused attention on an SM no attention lane is built for: the "
-                "CuTeDSL and C++ CuTe kernels cover sm_80 / sm_86 / sm_89 / "
-                "sm_120, so Hopper (sm_90) and data-center Blackwell (sm_100) "
-                "run every masked attention call -- padding, windows, biases -- "
-                "on SDPA, the mask materialized"
+                "CuTeDSL kernel covers sm_80 / sm_86 / sm_89 / sm_120 and the "
+                "C++ CuTe kernel those plus Hopper (sm_90), so data-center "
+                "Blackwell (sm_100) runs every masked attention call -- padding, "
+                "windows, biases -- on SDPA, the mask materialized"
             ),
             fix=(
-                "kernel: a Hopper / Blackwell attention lane (TMA with wgmma / "
-                "tcgen05), or the C++ lane's mma.sync kernel built for sm_90 / "
-                "sm_100 (SUPPORTED_SM in oasr/jit/fmha.py; mma.sync runs on both) "
-                "once it is measured against SDPA's flash and cuDNN paths there. "
-                "It used to be counted as fmha-head-dim, blaming shared memory"
+                "kernel: a Blackwell attention lane (TMA with tcgen05), or the C++ "
+                "lane's mma.sync kernel built for sm_100 (SUPPORTED_SM in "
+                "oasr/jit/fmha.py) once it is measured against SDPA's flash and "
+                "cuDNN paths there, as sm_90 was (CXX_PREFERRED_SM). It used to "
+                "be counted as fmha-head-dim, blaming shared memory"
             ),
         ),
         KernelGap(

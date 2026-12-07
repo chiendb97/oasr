@@ -910,9 +910,9 @@ class TestKernelGapRegistry:
     #: selection covers V <= 1024 and beams <= 32; no in-tree model exceeds either.
     #: The int8 scaled GEMM is the Sm80 mma.sync kernel, which Turing cannot run:
     #: a W8A8 layer on sm75 takes the torch reference of the pinned numerics.
-    #: No attention lane is built for Hopper or data-center Blackwell, so masked
-    #: attention there is SDPA (``fmha-arch``; it used to be miscounted as
-    #: ``fmha-head-dim``).
+    #: No attention lane is built for data-center Blackwell, so masked attention
+    #: there is SDPA (``fmha-arch``; it used to be miscounted as
+    #: ``fmha-head-dim``).  Hopper runs the C++ lane.
     PINNED = {
         "fmha-arch",
         "fmha-head-dim",
@@ -1441,7 +1441,7 @@ class TestLeftPaddedWindowRouting:
 
     @staticmethod
     def _no_lane_here() -> bool:
-        """Hopper / data-center Blackwell: no attention lane to fuse into."""
+        """Data-center Blackwell: no attention lane to fuse into."""
         from oasr.jit.attention import fused_lane_built_for
 
         major, minor = torch.cuda.get_device_capability()
@@ -1465,7 +1465,7 @@ class TestLeftPaddedWindowRouting:
         assert not policy_hits(), "a plain left-padded window should fuse"
 
     def test_an_sm_without_a_lane_is_the_arch_gap(self, monkeypatch):
-        """sm_90 / sm_100 as any box sees them: the gap names the arch, not the head_dim."""
+        """sm_100 as any box sees it: the gap names the arch, not the head_dim."""
         import oasr.jit.attention as ja
         from oasr.layers import Attention
         from oasr.layers._backend import gap_hits, policy_hits, reset_backend_stats

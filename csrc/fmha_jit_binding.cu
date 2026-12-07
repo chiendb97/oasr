@@ -48,6 +48,9 @@ FmhaTile resolve_for(int sm, int head_dim_padded, int head_dim_v, int elem_size,
             case 89:
                 return oasr::attention::fmhaResolveTileKv8(89, head_dim_padded, head_dim_v,
                                                            elem_size);
+            case 90:
+                return oasr::attention::fmhaResolveTileKv8(90, head_dim_padded, head_dim_v,
+                                                           elem_size);
             case 120:
                 return oasr::attention::fmhaResolveTileKv8(120, head_dim_padded, head_dim_v,
                                                            elem_size);
@@ -62,6 +65,8 @@ FmhaTile resolve_for(int sm, int head_dim_padded, int head_dim_v, int elem_size,
             return oasr::attention::fmhaResolveTile(86, head_dim_padded, head_dim_v, elem_size);
         case 89:
             return oasr::attention::fmhaResolveTile(89, head_dim_padded, head_dim_v, elem_size);
+        case 90:
+            return oasr::attention::fmhaResolveTile(90, head_dim_padded, head_dim_v, elem_size);
         case 120:
             return oasr::attention::fmhaResolveTile(120, head_dim_padded, head_dim_v, elem_size);
         default:

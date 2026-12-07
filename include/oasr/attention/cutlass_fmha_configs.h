@@ -108,14 +108,19 @@ template <>
 struct FmhaArch<89> : detail::FmhaArchAmpere<89> {};
 template <>
 struct FmhaArch<120> : detail::FmhaArchAmpere<120> {};
+// Hopper runs the Ampere-class collective: mma.sync and cp.async are both
+// available there, and the traits budget sm_90's own 227 KB of shared memory
+// and 2048 threads per SM.  It is served because it was measured against SDPA
+// on an H100 (`oasr/jit/attention.py::CXX_PREFERRED_SM`), not merely because
+// it runs.  A wgmma/TMA mainloop would be the faster kernel; adding one is a
+// `kIsWarpSpecialized` trait here plus the `conditional_t` arm described in
+// `fmha_launch_template.h`.
+template <>
+struct FmhaArch<90> : detail::FmhaArchAmpere<90> {};
 
-// sm_90 and sm_100 deliberately have no specialization yet.  The Ampere-class
-// mainloop would *run* there (mma.sync and cp.async are both available), but
-// routing to it would be a performance change with no measurement behind it,
-// and the right answer on those parts is a wgmma/TMA mainloop of their own.
-// `oasr/jit/fmha.py` declares the omission and counts it rather than hiding it.
-// Adding them later is: one `FmhaArch<90>` here, one collective, one
-// `conditional_t` arm in `fmha_launch_template.h`.  Nothing else moves.
+// sm_100 deliberately has no specialization yet: routing to the Ampere-class
+// collective there would be a performance change with no measurement behind
+// it.  `oasr/jit/fmha.py` declares the omission and counts it.
 
 // ---------------------------------------------------------------------------
 // Tile resolution
