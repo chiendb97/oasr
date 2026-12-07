@@ -187,6 +187,15 @@ answer" a measured property rather than an assumption. Where that does **not**
 hold the entry says so and records the spread instead of widening the tolerance —
 see the `transducer` and `nemotron_streaming` comments.
 
+A rate can also depend on the GPU with nothing wrong: a bf16 LLM breaks near-ties
+in its logits differently on GPUs whose kernels differ. A row whose rate on one SM
+family sits outside the tolerance of the shared rate records that family's rate
+under `by_sm_family` (`"sm90": {...}`), with its counts, where it was recorded
+and why. Every other family keeps the shared rate. An override may re-record
+only the rate, its counts and its provenance, never the configuration or the
+denominator; `TestPerFamilyRates` checks that, and that its counts add up to its
+rate. The `llm` and `llm_kv_fp8` rows carry one for sm_90.
+
 An entry may pin `decode_options`, which is the decode configuration the rate was
 measured under. The `llm` row does: for a speech-LLM the prompt is part of what
 is being asked, and a different prompt moves the WER with no defect behind it.
