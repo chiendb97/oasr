@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 
 import pytest
 import torch
@@ -1625,6 +1626,50 @@ class TestASingleQueryIsReproducible:
                 not torch.backends.cuda.cudnn_sdp_enabled()
             ), "a caller that switched cuDNN off must find it off afterwards"
         finally:
+            torch.backends.cuda.enable_cudnn_sdp(before)
+
+    @pytest.mark.cuda
+    def test_a_call_on_another_thread_never_sees_the_switch(self, cuda, monkeypatch):
+        """``--engine-workers`` issues SDPA from one thread per engine, in one process.
+
+        The cuDNN switch is process-global.  A multi-query call that another
+        thread issues while a single-query call holds the switch off must still
+        get torch's own choice.  Otherwise its kernel, and its bits, depend on
+        timing.  Without the issue lock the second call goes straight through
+        and sees cuDNN off.
+        """
+        from oasr.functionals.attention import sdpa
+
+        real = F.scaled_dot_product_attention
+        issuing, release = threading.Event(), threading.Event()
+        seen = []
+
+        def spy(q, *args, **kwargs):
+            if q.size(-2) == 1:
+                issuing.set()
+                release.wait(timeout=30)
+            else:
+                seen.append(torch.backends.cuda.cudnn_sdp_enabled())
+            return real(q, *args, **kwargs)
+
+        before = torch.backends.cuda.cudnn_sdp_enabled()
+        k = torch.randn(1, 2, 8, 64, device=cuda, dtype=torch.float16)
+        decode = threading.Thread(target=sdpa, args=(k[:, :, :1].contiguous(), k, k))
+        prefill = threading.Thread(target=sdpa, args=(k, k, k))
+        try:
+            torch.backends.cuda.enable_cudnn_sdp(True)
+            monkeypatch.setattr(F, "scaled_dot_product_attention", spy)
+            decode.start()
+            assert issuing.wait(timeout=30), "the single-query call never reached SDPA"
+            prefill.start()
+            prefill.join(timeout=0.5)  # time enough to go through, were nothing stopping it
+            release.set()
+            decode.join(timeout=30)
+            prefill.join(timeout=30)
+            assert seen == [True], "the other thread's call ran with cuDNN switched off"
+            assert torch.backends.cuda.cudnn_sdp_enabled(), "the flag was not restored"
+        finally:
+            release.set()
             torch.backends.cuda.enable_cudnn_sdp(before)
 
     @pytest.mark.cuda
