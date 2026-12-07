@@ -437,7 +437,10 @@ class Attention(nn.Module):
         """
         from oasr.jit.attention import fmha_config_supported, select_backend
 
-        if select_backend() != "cute" or not q.is_cuda or q.dtype not in SERVED_DTYPES:
+        # Both fused lanes refuse a config rather than falling back, so both are
+        # asked here: on a `CXX_PREFERRED_SM` part `auto` resolves to `cxx`, and
+        # a paged shape it cannot tile must be counted, not degraded unseen.
+        if select_backend() not in ("cute", "cxx") or not q.is_cuda or q.dtype not in SERVED_DTYPES:
             return True
         if fmha_config_supported(
             head_dim=self.head_dim,

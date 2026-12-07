@@ -30,7 +30,8 @@ from oasr.engine.config import EngineConfig, QuantizationConfig
 WHISPER_CKPT = assets.declared("WHISPER_CKPT")
 SPEECH_LLM_TINY = assets.declared("SPEECH_LLM_TINY")
 
-_SUPPORTED = (80, 86, 89, 120)
+# The lane's own list, so a test can never claim an SM the lane refuses, or skip one it serves.
+from oasr.jit.fmha import SUPPORTED_SM as _SUPPORTED  # noqa: E402
 
 
 def _requires_lane():

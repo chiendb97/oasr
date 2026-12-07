@@ -47,7 +47,8 @@ from helpers import (
 
 pytestmark = pytest.mark.cuda
 
-_SUPPORTED = (80, 86, 89, 120)
+# The lane's own list, so a test can never claim an SM the lane refuses, or skip one it serves.
+from oasr.jit.fmha import SUPPORTED_SM as _SUPPORTED  # noqa: E402
 
 
 def _requires_cxx():
@@ -144,7 +145,7 @@ class TestTileSelectionAgrees:
     once wrong (`.artifacts/arch_portability_audit.md` § A3).
     """
 
-    @pytest.mark.parametrize("sm", [80, 86, 89, 120])
+    @pytest.mark.parametrize("sm", _SUPPORTED)
     @pytest.mark.parametrize("elem_bits", [16])
     @pytest.mark.parametrize(
         "head_dim", [8, 16, 24, 32, 40, 64, 72, 96, 128, 160, 192, 256, 320, 384, 512]
@@ -169,7 +170,7 @@ class TestTileSelectionAgrees:
             f"so the layer waist can route before anything is built."
         )
 
-    @pytest.mark.parametrize("sm", [80, 86, 89, 120])
+    @pytest.mark.parametrize("sm", _SUPPORTED)
     def test_smem_budget_matches(self, sm):
         from oasr.jit.fmha import smem_budget
 
@@ -338,19 +339,29 @@ class TestArbitraryStrides:
 
         Without this the previous test passes on a broken measurement, which is
         how it was written the first time.
+
+        On an SM the C++ lane serves and the CuTeDSL lane does not (sm_90), the
+        witness is SDPA, which always allocates its result: the instrument still
+        has to be seen to count something there, or the zero above means nothing.
         """
-        pytest.importorskip("cutlass")
         from oasr.functionals.attention import fmha
+        from oasr.jit.attention import CUTE_SM
+
+        has_cute = device_sm() in CUTE_SM
+        if has_cute:
+            pytest.importorskip("cutlass")
+        witness = "cute" if has_cute else "sdpa"
 
         B, H, T, D = 2, 4, 64, 64
         packed = torch.randn(B, T, 3, H, D, dtype=torch.float16, device="cuda")
         q, k, v = (packed[:, :, i].permute(0, 2, 1, 3) for i in range(3))
         out = torch.empty(B, H, T, D, dtype=torch.float16, device="cuda")
-        n = self._allocations(lambda: fmha(q, k, v, softmax_scale=0.125, out=out, backend="cute"))
+        n = self._allocations(lambda: fmha(q, k, v, softmax_scale=0.125, out=out, backend=witness))
         assert n > 0, (
-            "the CuTeDSL lane is expected to copy q/k/v to canonical strides; "
-            "if it no longer does, the L1 lever no longer exists and this "
-            "file's claim needs re-measuring rather than deleting"
+            f"the {witness} lane is expected to allocate (CuTeDSL: a copy of q/k/v "
+            f"to canonical strides; SDPA: its result); if the CuTeDSL lane no longer "
+            f"does, the L1 lever no longer exists and this file's claim needs "
+            f"re-measuring rather than deleting"
         )
 
     def test_a_non_unit_last_stride_is_copied_not_misread(self, fmha_cxx):

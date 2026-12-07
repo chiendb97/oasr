@@ -543,7 +543,7 @@ Qwen2-Audio LM -- as e4m3, independently of the weight `scheme`:
   Dequantization is exact, so attention over the fp8 cache equals the
   served-dtype kernel over the dequantized cache, bit for bit.
 * **Read.**  Decode steps read the cache through the C++ attention kernel on
-  sm80 / 86 / 89 / 120.  `OASR_ATTN_BACKEND=cute|sdpa`,
+  sm80 / 86 / 89 / 90 / 120.  `OASR_ATTN_BACKEND=cute|sdpa`,
   `OASR_LAYERS_BACKEND=torch` and other devices are refused by name.  Prefill
   attends its own prompt in the served dtype.
 * **Capacity.**  The VRAM-derived decoder-KV budget counts fp8 plus scales, so

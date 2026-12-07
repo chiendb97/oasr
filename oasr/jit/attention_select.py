@@ -525,7 +525,17 @@ def _routed_lane(shape: AttnShape) -> str:
         return fmha_decode_backend(
             head_dim=shape.head_dim, dtype_str=shape.dtype, paged=shape.paged
         )
-    return select_backend()
+    backend = select_backend()
+    if backend == "cxx":
+        # `auto` on a `CXX_PREFERRED_SM` part: the functional degrades a shape
+        # the C++ lane cannot tile, so "auto" here must mean the same.
+        return fmha_backend_for(
+            head_dim=shape.head_dim,
+            dtype_str=shape.dtype,
+            paged=shape.paged,
+            causal=shape.mask == "causal",
+        )
+    return backend
 
 
 def _memoise(key: tuple, shape: AttnShape) -> Optional[AttnChoice]:

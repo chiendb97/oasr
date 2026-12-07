@@ -39,7 +39,9 @@ from oasr.functionals.kv_quant import (
     reference_quantize_kv,
 )
 
-_SUPPORTED = (80, 86, 89, 120)
+# The lane's own list, so a test can never claim an SM the lane refuses, or skip one it serves.
+from oasr.jit.fmha import SUPPORTED_SM as _SUPPORTED  # noqa: E402
+
 FP8 = torch.float8_e4m3fn
 
 
@@ -178,7 +180,7 @@ def _config_probe():
 class TestKv8TileSelectionAgrees:
     """``fmhaResolveTileKv8`` and its Python mirror, field for field, over four parts."""
 
-    @pytest.mark.parametrize("sm", [80, 86, 89, 120])
+    @pytest.mark.parametrize("sm", _SUPPORTED)
     @pytest.mark.parametrize("head_dim", [16, 32, 48, 64, 80, 96, 128, 192, 256, 320])
     def test_python_mirror_matches_cxx(self, sm, head_dim):
         if not torch.cuda.is_available():
@@ -199,7 +201,7 @@ class TestKv8TileSelectionAgrees:
         ]
         assert out.tolist() == fields
 
-    @pytest.mark.parametrize("sm", [80, 86, 89, 120])
+    @pytest.mark.parametrize("sm", _SUPPORTED)
     @pytest.mark.parametrize("head_dim", [32, 64, 128, 256])
     def test_shipped_head_dims_keep_the_served_dtype_k_tile(self, sm, head_dim):
         """Same ``block_n`` as the fp16 kernel: the oracle below depends on it,

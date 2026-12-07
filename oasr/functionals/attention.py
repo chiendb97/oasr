@@ -802,6 +802,17 @@ def fmha(
                 )
             else:
                 backend = select_backend()
+                if backend == "cxx" and half:
+                    # `auto` resolved to the C++ lane (`CXX_PREFERRED_SM`), which
+                    # has no second fused lane behind it: a head dim it cannot
+                    # tile degrades to SDPA here instead of raising in the
+                    # launcher.  A *named* `cxx` still requires it.
+                    backend = fmha_backend_for(
+                        head_dim=D,
+                        dtype_str="float16" if q.dtype is torch.float16 else "bfloat16",
+                        paged=paged,
+                        causal=causal,
+                    )
     elif isinstance(backend, _AttnChoice):
         # A lane *and* its configuration, named: what the tuner's arms and the
         # tests call.  Required like a named lane -- there is no fallback.
@@ -1072,6 +1083,20 @@ def fmha_varlen(
                 )
                 else "sdpa"
             )
+        elif (
+            backend == "cxx"
+            and fused_dtype
+            and _jit_attention._BACKEND_MODE == "auto"
+            and not fmha_cxx_supports(
+                head_dim=q.size(2),
+                dtype_str="float16" if q.dtype is torch.float16 else "bfloat16",
+                causal=causal,
+                local=windowed,
+            )
+        ):
+            # `auto` resolved to the C++ lane (`CXX_PREFERRED_SM`) and it cannot
+            # tile this head dim; there is no other fused lane on that SM.
+            backend = "sdpa"
     elif backend not in ("sdpa", "cute", "cxx"):
         raise ValueError(f"fmha_varlen: unknown backend {backend!r}")
 

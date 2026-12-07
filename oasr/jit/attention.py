@@ -149,13 +149,31 @@ def _check_cutedsl_version() -> None:
 #: (``oasr.kernels.cute.attention.base.pick_arch_cls``).
 CUTE_SM: Tuple[int, ...] = (80, 86, 89, 120)
 
+#: Architectures with no CuTeDSL attention lane where ``auto`` makes the C++
+#: lane the process's fused lane (:func:`_capability_probe`).  A call it cannot
+#: serve still degrades to SDPA under ``auto`` (:func:`fmha_backend_for`), and
+#: the layers keep their policy of sending unmasked and causal-only attention to
+#: SDPA, so what this moves is masked, biased and length-bounded attention --
+#: the calls SDPA can only serve by materializing the mask.  Measured on an
+#: H100 80GB HBM3 (sm_90, torch 2.12 + CUDA 13), the attention benchmark's 13
+#: subroutines at their default shapes in fp16 and bf16 (182 points, arms
+#: interleaved, L2 flushed, every row within refcheck): the C++ lane took 0.72x
+#: SDPA's time in geometric mean -- 0.55x windowed, 0.76x causal, 0.74x
+#: length-bounded, 0.85x biased, 0.81x paged, 0.03x varlen.  SDPA wins only the
+#: large unmasked shape (1500 x 1500, 1.35x), which the layers already send to
+#: SDPA by policy (``fmha-unmasked``); among masked shapes the worst point is a
+#: paged GQA bias at 1.24x.  Another architecture joins this set when the same
+#: sweep has been run on it.
+CXX_PREFERRED_SM = frozenset({90})
+
 
 def fused_lane_built_for(sm: int) -> bool:
     """Whether *any* fused attention lane -- CuTeDSL or C++ -- exists for *sm*.
 
-    ``False`` on Hopper and data-center Blackwell today: everything there runs
-    SDPA, which ``oasr.layers`` declares as the ``fmha-arch`` gap rather than
-    blaming the shape it happened to be asked about.
+    ``False`` on data-center Blackwell today: everything there runs SDPA, which
+    ``oasr.layers`` declares as the ``fmha-arch`` gap rather than blaming the
+    shape it happened to be asked about.  Hopper runs the C++ lane
+    (:data:`CXX_PREFERRED_SM`).
     """
     from oasr.jit import fmha as _fmha_cxx
 
@@ -170,13 +188,15 @@ def _capability_probe() -> Tuple[Optional[Tuple[int, int]], Optional[str]]:
     ``"cute"`` / ``"cxx"`` / ``"sdpa"``.  The first element is ``None`` if no
     CUDA device is visible.
 
-    ``auto`` resolution order is ``cute`` then ``sdpa``.  The C++ lane is not
-    the process preference: ``auto`` reaches it per call -- from a measured
-    ``fmha`` tuning entry, for a call the CuTeDSL kernel cannot serve
-    (:func:`fmha_backend_for`), and for a single-query decode step on an
-    architecture where a sweep showed it faster (:func:`fmha_decode_backend`).
-    Flipping a default on an unmeasured kernel is what this repo's own routing
-    notes warn about.
+    ``auto`` resolution order is ``cute``, then -- on an architecture in
+    :data:`CXX_PREFERRED_SM`, which has no CuTeDSL lane -- ``cxx``, then
+    ``sdpa``.  Elsewhere the C++ lane is not the process preference: ``auto``
+    reaches it per call -- from a measured ``fmha`` tuning entry, for a call the
+    CuTeDSL kernel cannot serve (:func:`fmha_backend_for`), and for a
+    single-query decode step on an architecture where a sweep showed it faster
+    (:func:`fmha_decode_backend`).  Flipping a default on an unmeasured kernel
+    is what this repo's own routing notes warn about, which is why
+    :data:`CXX_PREFERRED_SM` names its measurement.
     """
     try:
         import torch
@@ -230,6 +250,11 @@ def _capability_probe() -> Tuple[Optional[Tuple[int, int]], Optional[str]]:
             f"sm{cap[0]}{cap[1]} (supported: sm_80 / sm_86 / sm_89 / sm_120). "
             f"Set OASR_ATTN_BACKEND=auto to fall back to SDPA."
         )
+    if sm in CXX_PREFERRED_SM:
+        from oasr.jit import fmha as _fmha_cxx
+
+        if sm in _fmha_cxx.SUPPORTED_SM:
+            return cap, "cxx"
     return cap, "sdpa"
 
 
@@ -606,10 +631,21 @@ def fmha_backend_for(
     a windowed call would otherwise raise on a machine that has a perfectly
     good kernel for it two lanes over.  Naming a backend explicitly still means
     requiring it; this function is only consulted when nobody named one.
+
+    On an architecture where ``auto`` resolved to the C++ lane
+    (:data:`CXX_PREFERRED_SM`) there is no second fused lane, so a shape it
+    cannot serve degrades straight to SDPA.  A process that *named* ``cxx``
+    keeps requiring it.
     """
     backend = select_backend()
-    if backend in ("sdpa", "cxx"):
+    if backend == "sdpa":
         return backend
+    if backend == "cxx":
+        if _BACKEND_MODE != "auto" or fmha_cxx_supports(
+            head_dim=head_dim, dtype_str=dtype_str, paged=paged, causal=causal, local=local
+        ):
+            return "cxx"
+        return "sdpa"
     if fmha_config_supported(
         head_dim=head_dim,
         dtype_str=dtype_str,
@@ -652,6 +688,10 @@ def fmha_decode_backend(*, head_dim: int, dtype_str: str, paged: bool) -> str:
     (``OASR_ATTN_BACKEND=cute`` keeps meaning the CuTeDSL kernel everywhere).
     """
     backend = select_backend()
+    if _BACKEND_MODE == "auto" and backend == "cxx":
+        # The C++ lane is this architecture's fused lane (CXX_PREFERRED_SM):
+        # serve the step there when it can, else SDPA.
+        return fmha_backend_for(head_dim=head_dim, dtype_str=dtype_str, paged=paged)
     if _BACKEND_MODE != "auto" or backend != "cute":
         return backend
     cap = _capability_probe()[0]

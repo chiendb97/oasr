@@ -75,12 +75,14 @@ __all__ = [
     "get_fmha_kv8_fn",
 ]
 
-#: Architectures this lane compiles for.  sm_90 / sm_100 would *run* the
-#: Ampere-class collective -- mma.sync and cp.async are both available there --
-#: but routing to it would be a performance claim with no measurement behind
-#: it, and the right answer on those parts is a wgmma/TMA mainloop of their own.
-#: The omission is counted in :func:`fmha_coverage_report`, not hidden.
-SUPPORTED_SM: Tuple[int, ...] = (80, 86, 89, 120)
+#: Architectures this lane compiles for.  sm_90 runs the same Ampere-class
+#: collective (mma.sync and cp.async are both available on Hopper) under its own
+#: shared-memory budget; it is here because it was measured against SDPA on an
+#: H100 (:data:`oasr.jit.attention.CXX_PREFERRED_SM`).  sm_100 would run it too
+#: but has no such measurement, and the right answer on both parts is a
+#: wgmma/TMA (tcgen05) mainloop of their own.  The omission is counted in
+#: :func:`fmha_coverage_report`, not hidden.
+SUPPORTED_SM: Tuple[int, ...] = (80, 86, 89, 90, 120)
 
 #: Opt-in shared memory per architecture, mirrored once for every C++ CuTe
 #: family in :mod:`oasr.jit.arch_facts` (``oasr::smemCapacityForSm``).
@@ -118,10 +120,14 @@ SPLIT_DEPTH_PER_CTA = 30
 #: Architectures where a single-query decode step runs the CUDA-core decode
 #: kernel (``include/oasr/attention/fmha_decode.h``) instead of the MMA
 #: mainloop.  It merges its splits through a thread-block cluster, so it needs
-#: sm_90+; of this lane's architectures that is sm_120, where it was measured
-#: (1.02-1.54x the MMA path's decode step with L2 rotated, up to 3.2x L2-warm).
+#: sm_90+.  Measured on sm_120 (1.02-1.54x the MMA path's decode step with L2
+#: rotated, up to 3.2x L2-warm) and on sm_90 (H100 80GB HBM3: 128 fp16 steps --
+#: 6x64, 20x64, 32x128 and 28/4x128 heads, batch 1-64, T_k 128-4096, dense and
+#: 16-frame pages, L2 flushed, arms interleaved -- 0.87x the MMA path's time in
+#: geometric mean, 0.48x at best (long GQA caches), faster on 114 of 128; the
+#: rest are 13-70 us steps at most 1.22x, short caches at head_dim 64).
 #: Another joins when the same measurement has been made on it.
-DECODE_KERNEL_SM: Tuple[int, ...] = (120,)
+DECODE_KERNEL_SM: Tuple[int, ...] = (90, 120)
 #: Mirrors ``kFmhaDecodeMaxSplits`` / ``kFmhaDecodeMaxHeadDim``.
 DECODE_MAX_SPLITS = 8
 DECODE_MAX_HEAD_DIM = 256
