@@ -105,6 +105,70 @@ class TestTorchBackend:
         torch.testing.assert_close(out, torch.bmm(A, B.transpose(-1, -2)), rtol=2e-2, atol=2e-2)
 
 
+class TestTheTorchRunnerIgnoresAutogradLikeALauncher:
+    """A layer with trainable parameters, called with grad enabled, is served by
+    whichever lane the tuning table names.  The CUTLASS launchers write ``out``
+    through TVM-FFI, which autograd never sees, so the call returns values and no
+    graph.  The cuBLAS runner wrote with ``out=`` on ops autograd *does* see, and
+    autograd refuses those when an input requires grad: the same layer call raised
+    on exactly the shapes a tuning table routes to ``"torch"`` (H100's
+    ``(512, 256)``, found when its first table made the pointwise-conv test take
+    that lane).  The engine runs in inference mode, where grad is off; a test,
+    a calibration pass or an eager experiment does not.
+    """
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda: oasr.Linear(256, 512, bias=True),
+            lambda: oasr.layers.LinearActivation(256, 2048, bias=True, activation_type="swish"),
+            lambda: oasr.PointwiseConv1d(256, 512, bias=True),
+        ],
+        ids=["linear", "linear_activation", "pointwise_conv1d"],
+    )
+    def test_a_layer_routed_to_cublas_matches_its_cutlass_route(self, make, monkeypatch):
+        import oasr.functionals.gemm as fg
+        import oasr.jit.gemm as jg
+
+        layer = make().cuda().to(torch.float16)
+        assert any(p.requires_grad for p in layer.parameters())
+        x = torch.randn(2, 128, 256, device="cuda", dtype=torch.float16)  # M = 256 >= the row floor
+        assert torch.is_grad_enabled()
+        monkeypatch.setattr(jg, "select_default_config", lambda *a, **k: GEMM_DEFAULT)
+        fg._PLANS.clear()
+        cutlass = layer(x)
+        monkeypatch.setattr(jg, "select_default_config", lambda *a, **k: "torch")
+        fg._PLANS.clear()
+        cublas = layer(x)
+        torch.testing.assert_close(cublas, cutlass, rtol=2e-2, atol=2e-2)
+
+    @pytest.mark.parametrize("op", ["gemm", "gemm_activation", "gemm_log_softmax", "bmm"])
+    def test_every_runner_accepts_an_input_that_requires_grad(self, op):
+        import oasr.functionals.gemm_torch as gt
+
+        M, N, K = 64, 256, 128
+        A = torch.randn(M, K, device="cuda", dtype=torch.float16, requires_grad=True)
+        B = torch.randn(N, K, device="cuda", dtype=torch.float16, requires_grad=True)
+        C = torch.randn(N, device="cuda", dtype=torch.float16, requires_grad=True)
+        if op == "bmm":
+            out = torch.empty(1, M, N, device="cuda", dtype=torch.float16)
+            gt.torch_bmm(out, A[None], B[None])
+            ref = A.detach() @ B.detach().t()
+        else:
+            out = torch.empty(M, N, device="cuda", dtype=torch.float16)
+            ref = F.linear(A.detach(), B.detach(), C.detach())
+            if op == "gemm":
+                gt.torch_gemm(out, A, B, C)
+            elif op == "gemm_activation":
+                gt.torch_gemm_activation(out, A, B, C, 2)
+                ref = F.silu(ref)
+            else:
+                gt.torch_gemm_log_softmax(out, A, B, C)
+                ref = torch.log_softmax(ref.float(), dim=-1).half()
+        assert not out.requires_grad, "a launcher's output carries no graph"
+        torch.testing.assert_close(out.reshape(ref.shape), ref, rtol=2e-2, atol=2e-2)
+
+
 class TestSelectDefaultConfig:
     def test_fallback_unknown_shape(self):
         assert select_default_config("gemm", 64, 999, 999, torch.bfloat16, _SM) is GEMM_DEFAULT
