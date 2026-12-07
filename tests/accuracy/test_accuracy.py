@@ -20,6 +20,7 @@ quietly bumped to make CI green is worse than no reference.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -34,6 +35,41 @@ from oasr.testing.wer import compute, normalizer
 REFERENCE_PATH = REPO_ROOT / "ci" / "wer-reference.json"
 REFERENCE = json.loads(REFERENCE_PATH.read_text())
 ENTRIES = REFERENCE["entries"]
+
+#: What a ``by_sm_family`` override may re-record: the rate, its counts and
+#: where it was measured.  Never the configuration or the denominator, which
+#: would make it a different row.
+_SM_OVERRIDABLE = frozenset(
+    {
+        "error_rate_pct",
+        "substitutions",
+        "deletions",
+        "insertions",
+        "recorded_on",
+        "recorded_gpu",
+        "_comment",
+    }
+)
+
+
+def _recorded_here(spec: dict, sm: Optional[int] = None) -> dict:
+    """The row as recorded for this GPU's SM family: its override, else the row.
+
+    A rate can depend on the architecture with nothing wrong: a bf16 LLM breaks
+    near-ties in its logits differently on GPUs whose kernels differ.  A row
+    whose rate on one family sits outside the tolerance of the shared one
+    records that family's rate under ``by_sm_family`` (``"sm90": {...}``);
+    every other family keeps the shared rate.  Keyed by the *family*, as every
+    per-SM table is, so an sm_121 device reads an ``sm120`` override.
+    """
+    overrides = spec.get("by_sm_family")
+    if not overrides:
+        return spec
+    from oasr.jit.core import _get_target_sm, sm_family
+
+    sm = _get_target_sm() if sm is None else sm
+    here = overrides.get(f"sm{sm_family(sm // 10, sm % 10)}")
+    return {**spec, **here} if here else spec
 
 
 def _manifest_path() -> Path:
@@ -116,6 +152,39 @@ class TestManifest:
             f"{len(offenders)} manifest entries contain brackets, e.g. {offenders[:3]}; "
             "rebuild with `bench_accuracy.py --build-manifest` (it unwraps them)"
         )
+
+
+class TestPerFamilyRates:
+    """``by_sm_family`` overrides, without a GPU or a checkpoint."""
+
+    def test_an_override_re_records_only_the_rate(self):
+        """Its keys are SM families, and it moves a rate that its own counts add up to."""
+        from oasr.jit.core import sm_family
+
+        for e in ENTRIES:
+            for fam, row in (e.get("by_sm_family") or {}).items():
+                where = f"{e['key']}[{fam}]"
+                m = re.fullmatch(r"sm(\d+)", fam)
+                assert m, f"{where}: an override is keyed by SM family, like 'sm90'"
+                sm = int(m.group(1))
+                assert sm_family(sm // 10, sm % 10) == sm, (
+                    f"{where}: sm{sm} is not a family (it runs sm{sm_family(sm // 10, sm % 10)}'s "
+                    "kernels), so no device would ever read this override"
+                )
+                extra = set(row) - _SM_OVERRIDABLE
+                assert not extra, f"{where} overrides {sorted(extra)}; only the rate may differ"
+                errors = row["substitutions"] + row["deletions"] + row["insertions"]
+                assert round(100 * errors / e["ref_units"], 2) == row["error_rate_pct"], (
+                    f"{where}: {errors} errors / {e['ref_units']} words is not the "
+                    f"recorded {row['error_rate_pct']}%"
+                )
+
+    def test_a_device_reads_its_familys_override_and_only_that(self):
+        spec = {"error_rate_pct": 5.0, "by_sm_family": {"sm120": {"error_rate_pct": 6.0}}}
+        assert _recorded_here(spec, sm=120)["error_rate_pct"] == 6.0
+        assert _recorded_here(spec, sm=121)["error_rate_pct"] == 6.0, "sm_121 runs sm_120"
+        assert _recorded_here(spec, sm=90)["error_rate_pct"] == 5.0
+        assert _recorded_here({"error_rate_pct": 5.0}, sm=120)["error_rate_pct"] == 5.0
 
 
 def _unservable_here(spec) -> Optional[str]:
@@ -253,7 +322,9 @@ def test_wer_has_not_regressed(spec, device, tmp_path_factory):
         f"({result.counts.ref_len} vs recorded {spec['ref_units']})"
     )
 
-    ceiling = spec["error_rate_pct"] + REFERENCE["tolerance_pct"]
+    recorded = _recorded_here(spec)
+    ceiling = recorded["error_rate_pct"] + REFERENCE["tolerance_pct"]
+    recorded_gpu = recorded.get("recorded_gpu", REFERENCE["recorded_gpu"])
     # An entry may override the re-record command: the top-level one is the
     # plain offline invocation, and a row that needed flags to be measured at
     # all (a dtype the checkpoint declares, a pinned prompt) would otherwise
@@ -263,7 +334,8 @@ def test_wer_has_not_regressed(spec, device, tmp_path_factory):
     assert result.percent <= ceiling, (
         f"{spec['key']} ({spec['architecture']}) regressed: "
         f"{result.percent:.2f}% > {ceiling:.2f}% "
-        f"(recorded {spec['error_rate_pct']:.2f}% + {REFERENCE['tolerance_pct']} tolerance)\n"
+        f"(recorded {recorded['error_rate_pct']:.2f}% on {recorded_gpu} "
+        f"+ {REFERENCE['tolerance_pct']} tolerance)\n"
         f"{result.summary()}\n"
         f"worst utterances:\n{detail}\n"
         f"If this is a deliberate accuracy change, re-record with:\n"

@@ -911,7 +911,30 @@
       "ref_units": 3403,
       "substitutions": 63,
       "deletions": 50,
-      "insertions": 77
+      "insertions": 77,
+      "by_sm_family": {
+        "sm90": {
+          "_comment": [
+            "H100, where this decode runs on the C++ attention lane. sm_90 scores",
+            "above the RTX 5090 on the same audio whichever attention path serves",
+            "it: without LJ001-0119, five SDPA runs on H100 gave 5.49-5.64 and the",
+            "lane 5.52, against about 5.2 for the 5090's counts less that",
+            "utterance. A bf16 LLM breaks near-ties in its logits differently on",
+            "different GPUs. Under SDPA, H100 also answered LJ001-0119 in English,",
+            "which hid that gap inside the tolerance. The lane answers it in",
+            "Chinese, as the 5090 does: its parting decode step is a bf16 tie (a",
+            "top-1/top-2 margin of one ulp under SDPA, exactly 0 on the lane).",
+            "Decoding is reproducible here: two runs, identical transcripts. Read",
+            "it as the row above says: a detector of the rate moving, on this GPU."
+          ],
+          "recorded_on": "2026-12-07",
+          "recorded_gpu": "NVIDIA H100 80GB HBM3 (sm_90)",
+          "error_rate_pct": 5.94,
+          "substitutions": 63,
+          "deletions": 62,
+          "insertions": 77
+        }
+      }
     },
     {
       "key": "llm_kv_fp8",
@@ -933,6 +956,22 @@
       "substitutions": 62,
       "deletions": 49,
       "insertions": 74,
+      "by_sm_family": {
+        "sm90": {
+          "_comment": [
+            "H100's first rate for this row: before the C++ attention lane served",
+            "sm_90, an fp8 KV cache could not be served there and the row skipped.",
+            "It moves with the `llm` row's sm_90 rate (the same five worst",
+            "utterances, LJ001-0119 among them); see that row's comment."
+          ],
+          "recorded_on": "2026-12-07",
+          "recorded_gpu": "NVIDIA H100 80GB HBM3 (sm_90)",
+          "error_rate_pct": 5.94,
+          "substitutions": 61,
+          "deletions": 61,
+          "insertions": 80
+        }
+      },
       "recorded_with": "python benchmarks/run.py --family accuracy --ckpt-dir $ASSET --manifest benchmarks/manifests/ljspeech_200.jsonl --audio-root $WAV_DIR --dtype bfloat16 --max-batch-size 16 --decode-option 'prompt=Transcribe the audio into text. Output only the transcription, with no extra words.' --quantization '{\"kv_cache\": \"fp8_e4m3\"}'",
       "_comment": "The LM's GQA KV stored e4m3 with a power-of-two fp32 scale per (token, kv-head); bf16 weights. Recorded 2026-10-21 (RTX 5090); the bf16-KV arm measured 5.67 in the same tree (the llm row's 5.58 is from 2026-08-16), 10/200 transcripts differ. Before 2026-10-21 `run.py --family accuracy --dtype bfloat16` silently ran float16 (the run parser swallowed --dtype); fixed, so the command above measures bf16."
     },
