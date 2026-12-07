@@ -1633,6 +1633,8 @@ def _prefetch_executor(order: _OrderRecorder, batches, *, prefetch: bool):
         schedule_offline=schedule_offline,
         split_offline_batch=lambda batch: ([batch], None),
         num_waiting_offline=0,
+        # As the real scheduler answers for a row it has already handed out.
+        abort_request=lambda request_id: None,
     )
     ex._mr = SimpleNamespace(forward_offline=forward_offline)
     ex._enable_packing = False
@@ -1777,6 +1779,79 @@ def _overlap_executor(order: _OrderRecorder, batches):
     ex._decode_overlap = True
     ex._inflight = None
     return ex
+
+
+class TestAbortInThePipeline:
+    """An abort reaches the rows the prefetch pipeline carries across ticks.
+
+    Those rows have left the scheduler -- selected (``_queued``), collated
+    (``_staged``) or decoding (``_inflight``) -- so an abort that asked only the
+    scheduler missed them, and the cancelled request was forwarded, decoded and
+    returned to the caller anyway.
+    """
+
+    def test_a_staged_row_runs_with_its_batch_and_returns_nothing(self):
+        order = _OrderRecorder()
+        batches = [[_request("a1")], [_request("b1"), _request("b2")]]
+        ex = _prefetch_executor(order, batches, prefetch=True)
+        assert [o.request_id for o in ex.step()] == ["a1"]
+        assert [r.request_id for r in ex._staged.chunk] == ["b1", "b2"]
+
+        ex.abort("b1")
+
+        assert [o.request_id for o in ex.step()] == ["b2"]
+        assert not ex.has_pending()
+
+    def test_a_queued_row_is_never_collated(self):
+        order = _OrderRecorder()
+        batch = [_request("a"), _request("b"), _request("c")]
+        ex = _prefetch_executor(order, [batch], prefetch=True)
+        ex._scheduler.split_offline_batch = lambda rows: ([[r] for r in rows], None)
+        collated: list[str] = []
+        inner = ex._collate
+
+        def collate(chunk):
+            collated.extend(r.request_id for r in chunk)
+            return inner(chunk)
+
+        ex._collate = collate
+        assert [o.request_id for o in ex.step()] == ["a"]  # b staged, c queued
+        assert [r.request_id for chunk, _ in ex._queued for r in chunk] == ["c"]
+
+        ex.abort("c")
+
+        seen = [o.request_id for _ in range(3) for o in ex.step()]
+        assert seen == ["b"]
+        assert collated == ["a", "b"], "the aborted row reached the GPU"
+        assert ex.num_running() == 0 and not ex.has_pending()
+
+    def test_a_row_whose_decode_is_in_flight_returns_nothing(self):
+        order = _OrderRecorder()
+        ex = _prefetch_executor(order, [[_request("a1")], [_request("b1")]], prefetch=True)
+        ex._decode_overlap = True
+        decode = ex._op.decode_offline
+        ex._op.decode_offline_async = lambda enc, lens, chunk: (lambda: decode(enc, lens))
+        assert ex.step() == []  # a1's read-back is queued behind b1's forward
+        assert ex._inflight is not None
+
+        ex.abort("a1")
+
+        assert [o.request_id for o in ex.step()] == ["b1"]
+        assert not ex.has_pending()
+
+    def test_an_id_reused_after_the_abort_still_gets_its_output(self):
+        """Withheld by identity: a new request under the aborted id is answered."""
+        order = _OrderRecorder()
+        first, again = _request("x"), _request("x")
+        ex = _prefetch_executor(order, [[_request("a")], [first], [again]], prefetch=True)
+        assert [o.request_id for o in ex.step()] == ["a"]  # first is staged
+
+        ex.abort("x")
+
+        assert ex.step() == []  # first runs, its output withheld; again is staged
+        outs = ex.step()
+        assert [o.request_id for o in outs] == ["x"] and again.output is outs[0]
+        assert first.output is not None and first.output is not outs[0]
 
 
 class TestOfflineDecodeOverlap:
