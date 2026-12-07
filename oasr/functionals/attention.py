@@ -305,31 +305,16 @@ def _window_disallowed(
     return disallowed
 
 
-# Holders of the "cuDNN SDPA off" window opened by :func:`sdpa`.  The flag is
-# process-global, so it is counted: it goes off with the first holder and
-# comes back with the last.  Two single-query calls on two threads then
-# cannot hand each other cuDNN halfway through.
-_cudnn_sdp_lock = threading.Lock()
-_cudnn_sdp_holders = 0
-_cudnn_sdp_was_enabled = False
-
-
-def _cudnn_sdp_off() -> None:
-    global _cudnn_sdp_holders, _cudnn_sdp_was_enabled
-    with _cudnn_sdp_lock:
-        if _cudnn_sdp_holders == 0:
-            _cudnn_sdp_was_enabled = torch.backends.cuda.cudnn_sdp_enabled()
-            if _cudnn_sdp_was_enabled:
-                torch.backends.cuda.enable_cudnn_sdp(False)
-        _cudnn_sdp_holders += 1
-
-
-def _cudnn_sdp_restore() -> None:
-    global _cudnn_sdp_holders
-    with _cudnn_sdp_lock:
-        _cudnn_sdp_holders -= 1
-        if _cudnn_sdp_holders == 0 and _cudnn_sdp_was_enabled:
-            torch.backends.cuda.enable_cudnn_sdp(True)
+# Every CUDA call through :func:`sdpa` is issued under this lock.  torch's
+# cuDNN SDPA switch is process-global, and one process issues SDPA from
+# several threads: ``--engine-workers N`` runs N engines on N dispatcher
+# threads, and torch releases the GIL inside the op.  Unserialized, a
+# multi-query call on one thread that lands while another thread's
+# single-query call has the switch off loses cuDNN for that call only, so
+# which kernel it runs, and its bits, depend on timing.  torch picks the
+# backend while the call is issued, so the lock covers host work, never the
+# kernel.
+_sdpa_issue_lock = threading.Lock()
 
 
 def sdpa(
@@ -373,22 +358,37 @@ def sdpa(
     the slower kernel: 2 % on Qwen2-Audio.
 
     The switch is torch's own process-global flag.  ``sdpa_kernel`` sets the
-    same flag, but it costs ~19 us of Python per call against well under 1 us
-    here, and a decode step pays it once per layer.  The rule is a property of
-    the call (its query length), never of CUDA-graph capture state, so a
-    captured step replays the kernel an eager step runs (AGENTS.md rule 11).
+    same flag, but it costs ~19 us of Python per call against ~1.2 us for this
+    whole function, and a decode step pays it once per layer.  Because the flag is
+    global, every CUDA call made here is issued under one lock
+    (``_sdpa_issue_lock``): no call through this function sees the flag as
+    another thread's call left it.  SDPA issued on another thread *outside*
+    this function can still meet the flag off during a single-query call.
+    The rule is a property of the call (its query length), never of CUDA-graph
+    capture state, so a captured step replays the kernel an eager step runs
+    (AGENTS.md rule 11).
     """
-    if q.size(-2) != 1 or not q.is_cuda:
+    if not q.is_cuda:
         return F.scaled_dot_product_attention(
             q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale, enable_gqa=enable_gqa
         )
-    _cudnn_sdp_off()
-    try:
-        return F.scaled_dot_product_attention(
-            q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale, enable_gqa=enable_gqa
-        )
-    finally:
-        _cudnn_sdp_restore()
+    with _sdpa_issue_lock:
+        cudnn_off = q.size(-2) == 1 and torch.backends.cuda.cudnn_sdp_enabled()
+        if cudnn_off:
+            torch.backends.cuda.enable_cudnn_sdp(False)
+        try:
+            return F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=attn_mask,
+                is_causal=is_causal,
+                scale=scale,
+                enable_gqa=enable_gqa,
+            )
+        finally:
+            if cudnn_off:
+                torch.backends.cuda.enable_cudnn_sdp(True)
 
 
 def _sdpa_reference(
