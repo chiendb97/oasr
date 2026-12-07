@@ -7,7 +7,8 @@
 //! has to stop running those requests as well, as it does after a failed step:
 //! a stream whose client has been told it is over never sends its last chunk,
 //! so left in the engine it holds a decode slot and cache pages for the life of
-//! the process.  This runs a real dispatcher thread against a pure-Python
+//! the process.  Such a tick also counts toward the wedged-engine streak, as a
+//! failed step does.  This runs a real dispatcher thread against a pure-Python
 //! engine (no `oasr`, no GPU).
 
 use std::time::{Duration, Instant};
@@ -81,11 +82,12 @@ fn still_running(fake: &Py<PyAny>) -> usize {
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn requests_failed_by_an_unreadable_tick_are_aborted_in_the_engine() {
-    let (engine, fake) = malformed_output_engine();
-    let client = EngineClient::start(engine, EngineClientConfig::new("t"));
+/// Longer than the dispatcher's idle `recv` timeout (500 ms), so at least one
+/// idle tick runs between two failures.
+const IDLE_GAP: Duration = Duration::from_millis(1200);
 
+/// Admit one stream and wait for an unreadable tick to fail it; its id.
+async fn one_unreadable_tick(client: &EngineClient) -> String {
     let mut handle = client.open_streaming(16_000, 0, None).await.unwrap();
     loop {
         let event = tokio::time::timeout(Duration::from_secs(5), handle.events.next())
@@ -96,10 +98,18 @@ async fn requests_failed_by_an_unreadable_tick_are_aborted_in_the_engine() {
             Some(Event::Error {
                 code: ErrorCode::Internal,
                 ..
-            }) => break,
+            }) => return handle.request_id,
             other => panic!("expected the unreadable tick's INTERNAL error, got {other:?}"),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_failed_by_an_unreadable_tick_are_aborted_in_the_engine() {
+    let (engine, fake) = malformed_output_engine();
+    let client = EngineClient::start(engine, EngineClientConfig::new("t"));
+
+    let request_id = one_unreadable_tick(&client).await;
 
     // The abort is issued in the same tick as the error, so this is only the
     // wait for that tick's GIL section to end.
@@ -113,6 +123,27 @@ async fn requests_failed_by_an_unreadable_tick_are_aborted_in_the_engine() {
     }
     let aborted: Vec<String> =
         Python::with_gil(|py| fake.bind(py).getattr("aborted").unwrap().extract().unwrap());
-    assert_eq!(aborted, vec![handle.request_id.clone()]);
+    assert_eq!(aborted, vec![request_id]);
+    assert!(client.shutdown(Duration::from_secs(10)).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_engine_whose_ticks_cannot_be_read_is_marked_wedged() {
+    let (engine, _fake) = malformed_output_engine();
+    let client = EngineClient::start(engine, EngineClientConfig::new("t"));
+
+    for _ in 0..3 {
+        one_unreadable_tick(&client).await;
+        tokio::time::sleep(IDLE_GAP).await;
+    }
+
+    let before = client.last_pong_at();
+    tokio::time::sleep(IDLE_GAP).await;
+    assert_eq!(
+        client.last_pong_at(),
+        before,
+        "every request failed on an unreadable tick three times in a row, yet the \
+         readiness heartbeat kept moving: the process would stay in rotation"
+    );
     assert!(client.shutdown(Duration::from_secs(10)).await);
 }
