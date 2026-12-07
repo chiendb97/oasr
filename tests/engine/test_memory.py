@@ -472,7 +472,10 @@ class TestDerivedPoolOnDevice:
             ckpt_dir, max_num_blocks=None, num_left_chunks=left, max_batch_size=batch
         )
         try:
-            per_stream = -(-(chunk * left) // block)
+            # A page per chunk, `left` past chunks plus the one being written:
+            # eviction runs before the current chunk's page is allocated.
+            assert chunk == block
+            per_stream = left + 1
             assert engine._config.max_num_blocks == batch * per_stream
             # And the invariant CacheConfig checks is satisfied by construction.
             pool_cfg = engine._model_runner._block_pool.config
@@ -637,9 +640,13 @@ class TestTheDefaultPool:
     def test_the_default_is_derived(self):
         assert EngineConfig().max_num_blocks is None
 
-    @pytest.mark.parametrize("left, per_stream", [(-1, 512), (4, 4)])
+    @pytest.mark.parametrize("left, per_stream", [(-1, 512), (4, 5)])
     def test_a_cpu_engine_sizes_the_pool_to_the_block_table(self, left, per_stream):
-        """No VRAM to measure, so the pool is what ``max_batch_size`` streams can address."""
+        """No VRAM to measure, so the pool is what ``max_batch_size`` streams can address.
+
+        With eviction a stream holds ``left`` past chunks' pages plus the one
+        being written, so the pool built in the config's geometry must hold that.
+        """
         from oasr.engine.engine import ASREngine
 
         engine = ASREngine.__new__(ASREngine)
@@ -647,10 +654,11 @@ class TestTheDefaultPool:
         cfg = EngineConfig(ckpt_dir="x", device="cpu", max_batch_size=4, num_left_chunks=left)
         engine._autosize_kv_pool(cfg, cache_spec=None, consumes="log_probs")
         assert cfg.max_num_blocks == 4 * per_stream
+        block, logical = cfg.streaming_cache_geometry(None)
         cache = CacheConfig(
-            num_left_chunks=left,
-            chunk_size=16,
-            block_size_frames=16,
+            num_left_chunks=logical,
+            chunk_size=cfg.chunk_size,
+            block_size_frames=block,
             max_batch_size=4,
             max_num_blocks=cfg.max_num_blocks,
         )
@@ -740,10 +748,80 @@ class TestAWindowedPool:
         assert not caplog.records
         cfg.build_cache_config(spec)  # and the pool really does hold it
 
-    def test_without_a_window_the_geometry_is_the_configs(self):
-        cfg = EngineConfig(ckpt_dir="x", block_size_frames=32, num_left_chunks=3)
-        assert cfg.streaming_cache_geometry(None) == (32, 3)
-        assert cfg.streaming_cache_geometry(self._spec(window=None)) == (32, 3)
+    def test_without_a_window_the_geometry_follows_the_config(self):
+        """A page per chunk (``block_size_frames`` caps it), and the cap counts
+        the current chunk on top of the ``num_left_chunks`` past ones."""
+        cfg = EngineConfig(ckpt_dir="x", block_size_frames=32, num_left_chunks=3)  # chunk 16
+        assert cfg.streaming_cache_geometry(None) == (16, 4)
+        assert cfg.streaming_cache_geometry(self._spec(window=None)) == (16, 4)
+        cfg = EngineConfig(ckpt_dir="x", block_size_frames=16, chunk_size=16, num_left_chunks=-1)
+        assert cfg.streaming_cache_geometry(None) == (16, -1)
+
+
+class TestUnwindowedHistory:
+    """What a forward actually attends to, with eviction and no trained window.
+
+    Driven exactly as ``PagedStreamingBackend`` drives the cache each tick --
+    ``prepare_chunks_batched``, a write at the stream's committed offset,
+    ``commit_chunks_paged_batched`` -- on a cache built through
+    ``EngineConfig.build_cache_config``, with chunk ``c`` written as the value
+    ``c + 1``.  Each forward's view is read back through the block table:
+    logical frames ``[0, cache_seqlens)`` before the chunk's own write.
+
+    Two defects lived here.  A page wider than the chunk (``chunk_size=8`` under
+    the default ``block_size_frames=16``) was half-written when the next was
+    allocated, and once eviction ran the retained length spanned pages nothing
+    wrote: the stream attended to stale pool memory in place of its history.
+    And the cap counted the current chunk, so ``num_left_chunks=N`` showed a
+    forward ``N - 1`` past chunks.
+    """
+
+    @staticmethod
+    def _views(chunk, block, left, chunks=10):
+        from oasr.cache import AttentionCacheManager
+        from oasr.models.base import CacheSpec
+
+        cfg = EngineConfig(
+            ckpt_dir="x",
+            device="cpu",
+            dtype=torch.float32,
+            chunk_size=chunk,
+            block_size_frames=block,
+            num_left_chunks=left,
+            max_batch_size=1,
+            max_num_blocks=64,
+        )
+        spec = CacheSpec(num_layers=1, n_kv_head=1, head_dim=1, hidden_dim=8)
+        cache_cfg = cfg.build_cache_config(spec)
+        mgr = AttentionCacheManager(BlockPool(cache_cfg), cache_cfg)
+        mgr.allocate_stream(0, slot_id=0)
+        page = cache_cfg.block_size_frames
+        views = []
+        for c in range(chunks):
+            mgr.prepare_chunks_batched([0])
+            caches, _bt, _cs = mgr.get_batched_paged_caches(torch.tensor([0]))
+            table, n = mgr.block_table[0], int(mgr.cache_seqlens[0])
+            pool = caches[0].k_cache
+            views.append([int(pool[int(table[i // page]), i % page, 0, 0]) for i in range(n)])
+            k = torch.full((1, 1, chunk, 1), float(c + 1))
+            offset = mgr._streams[0].num_committed_frames  # noqa: SLF001 -- what the backend passes
+            caches[0].write_kv_chunk(k, k.clone(), offset=offset)
+            mgr.commit_chunks_paged_batched([0], chunk)
+        return views
+
+    @pytest.mark.parametrize("chunk,block", [(16, 16), (8, 16), (4, 16), (8, 32)])
+    @pytest.mark.parametrize("left", [1, 2, 4])
+    def test_a_forward_sees_exactly_its_last_num_left_chunks(self, chunk, block, left):
+        for c, seen in enumerate(self._views(chunk, block, left)):
+            want = [p + 1 for p in range(max(0, c - left), c) for _ in range(chunk)]
+            assert seen == want, (
+                f"chunk {c}: attends to {seen}, but its history is the last {left} "
+                f"chunk(s): {want}"
+            )
+
+    def test_unlimited_history_keeps_everything(self):
+        for c, seen in enumerate(self._views(8, 16, -1)):
+            assert seen == [p + 1 for p in range(c) for _ in range(8)]
 
 
 # ---------------------------------------------------------------------------

@@ -228,8 +228,10 @@ class EngineConfig:
         Only read when a capacity is left to derive (``max_num_blocks=None`` in
         streaming mode, ``decode_kv_budget_gib=None`` for an AR decode family).
     block_size_frames : int
-        Frames per KV-cache block (page).  Setting this equal to ``chunk_size``
-        means each chunk maps to exactly one block.
+        Upper bound on the frames per KV-cache block (page).  The streaming pool
+        allocates one page per chunk, so it pages by ``min(block_size_frames,
+        chunk_size)`` (by ``chunk_size`` under a trained attention window); see
+        :meth:`streaming_cache_geometry`.
     max_blocks_per_seq : int
         Maximum logical blocks per stream in the block table tensor.
     feature_config : FeatureConfig, optional
@@ -814,10 +816,28 @@ class EngineConfig:
         before that.  Sized from the config's raw values instead, the derived
         pool was ~100x what a windowed stream retains, and priced each page at
         ``block_size_frames`` while the pool paged by ``chunk_size``.
+
+        Without a window the same two rules hold, because the cache manager
+        applies them either way:
+
+        * **A page per chunk.**  ``prepare_chunks_batched`` allocates one page
+          per chunk, while K/V is written at the stream's frame offset.  A page
+          wider than the chunk is therefore half-written when the next one is
+          allocated, and once eviction runs (bounded or recycled history) the
+          retained ``cache_seqlens`` spans pages nothing wrote: the stream
+          attends to stale pool memory -- another stream's K/V -- in place of its
+          own history.  ``block_size_frames`` is an upper bound on the page.
+        * **The cap counts the current chunk.**  Eviction runs before the
+          chunk's page is allocated, so a forward sees ``max_logical_blocks - 1``
+          pages of history.  ``num_left_chunks`` is the number of *past* chunks
+          (WeNet's ``num_decoding_left_chunks``, and what the docs promise), so
+          the cache keeps one more -- as the windowed branch's ``+ 1`` does.
         """
         window = None if cache_spec is None else cache_spec.fixed_attention_window
         if window is None:
-            return int(self.block_size_frames), int(self.num_left_chunks)
+            left = int(self.num_left_chunks)
+            page = min(int(self.block_size_frames), int(self.chunk_size))
+            return page, (left + 1 if left >= 0 else left)
         return int(self.chunk_size), -(-int(window) // int(self.chunk_size)) + 1  # ceil + current
 
     def build_cache_config(self, cache_spec: CacheSpec) -> CacheConfig:
