@@ -849,6 +849,35 @@ def test_bulk_admission_isolates_a_mismatched_sample_rate():
     assert eng._executor.admitted == ["ok"]
 
 
+def test_an_engine_fault_at_admission_is_reported_as_the_engines():
+    """A request the engine failed to admit is not a bad request.
+
+    Every admission exception used to come back as a plain rejection, which the
+    serving front-ends turn into 400 / INVALID_ARGUMENT: a client does not retry
+    a request it is told it got wrong, and a CUDA fault at admission was filed
+    under client errors, where no alert looks for one.
+    """
+    import torch
+
+    class _FaultingExecutor(_FakeExecutor):
+        def admit(self, request):
+            raise RuntimeError("CUDA error: an illegal memory access was encountered")
+
+    eng = _admission_engine()
+    eng._executor = _FaultingExecutor()
+    results = eng.add_requests_batch_checked(
+        [
+            {"request_id": "fault", "audio": torch.zeros(160), "streaming": False},
+            {"request_id": "bad", "streaming": False, "decoding": {"top_p": 1.5}},
+        ]
+    )
+    assert results[0].get("kind") == "internal"
+    assert "illegal memory access" in results[0]["error"]
+    assert "kind" not in results[1], "a bad option is the request's fault"
+    with pytest.raises(RuntimeError, match="illegal memory access"):
+        eng.add_requests_batch([{"request_id": "again", "streaming": False}])
+
+
 def test_overlap_admission_rejects_on_the_callers_thread():
     """Under ``overlap_admit`` the same check inside ``prepare_offline`` runs on
     the prep thread, where a raise is only logged and the client waits forever
