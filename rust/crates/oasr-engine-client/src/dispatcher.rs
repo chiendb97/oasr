@@ -625,7 +625,19 @@ fn dispatch_loop(
                             Err(e) => {
                                 let rids = shared.router.all_request_ids();
                                 error!(label = %shared.label, n_affected = rids.len(), "engine.step extract failed: {e}");
+                                // Every client is told its request failed, so the
+                                // engine must stop running it, as after a failed
+                                // step: left alive, a stream whose client is gone
+                                // never gets its last chunk and holds its decode
+                                // slot and cache pages for the life of the process.
                                 for rid in rids {
+                                    if let Err(abort_err) = PyEngine::abort_locked(&bound, &rid) {
+                                        warn!(
+                                            label = %shared.label,
+                                            rid = %rid,
+                                            "abort after extract failure did not succeed: {abort_err}"
+                                        );
+                                    }
                                     tick_events.push(Event::Error {
                                         request_id: rid,
                                         code: ErrorCode::Internal,
