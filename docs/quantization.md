@@ -409,9 +409,14 @@ weight streams through every SM.  The shape heuristic takes one at M <= 2 and,
 up to M = 16, while the layer is narrow or deep (1.03-2.2x at M <= 2 on the
 shipped decoders' shapes; Whisper large-v3 single-request latency 1.13x).  The
 sums are exact and the epilogue applies the tiled kernel's own functors, so a
-row's bits do not depend on which kernel its M picked.  `OASR_SCALED_MM_GEMV=0`
-keeps the heuristic off them.  fp8 has no GEMV: its fp32 accumulator's bits
-depend on the summation order.
+row's bits do not depend on which kernel its M picked.  On Hopper the native int8
+lane builds the same variants (`sm90_gemv_*`), because wgmma's smallest tile is
+64 rows: measured on an H100, one row takes 0.56x the 64-row tile's time and two
+0.62x, never slower on 18 Conformer / Whisper / Qwen2-7B layer shapes, and the
+same narrow-or-deep bands apply up to M = 16 (`_NATIVE_GEMV_SM`; Blackwell, not
+yet measured, keeps its tiles).  `OASR_SCALED_MM_GEMV=0` keeps the heuristic off
+them on either lane.  fp8 has no GEMV: its fp32 accumulator's bits depend on the
+summation order.
 
 A device runs its architecture family's kernels (sm_121 the sm_120 ones, sm_87
 the sm_86 ones).  A GEMM needs `in_features % 16 == 0` and

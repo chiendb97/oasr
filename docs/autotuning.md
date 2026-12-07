@@ -150,7 +150,11 @@ names a tile, or the heuristic (an illustrative entry):
   shapes. And the 128x256 rung yields to 128x128 when its one-CTA-per-SM waves
   cost more than 128x128's two-per-SM ones (`_wide_tile_loses_the_tail`: 188
   tiles on 170 SMs are two full waves; 1.20-1.23x at U2++'s and Nemotron's
-  `w_2`). `OASR_SCALED_MM_GEMV=0` keeps the heuristic off the GEMV. For fp8 it is the largest
+  `w_2`). The native sm90 int8 lane builds the GEMV variants too, as its own
+  (`sm90_gemv_*`, in its module and its tuning entries) and takes one before its
+  tile heuristic: at M = 1 the 4-warp single-row variant, at M = 2 the two-row one,
+  then `_gemv_pick`'s bands (`_native_gemv_pick`, measured on an H100).
+  `OASR_SCALED_MM_GEMV=0` keeps the heuristic off the GEMV. For fp8 it is the largest
   data-parallel tile still launching half a wave of CTAs. A region names
   `"heuristic"` where nothing beat it by the gate; the build keeps an entry even
   when every region does — `[[null, "heuristic"]]` says *measured*, which
