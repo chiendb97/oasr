@@ -558,13 +558,14 @@ fn dispatch_loop(
         admit_batch.clear();
         let tick_t0 = Instant::now();
         #[allow(clippy::type_complexity)]
-        let (running, waiting, t_admit, t_step, t_extract, n_out, step_failed): (
+        let (running, waiting, t_admit, t_step, t_extract, n_out, stepped, step_failed): (
             u32,
             u32,
             Duration,
             Duration,
             Duration,
             u64,
+            bool,
             bool,
         ) = Python::with_gil(|py| {
             let bound = engine.bind_engine(py);
@@ -675,6 +676,7 @@ fn dispatch_loop(
                 t_step,
                 t_extract,
                 n_out,
+                pending,
                 step_failed,
             )
         });
@@ -753,6 +755,11 @@ fn dispatch_loop(
         // traffic just converts every arriving request into an INTERNAL error.
         // Stop refreshing the heartbeat so `/readyz` and the gRPC health check
         // go NotServing and the load balancer drains this process.
+        //
+        // Only a step that *ran* and succeeded ends a run.  A failed step
+        // aborts every request it held, so the tick after it is idle; counting
+        // that as a success reset the streak after every failure, and an
+        // engine that failed every step it took stayed "ready" forever.
         if step_failed {
             consecutive_step_failures += 1;
             h.step_failures.increment(1);
@@ -764,7 +771,7 @@ fn dispatch_loop(
                      marking this process not-ready (restart required)"
                 );
             }
-        } else {
+        } else if stepped {
             if consecutive_step_failures >= MAX_CONSECUTIVE_STEP_FAILURES {
                 info!(label = %shared.label, "engine.step recovered; marking ready again");
             }
