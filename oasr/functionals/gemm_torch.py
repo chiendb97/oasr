@@ -10,7 +10,15 @@ shape-aware production selector in :mod:`oasr.functionals.gemm`:
   * ``B`` is the ``[N, K]`` weight (transB), so ``D = A @ Bᵀ`` (== ``F.linear``);
   * bias ``C`` is an optional ``[N]`` vector broadcast over rows;
   * ``split_k_slices`` is accepted for signature parity and ignored (cuBLAS picks
-    its own internal split).
+    its own internal split);
+  * **outside autograd**, as a launcher is: it writes ``out`` through TVM-FFI,
+    which autograd never sees, so a layer with trainable parameters called with
+    grad enabled gets values and no graph.  ``out=`` on an op autograd does see
+    is refused when an input requires grad ("functions with out=... arguments
+    don't support automatic differentiation"), so without the ``no_grad`` below
+    the same layer call raised on exactly the shapes a tuning table routes to
+    ``"torch"``.  The check is inline, not a decorator: under the engine's
+    inference mode it costs one ``is_grad_enabled`` call and no extra frame.
 
 Activation IDs match :mod:`oasr.functionals.activation`: RELU=0, tanh-GELU=1, SWISH=2
 (SiLU), exact-erf GELU=4.
@@ -32,6 +40,10 @@ def torch_gemm(out, A, B, C=None, split_k_slices: int = 1) -> None:
     (the bias ``[N]`` broadcasts over rows) instead of a separate matmul + add —
     one fewer kernel launch, and CUDA-graph safe.
     """
+    if torch.is_grad_enabled():  # outside autograd, as a launcher is (module doc)
+        with torch.no_grad():
+            torch_gemm(out, A, B, C, split_k_slices)
+        return
     if C is None:
         torch.matmul(A, B.t(), out=out)
     else:
@@ -40,6 +52,10 @@ def torch_gemm(out, A, B, C=None, split_k_slices: int = 1) -> None:
 
 def torch_gemm_activation(out, A, B, C, activation_type: int, split_k_slices: int = 1) -> None:
     """``out = act(A @ Bᵀ + C)`` — written in place into ``out`` (bias fused via addmm)."""
+    if torch.is_grad_enabled():  # outside autograd, as a launcher is (module doc)
+        with torch.no_grad():
+            torch_gemm_activation(out, A, B, C, activation_type, split_k_slices)
+        return
     if C is None:
         torch.matmul(A, B.t(), out=out)
     else:
@@ -58,6 +74,10 @@ def torch_gemm_activation(out, A, B, C, activation_type: int, split_k_slices: in
 
 def torch_bmm(out, A, B) -> None:
     """``out[b,M,N] = A[b,M,K] @ B[b,N,K]ᵀ`` — written in place into ``out``."""
+    if torch.is_grad_enabled():  # outside autograd, as a launcher is (module doc)
+        with torch.no_grad():
+            torch_bmm(out, A, B)
+        return
     torch.bmm(A, B.transpose(-1, -2), out=out)
 
 
@@ -68,6 +88,10 @@ def torch_gemm_log_softmax(out, A, B, C=None, split_k_slices: int = 1) -> None:
     CTC head).  ``torch.log_softmax`` supports ``out is input`` (element-wise
     final pass), so no intermediate buffer is allocated.
     """
+    if torch.is_grad_enabled():  # outside autograd, as a launcher is (module doc)
+        with torch.no_grad():
+            torch_gemm_log_softmax(out, A, B, C, split_k_slices)
+        return
     if C is None:
         torch.matmul(A, B.t(), out=out)
     else:
