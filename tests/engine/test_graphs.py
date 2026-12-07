@@ -291,6 +291,40 @@ class TestPaddingConsistency:
             hit[0][:, :n], unpadded[0][:, :n]
         ), "stub is padding-invariant, so the test cannot fail"
 
+    def test_a_cache_switched_off_at_run_time_still_pads(self):
+        """A run-time disable turns capture off, never the bucketing.
+
+        An uncapturable forward or a capture OOM switches the cache off for the
+        life of the engine.  If that also stopped ``pad_time``, every request
+        after the event would be decoded at ``max(lengths)`` instead of its
+        bucket, and a padding-sensitive encoder would transcribe an utterance
+        differently from the same utterance a minute earlier -- with one
+        warning in the log as the only trace.
+        """
+        torch.manual_seed(0)
+        dev = torch.device("cuda")
+        enc = _PaddingSensitiveEncoder().to(dev).eval()
+        feats = torch.randn(2, 98, 16, device=dev)
+        lens = torch.tensor([98, 80], device=dev, dtype=torch.int32)
+        c = _cache(frame_granularity=64, batch_buckets=[2])
+        with torch.no_grad():
+            before = enc.forward_offline(*c.pad_time(feats, lens))
+            # Switch the cache off the way production does: a forward that
+            # cannot be captured.
+            syncing = _SyncingEncoder().to(dev).eval()
+            assert c.run(FUSED, syncing.forward_offline, feats, lens) is None
+            assert not c.enabled, "the uncapturable forward did not switch the cache off"
+            padded, _ = c.pad_time(feats, lens)
+            after = enc.forward_offline(padded, lens)
+            unpadded = enc.forward_offline(feats, lens)
+
+        assert padded.size(1) == 128, "a disabled cache stopped bucketing the time axis"
+        assert torch.equal(before[0], after[0])
+        n = min(before[0].size(1), unpadded[0].size(1))
+        assert not torch.equal(
+            before[0][:, :n], unpadded[0][:, :n]
+        ), "stub is padding-invariant, so the test cannot fail"
+
     def test_pad_time_is_a_noop_at_an_exact_bucket(self):
         dev = torch.device("cuda")
         c = _cache(frame_granularity=64)
