@@ -13,7 +13,7 @@
 
 use std::time::{Duration, Instant};
 
-use oasr_engine_client::{EngineClient, EngineClientConfig, PyEngine};
+use oasr_engine_client::{EngineClient, EngineClientConfig, PyEngine, StreamingHandle};
 use oasr_wire::{ErrorCode, Event, ModelInfo};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -86,8 +86,12 @@ fn still_running(fake: &Py<PyAny>) -> usize {
 /// idle tick runs between two failures.
 const IDLE_GAP: Duration = Duration::from_millis(1200);
 
-/// Admit one stream and wait for an unreadable tick to fail it; its id.
-async fn one_unreadable_tick(client: &EngineClient) -> String {
+/// Admit one stream and wait for an unreadable tick to fail it.
+///
+/// Returns the handle, not just its id: a dropped handle sends the engine a
+/// cancel of its own, which would abort the request whether or not the
+/// dispatcher had, and race the caller's look at what was aborted.
+async fn one_unreadable_tick(client: &EngineClient) -> StreamingHandle {
     let mut handle = client.open_streaming(16_000, 0, None).await.unwrap();
     loop {
         let event = tokio::time::timeout(Duration::from_secs(5), handle.events.next())
@@ -98,7 +102,7 @@ async fn one_unreadable_tick(client: &EngineClient) -> String {
             Some(Event::Error {
                 code: ErrorCode::Internal,
                 ..
-            }) => return handle.request_id,
+            }) => return handle,
             other => panic!("expected the unreadable tick's INTERNAL error, got {other:?}"),
         }
     }
@@ -109,7 +113,7 @@ async fn requests_failed_by_an_unreadable_tick_are_aborted_in_the_engine() {
     let (engine, fake) = malformed_output_engine();
     let client = EngineClient::start(engine, EngineClientConfig::new("t"));
 
-    let request_id = one_unreadable_tick(&client).await;
+    let handle = one_unreadable_tick(&client).await;
 
     // The abort is issued in the same tick as the error, so this is only the
     // wait for that tick's GIL section to end.
@@ -123,7 +127,8 @@ async fn requests_failed_by_an_unreadable_tick_are_aborted_in_the_engine() {
     }
     let aborted: Vec<String> =
         Python::with_gil(|py| fake.bind(py).getattr("aborted").unwrap().extract().unwrap());
-    assert_eq!(aborted, vec![request_id]);
+    assert_eq!(aborted, vec![handle.request_id.clone()]);
+    drop(handle);
     assert!(client.shutdown(Duration::from_secs(10)).await);
 }
 

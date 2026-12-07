@@ -2,21 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 //! axum Router assembly.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::{
-    extract::{DefaultBodyLimit, Extension, State},
+    body::{Body, Bytes, HttpBody},
+    extract::{DefaultBodyLimit, Extension, Request, State},
     http::{HeaderValue, Method, StatusCode},
-    response::{IntoResponse, Json},
+    middleware::Next,
+    response::{IntoResponse, Json, Response},
     routing::{get, post},
     Router,
 };
+use http_body::{Frame, SizeHint};
 use serde_json::json;
-use tokio::sync::Semaphore;
-use tower::limit::GlobalConcurrencyLimitLayer;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use tower_http::cors::{Any, CorsLayer};
-use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::realtime::{SessionLimits, SessionTracker};
@@ -53,11 +57,15 @@ impl std::str::FromStr for ServiceMode {
 /// turn them off.
 #[derive(Clone, Debug, Default)]
 pub struct RouterLimits {
-    /// Deadline for one request, end to end.
+    /// Deadline for one request, end to end.  A streamed response (`stream=true`)
+    /// has sent its headers before the work is done, so it ends itself at the
+    /// deadline: see [`RequestDeadline`].
     pub request_timeout: Option<Duration>,
     /// The in-flight budget: one permit per request being processed; the rest
-    /// queue.  A realtime session holds one for its whole life, and is refused
-    /// with `503` rather than queued when none is free.
+    /// queue.  A request holds its permit until its response has been sent,
+    /// so a streamed one holds it until its last event.  A realtime session
+    /// holds one for its whole life, and is refused with `503` rather than
+    /// queued when none is free.
     ///
     /// A semaphore rather than a count so the server can hand the gRPC
     /// listener the same one: the budget is the process's, and two listeners
@@ -104,22 +112,7 @@ pub fn build_router(state: AppState, limits: RouterLimits) -> Router {
         // route on the same server accepts.
         .layer(DefaultBodyLimit::max(body_limit));
     let permits = limits.inflight_permits.clone();
-    if let Some(permits) = &permits {
-        // Bounds how many multi-MiB bodies can be resident at once; excess
-        // requests wait for a permit rather than each parking a buffer.
-        // *Global*, not per-layer-instance: axum clones the service per
-        // connection, and the plain `ConcurrencyLimitLayer` would hand each
-        // clone its own budget — a limit that scales with connection count is
-        // not a limit.
-        recognize = recognize.layer(GlobalConcurrencyLimitLayer::with_semaphore(Arc::clone(
-            permits,
-        )));
-    }
-    if let Some(d) = limits.request_timeout {
-        // Applied outside the concurrency limit so the deadline covers time
-        // spent *queued* for a permit, not just time being served.
-        recognize = recognize.layer(TimeoutLayer::new(d));
-    }
+    recognize = bounded(recognize, permits.clone(), limits.request_timeout);
 
     let mut router = Router::new()
         .merge(recognize)
@@ -151,6 +144,130 @@ pub fn build_router(state: AppState, limits: RouterLimits) -> Router {
     router
         .layer(axum::middleware::from_fn(crate::http_metrics::track_http))
         .layer(TraceLayer::new_for_http())
+}
+
+/// When a recognition request must be over, for a handler whose response
+/// outlives its future.
+///
+/// The deadline middleware can stop a handler only until it returns its
+/// response head.  A streamed transcription returns its head at once and does
+/// its work in the body, so it reads this and ends the body itself.  Absent
+/// when `--request-timeout-secs` is 0.
+#[derive(Clone, Copy, Debug)]
+pub struct RequestDeadline {
+    /// The instant the request's time runs out.
+    pub at: Instant,
+    /// The whole budget, for the message that names it.
+    pub budget: Duration,
+}
+
+/// Bound `routes` by the in-flight budget and the request deadline.
+///
+/// `tower`'s concurrency-limit and timeout layers bound the handler's
+/// *future*, which ends at the response head.  A `stream=true` transcription
+/// returns its head before the engine has done any work, so both bounds ended
+/// there: it gave its permit back and left its deadline behind, and streamed
+/// uploads were bounded by neither.  Here the permit moves into the response
+/// body and is released once the body has been sent, or dropped with the
+/// connection, and the deadline is handed to the handler as a
+/// [`RequestDeadline`].
+fn bounded<S>(
+    routes: Router<S>,
+    permits: Option<Arc<Semaphore>>,
+    timeout: Option<Duration>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    if permits.is_none() && timeout.is_none() {
+        return routes;
+    }
+    routes.layer(axum::middleware::from_fn_with_state(
+        RequestBounds { permits, timeout },
+        bound_request,
+    ))
+}
+
+#[derive(Clone)]
+struct RequestBounds {
+    /// Shared by every connection's clone of the service, and with the gRPC
+    /// listener: a budget per connection would not be a budget.
+    permits: Option<Arc<Semaphore>>,
+    timeout: Option<Duration>,
+}
+
+async fn bound_request(
+    State(bounds): State<RequestBounds>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let deadline = bounds.timeout.map(|budget| RequestDeadline {
+        at: Instant::now() + budget,
+        budget,
+    });
+    if let Some(deadline) = deadline {
+        req.extensions_mut().insert(deadline);
+    }
+    // The permit is taken before the body is read, so it also bounds how many
+    // multi-MiB uploads are resident at once; and inside the deadline, which
+    // covers time spent *queued* for a permit, not just time being served.
+    let served = async {
+        let permit = match bounds.permits {
+            Some(permits) => match permits.acquire_owned().await {
+                Ok(permit) => Some(permit),
+                // Never closed by the server; refusing is the honest answer
+                // if it ever is.
+                Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+            },
+            None => None,
+        };
+        Ok((next.run(req).await, permit))
+    };
+    let served = match deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline.at, served).await {
+            Ok(served) => served,
+            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+        },
+        None => served.await,
+    };
+    match served {
+        Ok((response, Some(permit))) => response.map(|body| {
+            Body::new(HeldBody {
+                body,
+                _permit: permit,
+            })
+        }),
+        Ok((response, None)) => response,
+        Err(refused) => refused,
+    }
+}
+
+/// A response body that holds its request's in-flight permit until it has been
+/// sent, or dropped with the connection.
+struct HeldBody {
+    body: Body,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl HttpBody for HeldBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    // Forwarded so a buffered response keeps its `content-length`.
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
 }
 
 /// Build the CORS layer, or `None` when no origins were configured.
@@ -237,4 +354,127 @@ async fn handle_models(State(s): State<AppState>) -> impl IntoResponse {
         })
         .collect();
     Json(json!({"object": "list", "data": data}))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use axum::http::Request;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tower::ServiceExt; // `oneshot`
+
+    use super::*;
+
+    type Chunks = mpsc::Sender<Result<Bytes, Infallible>>;
+
+    /// A bounded route whose response streams until the test ends its body:
+    /// each request hands the test the sender of its body.
+    fn streaming(
+        permits: Option<Arc<Semaphore>>,
+        timeout: Option<Duration>,
+    ) -> (Router, mpsc::UnboundedReceiver<Chunks>) {
+        let (bodies_tx, bodies) = mpsc::unbounded_channel();
+        let handler = move || {
+            let bodies_tx = bodies_tx.clone();
+            async move {
+                let (chunks, rx) = mpsc::channel(4);
+                bodies_tx.send(chunks).unwrap();
+                Body::from_stream(ReceiverStream::new(rx))
+            }
+        };
+        let routes = Router::new().route("/stream", post(handler));
+        (bounded(routes, permits, timeout), bodies)
+    }
+
+    fn post_to(path: &str) -> Request<Body> {
+        Request::post(path).body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_streamed_response_holds_its_permit_until_its_body_ends() {
+        let permits = Arc::new(Semaphore::new(1));
+        let (router, mut bodies) =
+            streaming(Some(Arc::clone(&permits)), Some(Duration::from_millis(300)));
+
+        let first = router.clone().oneshot(post_to("/stream")).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let chunks = bodies.recv().await.unwrap();
+        assert_eq!(
+            permits.available_permits(),
+            0,
+            "the permit went back with the response head, while the body is still streaming"
+        );
+
+        // Queued behind the stream, so it is out of time before it is served.
+        let second = router.clone().oneshot(post_to("/stream")).await.unwrap();
+        assert_eq!(second.status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(bodies.try_recv().is_err(), "the queued request was served");
+
+        chunks.send(Ok(Bytes::from_static(b"done"))).await.unwrap();
+        drop(chunks);
+        let body = axum::body::to_bytes(first.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"done");
+        assert_eq!(
+            permits.available_permits(),
+            1,
+            "the sent body kept its permit"
+        );
+
+        let third = router.oneshot(post_to("/stream")).await.unwrap();
+        assert_eq!(third.status(), StatusCode::OK);
+    }
+
+    /// A client that goes away mid-stream gives the permit back with it.
+    #[tokio::test]
+    async fn a_response_dropped_unsent_gives_its_permit_back() {
+        let permits = Arc::new(Semaphore::new(1));
+        let (router, mut bodies) = streaming(Some(Arc::clone(&permits)), None);
+        let response = router.oneshot(post_to("/stream")).await.unwrap();
+        let _chunks = bodies.recv().await.unwrap();
+        assert_eq!(permits.available_permits(), 0);
+        drop(response);
+        assert_eq!(permits.available_permits(), 1);
+    }
+
+    /// A buffered response keeps its length: the permit's wrapper must not turn
+    /// it into a chunked one.
+    #[tokio::test]
+    async fn a_buffered_response_keeps_its_size() {
+        let permits = Arc::new(Semaphore::new(1));
+        let routes = Router::new().route("/text", post(|| async { "twelve bytes" }));
+        let router = bounded(routes, Some(Arc::clone(&permits)), None);
+        let response = router.oneshot(post_to("/text")).await.unwrap();
+        assert_eq!(response.body().size_hint().exact(), Some(12));
+        assert_eq!(permits.available_permits(), 0);
+        drop(response);
+        assert_eq!(permits.available_permits(), 1);
+    }
+
+    /// The handler is told when its request runs out of time, so a response
+    /// that outlives the handler can end itself.
+    #[tokio::test]
+    async fn the_deadline_reaches_the_handler() {
+        async fn budget(deadline: Option<Extension<RequestDeadline>>) -> String {
+            match deadline {
+                Some(Extension(d)) => {
+                    assert!(d.at > Instant::now(), "the deadline has already passed");
+                    format!("{}", d.budget.as_millis())
+                }
+                None => "none".into(),
+            }
+        }
+        let routes = Router::new().route("/budget", post(budget));
+        for (timeout, expected) in [(Some(Duration::from_secs(7)), "7000"), (None, "none")] {
+            let router = bounded(routes.clone(), None, timeout);
+            let response = router.oneshot(post_to("/budget")).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], expected.as_bytes(), "{timeout:?}");
+        }
+    }
 }

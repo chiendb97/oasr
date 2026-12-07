@@ -433,11 +433,11 @@ pub struct Cli {
     /// the server directly.
     #[arg(long)]
     pub cors_allow_origin: Vec<String>,
-    /// Deadline for a single **unary** request (HTTP `speech:recognize`,
-    /// gRPC `Recognize`), in seconds, time queued for an in-flight permit
-    /// included.  0 disables.  Streaming RPCs are bounded by
-    /// `--stream-idle-timeout-secs` instead: a blanket deadline would kill
-    /// healthy long-lived streams.
+    /// Deadline for a single **unary** request (HTTP `speech:recognize` and
+    /// the OpenAI upload routes, `stream=true` included; gRPC `Recognize`), in
+    /// seconds, time queued for an in-flight permit included.  0 disables.
+    /// Streaming RPCs are bounded by `--stream-idle-timeout-secs` instead: a
+    /// blanket deadline would kill healthy long-lived streams.
     #[arg(long, default_value_t = 300)]
     pub request_timeout_secs: u64,
     /// Abort a streaming RPC or realtime WebSocket session that has gone this
@@ -449,7 +449,9 @@ pub struct Cli {
     pub stream_idle_timeout_secs: u64,
     /// Max requests the process handles concurrently, one budget shared by
     /// both listeners; excess unary ones queue (and are eventually cut off by
-    /// the timeouts above) rather than each parking a multi-MiB body.  A
+    /// the timeouts above) rather than each parking a multi-MiB body.  An HTTP
+    /// request holds its permit until its response has been sent, so a
+    /// streamed (`stream=true`) upload holds it until its last event.  A
     /// realtime WebSocket session or a gRPC `StreamingRecognize` holds one for
     /// its whole life and is refused (503 / RESOURCE_EXHAUSTED) when none is
     /// free.  0 disables.  Defaults to 4x `--max-concurrent-requests`, i.e.

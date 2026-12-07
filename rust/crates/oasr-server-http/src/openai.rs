@@ -24,33 +24,45 @@
 //!   fields OASR can actually compute. `avg_logprob` / `no_speech_prob` /
 //!   `compression_ratio` are omitted rather than filled with plausible numbers.
 
+use std::convert::Infallible;
 use std::time::Instant;
 
-use axum::extract::{Multipart, State};
+use axum::extract::{Extension, Multipart, State};
 use axum::http::{header, StatusCode};
 use axum::response::sse::Event as SseEvent;
 use axum::response::{IntoResponse, Json, Response, Sse};
 use bytes::Bytes;
 use oasr_asr::{AudioError, DecodeOptions, SourceEncoding};
+use oasr_engine_client::{EventStream, OfflineStreamHandle};
 use oasr_wire::{DecodingParams, Event};
 use serde::Serialize;
 use serde_json::json;
-use tokio_stream::StreamExt;
+use tokio_stream::{Stream, StreamExt};
 use tracing::{debug, field, info, info_span, warn, Instrument, Span};
 
 use crate::engine_call::submit_offline_and_wait;
 use crate::http_metrics::openai_offline;
 use crate::recognize::{normalize_optional_language, normalize_task};
-use crate::router::{AppState, ServiceMode};
+use crate::router::{AppState, RequestDeadline, ServiceMode};
 
 /// `POST /v1/audio/transcriptions`
-pub async fn handle_transcriptions(state: State<AppState>, form: Multipart) -> Response {
-    handle_audio(state, form, Endpoint::Transcriptions).await
+pub async fn handle_transcriptions(
+    state: State<AppState>,
+    deadline: Option<Extension<RequestDeadline>>,
+    form: Multipart,
+) -> Response {
+    let deadline = deadline.map(|Extension(d)| d);
+    handle_audio(state, form, Endpoint::Transcriptions, deadline).await
 }
 
 /// `POST /v1/audio/translations`
-pub async fn handle_translations(state: State<AppState>, form: Multipart) -> Response {
-    handle_audio(state, form, Endpoint::Translations).await
+pub async fn handle_translations(
+    state: State<AppState>,
+    deadline: Option<Extension<RequestDeadline>>,
+    form: Multipart,
+) -> Response {
+    let deadline = deadline.map(|Extension(d)| d);
+    handle_audio(state, form, Endpoint::Translations, deadline).await
 }
 
 /// Which of the two routes is being served.  They differ only in the task they
@@ -551,7 +563,12 @@ fn plain_text(body: String, content_type: &'static str) -> Response {
 // Handler
 // ---------------------------------------------------------------------------
 
-async fn handle_audio(State(s): State<AppState>, form: Multipart, endpoint: Endpoint) -> Response {
+async fn handle_audio(
+    State(s): State<AppState>,
+    form: Multipart,
+    endpoint: Endpoint,
+    deadline: Option<RequestDeadline>,
+) -> Response {
     let span = info_span!("http.openai_audio", rid = field::Empty);
     async move {
         let start = Instant::now();
@@ -682,7 +699,7 @@ async fn handle_audio(State(s): State<AppState>, form: Multipart, endpoint: Endp
         let duration_s = (audio.len() / 4) as f32 / decoded.sample_rate.max(1) as f32;
 
         if form.stream {
-            return stream_transcription(s, audio, decoded.sample_rate, decoding, form).await;
+            return stream_transcription(s, audio, decoded.sample_rate, decoding, deadline).await;
         }
 
         let final_ = match submit_offline_and_wait(
@@ -775,16 +792,22 @@ async fn handle_audio(State(s): State<AppState>, form: Multipart, endpoint: Endp
 
 /// Serve one transcription as SSE, in OpenAI's `transcript.text.*` shape.
 ///
-/// Convert cumulative engine partials to suffix deltas. Rewritten hypotheses
-/// emit no delta; the final event always supplies the authoritative full text.
+/// The response head goes out before the engine has done any work, so the
+/// route's deadline cannot stop this one at the head as it does a buffered
+/// response: [`transcript_events`] ends the stream at `deadline` itself.  (The
+/// in-flight permit needs nothing here; the router holds it until the body is
+/// done.)
+///
+/// Both streamable formats carry the same events: `json` and `text` differ
+/// only in how a *non*-streaming response is framed.
 async fn stream_transcription(
     s: AppState,
     audio: Bytes,
     sample_rate: u32,
     decoding: Option<DecodingParams>,
-    form: AudioForm,
+    deadline: Option<RequestDeadline>,
 ) -> Response {
-    let mut handle = match s
+    let handle = match s
         .pool
         .submit_offline_streaming(audio, sample_rate, 0, decoding)
         .await
@@ -800,12 +823,59 @@ async fn stream_transcription(
             );
         }
     };
-    // Both streamable formats carry the same events: `json` and `text` differ
-    // only in how a *non*-streaming response is framed.
-    let _ = form;
-    let stream = async_stream::stream! {
+    let events = transcript_events(handle, deadline)
+        .map(|data| Ok::<SseEvent, Infallible>(SseEvent::default().data(data)));
+    Sse::new(events).into_response()
+}
+
+/// An engine request whose events a streamed response relays.
+///
+/// [`OfflineStreamHandle`] in the server.  A trait so the stream's ending can
+/// be tested without a Python engine behind it.
+trait RelayedRequest: Send + 'static {
+    fn events(&mut self) -> &mut EventStream;
+    /// The request ended on its own, so dropping it must not cancel it.
+    fn finish(&self);
+}
+
+impl RelayedRequest for OfflineStreamHandle {
+    fn events(&mut self) -> &mut EventStream {
+        &mut self.events
+    }
+
+    fn finish(&self) {
+        OfflineStreamHandle::finish(self)
+    }
+}
+
+/// The `data:` payloads of one streamed transcription, `[DONE]` last.
+///
+/// Convert cumulative engine partials to suffix deltas. Rewritten hypotheses
+/// emit no delta; the final event always supplies the authoritative full text.
+///
+/// A request still running at `deadline` is dropped unfinished -- which
+/// cancels it in the engine -- and the stream ends with an `error` event, as a
+/// buffered response past the same deadline ends with `408`.
+fn transcript_events<R: RelayedRequest>(
+    mut request: R,
+    deadline: Option<RequestDeadline>,
+) -> impl Stream<Item = String> + Send {
+    async_stream::stream! {
         let mut emitted = String::new();
-        while let Some(ev) = handle.events.next().await {
+        let mut expired = false;
+        loop {
+            let next = request.events().next();
+            let ev = match deadline {
+                None => next.await,
+                Some(d) => match tokio::time::timeout_at(d.at, next).await {
+                    Ok(ev) => ev,
+                    Err(_) => {
+                        expired = true;
+                        break;
+                    }
+                },
+            };
+            let Some(ev) = ev else { break };
             match ev {
                 Event::Partial { text, .. } => {
                     let Some(delta) = text.strip_prefix(emitted.as_str()) else {
@@ -817,31 +887,48 @@ async fn stream_transcription(
                     }
                     let payload = json!({"type": "transcript.text.delta", "delta": delta});
                     emitted = text;
-                    yield Ok(SseEvent::default().data(payload.to_string()));
+                    yield payload.to_string();
                 }
                 Event::Final { request_id, text, finish_reason, .. } => {
-                    handle.finish();
-                    let payload = sse_final_payload(&request_id, text, finish_reason.as_deref());
-                    yield Ok(SseEvent::default().data(payload.to_string()));
+                    request.finish();
+                    yield sse_final_payload(&request_id, text, finish_reason.as_deref())
+                        .to_string();
                     break;
                 }
                 Event::Error { code, message, .. } => {
-                    handle.finish();
+                    request.finish();
                     let payload = json!({
                         "type": "error",
                         "error": {"message": message, "type": format!("{code:?}")},
                     });
-                    yield Ok(SseEvent::default().data(payload.to_string()));
+                    yield payload.to_string();
                     break;
                 }
                 _ => {}
             }
         }
+        if let Some(d) = deadline.filter(|_| expired) {
+            // Before the client hears of it, so the engine stops at once
+            // rather than when the client gets round to reading.
+            drop(request);
+            warn!(budget = ?d.budget, "streamed transcription exceeded its deadline");
+            yield deadline_payload(d.budget).to_string();
+        }
         // OpenAI's clients stop on this sentinel; without it they wait for
         // the connection to close.
-        yield Ok::<SseEvent, std::convert::Infallible>(SseEvent::default().data("[DONE]"));
-    };
-    Sse::new(stream).into_response()
+        yield "[DONE]".to_owned();
+    }
+}
+
+/// The `error` event of a streamed transcription that ran out of time.
+fn deadline_payload(budget: std::time::Duration) -> serde_json::Value {
+    json!({
+        "type": "error",
+        "error": {
+            "message": format!("the request exceeded its {budget:?} deadline"),
+            "type": "DeadlineExceeded",
+        },
+    })
 }
 
 /// The SSE event that ends a streamed transcription.
@@ -871,7 +958,137 @@ fn sse_final_payload(
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::Value;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
     use super::*;
+
+    /// An engine request fed from a channel, recording how it ended.
+    struct FakeRequest {
+        events: EventStream,
+        finished: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl RelayedRequest for FakeRequest {
+        fn events(&mut self) -> &mut EventStream {
+            &mut self.events
+        }
+
+        fn finish(&self) {
+            self.finished.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for FakeRequest {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The request, the engine's side of it, and its `finished` / `dropped` flags.
+    fn fake_request() -> (
+        FakeRequest,
+        mpsc::Sender<Event>,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+    ) {
+        let (engine, rx) = mpsc::channel(8);
+        let (finished, dropped) = (Arc::default(), Arc::default());
+        let request = FakeRequest {
+            events: ReceiverStream::new(rx),
+            finished: Arc::clone(&finished),
+            dropped: Arc::clone(&dropped),
+        };
+        (request, engine, finished, dropped)
+    }
+
+    fn event(v: Value) -> Event {
+        serde_json::from_value(v).expect("not an engine event")
+    }
+
+    fn partial(text: &str) -> Event {
+        event(
+            json!({"type": "Partial", "request_id": "r1", "text": text, "tokens": [], "scores": null}),
+        )
+    }
+
+    fn final_(text: &str) -> Event {
+        event(
+            json!({"type": "Final", "request_id": "r1", "text": text, "tokens": [], "scores": null}),
+        )
+    }
+
+    fn deadline_in(budget: Duration) -> RequestDeadline {
+        RequestDeadline {
+            at: tokio::time::Instant::now() + budget,
+            budget,
+        }
+    }
+
+    /// The next payload, failing rather than hanging if none comes.
+    async fn next_payload(stream: &mut (impl Stream<Item = String> + Unpin)) -> Option<String> {
+        tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the stream neither sent an event nor ended within 5 s")
+    }
+
+    fn parse(payload: &str) -> Value {
+        serde_json::from_str(payload).unwrap_or_else(|e| panic!("{payload:?}: {e}"))
+    }
+
+    /// The engine is still working when the request's time runs out.
+    #[tokio::test]
+    async fn a_stream_still_running_at_its_deadline_ends_and_cancels_its_request() {
+        let (request, engine, finished, dropped) = fake_request();
+        engine.send(partial("hello")).await.unwrap();
+        let mut stream = pin!(transcript_events(
+            request,
+            Some(deadline_in(Duration::from_millis(200)))
+        ));
+
+        let delta = parse(&next_payload(&mut stream).await.unwrap());
+        assert_eq!(delta["delta"], "hello", "{delta}");
+        let error = parse(&next_payload(&mut stream).await.expect("no error event"));
+        assert_eq!(error["type"], "error", "{error}");
+        assert_eq!(error["error"]["type"], "DeadlineExceeded", "{error}");
+        assert!(
+            dropped.load(Ordering::SeqCst) && !finished.load(Ordering::SeqCst),
+            "the client was told the request ended, but the engine was not told to cancel it"
+        );
+        assert_eq!(next_payload(&mut stream).await.as_deref(), Some("[DONE]"));
+        assert_eq!(next_payload(&mut stream).await, None);
+        drop(engine);
+    }
+
+    /// A deadline that does not bind changes nothing, and a request that ended
+    /// on its own is not cancelled.
+    #[tokio::test]
+    async fn a_stream_that_ends_in_time_is_not_cut() {
+        let (request, engine, finished, _) = fake_request();
+        engine.send(partial("hello")).await.unwrap();
+        engine.send(final_("hello world")).await.unwrap();
+        let stream = transcript_events(request, Some(deadline_in(Duration::from_secs(30))));
+        let payloads: Vec<String> = tokio::time::timeout(Duration::from_secs(5), stream.collect())
+            .await
+            .expect("the stream did not end at its final");
+        assert_eq!(payloads.len(), 3, "{payloads:?}");
+        assert_eq!(parse(&payloads[0])["delta"], "hello");
+        let done = parse(&payloads[1]);
+        assert_eq!(done["type"], "transcript.text.done", "{done}");
+        assert_eq!(done["text"], "hello world");
+        assert_eq!(payloads[2], "[DONE]");
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "a request that ended was cancelled"
+        );
+    }
 
     #[test]
     fn a_streamed_final_the_engine_failed_is_an_error_event() {
