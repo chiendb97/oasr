@@ -74,7 +74,7 @@ use axum::response::Response;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
-use oasr_asr::{parse_encoding, PcmEncoding, PcmStream, SourceEncoding};
+use oasr_asr::{parse_encoding, AudioError, PcmEncoding, PcmStream, SourceEncoding};
 use oasr_engine_client::handle::{OfflineStreamHandle, StreamingHandle};
 use oasr_metrics as om;
 use oasr_wire::{normalize_language, DecodingParams, Event};
@@ -194,9 +194,17 @@ pub async fn handle_realtime(
 /// A cut drops the session — its engine handle cancels the request — and then
 /// tells the client, on the socket the session was borrowing, why it ended:
 /// `1001 going away` is the close a client takes as "reconnect elsewhere".
+///
+/// Every other ending closes the socket here, in one place: a session that
+/// returned early -- on a message it could not use, or before it had an engine
+/// stream -- used to drop the connection without a close frame, which a client
+/// sees as an abnormal closure (1006) rather than the end of its session.
 async fn supervise(s: AppState, mut socket: WebSocket, limits: SessionLimits) {
     let ended = tokio::select! {
-        ended = run_session(s, &mut socket, limits.idle) => ended,
+        ended = run_session(s, &mut socket, limits.idle) => {
+            let _ = socket.send(Message::Close(None)).await;
+            ended
+        }
         _ = limits.sessions.cut.cancelled() => {
             let message = "the server is shutting down";
             info!("realtime session cut at the shutdown deadline");
@@ -500,6 +508,7 @@ async fn run_session(
                 break;
             }
             ClientMessage::Ignored => continue,
+            ClientMessage::Invalid(message) => return Err(reject_input(socket, message).await),
         }
     }
 
@@ -563,8 +572,16 @@ enum ClientMessage {
     /// A ping, an empty frame, or a control message this server does not act
     /// on — read and dropped.
     Ignored,
+    /// A message that cannot be used: malformed JSON, invalid base64 audio, a
+    /// `session.update` that does not parse.  The session ends on it, and the
+    /// consumer tells the client why ([`reject_input`]).  Returned as a message
+    /// rather than an `Err`, because `Err` means the socket is gone and there
+    /// is nobody to tell -- which is how these used to end the session without
+    /// a word, indistinguishable from a dropped network.
+    Invalid(String),
 }
 
+/// The next client message.  `Err` only when the socket itself is gone.
 async fn next_client_message(socket: &mut WebSocket) -> Result<ClientMessage, SessionEnd> {
     loop {
         let msg = socket
@@ -577,8 +594,8 @@ async fn next_client_message(socket: &mut WebSocket) -> Result<ClientMessage, Se
             Message::Binary(b) if !b.is_empty() => ClientMessage::Audio(Bytes::from(b)),
             Message::Binary(_) => ClientMessage::Ignored,
             Message::Text(t) => match serde_json::from_str::<Value>(&t) {
-                Ok(v) => classify_text(v)?,
-                Err(e) => return Err(format!("malformed JSON message: {e}")),
+                Ok(v) => classify_text(v).unwrap_or_else(ClientMessage::Invalid),
+                Err(e) => ClientMessage::Invalid(format!("malformed JSON message: {e}")),
             },
             Message::Close(_) => return Err("client closed the socket".into()),
             Message::Ping(_) | Message::Pong(_) => continue,
@@ -625,6 +642,35 @@ async fn end_idle(socket: &mut WebSocket, limit: Duration, committed: bool) -> S
 async fn refuse(socket: &mut WebSocket, message: String) -> SessionEnd {
     let _ = send_json(socket, error_event(&message, "server_error")).await;
     message
+}
+
+/// Report a client message the session cannot use, then end the session on it.
+async fn reject_input(socket: &mut WebSocket, message: String) -> SessionEnd {
+    debug!(reason = %message, "realtime session ended on a client error");
+    let _ = send_json(socket, error_event(&message, "invalid_request_error")).await;
+    message
+}
+
+/// Decode one inbound chunk to engine-rate f32, or tell the client why it
+/// could not be.  A chunk that is not a whole number of samples is the
+/// client's error; a resampler failure is ours.
+async fn decode_or_reject(
+    socket: &mut WebSocket,
+    session: &mut Session,
+    chunk: &[u8],
+) -> Result<Bytes, SessionEnd> {
+    let e = match session.pcm.decode_chunk(chunk) {
+        Ok(decoded) => return Ok(decoded),
+        Err(e) => e,
+    };
+    let kind = match e {
+        AudioError::Resample(_) => "server_error",
+        _ => "invalid_request_error",
+    };
+    let message = format!("pcm decode: {e}");
+    debug!(reason = %message, "realtime session ended on undecodable audio");
+    let _ = send_json(socket, error_event(&message, kind)).await;
+    Err(message)
 }
 
 /// A timer for a `select!` arm that never fires when the bound is off.
@@ -750,6 +796,7 @@ async fn chunked_session(
                 debug!("ignoring session.update after the session has started")
             }
             ClientMessage::Ignored => {}
+            ClientMessage::Invalid(message) => return Err(reject_input(socket, message).await),
         }
     }
     let mut handle: StreamingHandle = match s
@@ -768,8 +815,11 @@ async fn chunked_session(
     let mut metrics = SessionMetrics::new();
     info!(rid = %rid, resampling = session.pcm.is_resampling(), "realtime stream opened");
 
+    // One block, so that every way the stream ends -- an early `?` included --
+    // records the session's outcome below.
+    let result: Result<(), SessionEnd> = async {
     if let Some(chunk) = pending_audio {
-        feed(&mut session, &handle, &chunk, &mut metrics, s.sample_rate).await?;
+        feed(socket, &mut session, &handle, &chunk, &mut metrics, s.sample_rate).await?;
     }
     let mut inbound_done = already_committed;
     if inbound_done {
@@ -777,7 +827,7 @@ async fn chunked_session(
         let _ = handle.flush_last(tail).await;
     }
 
-    let result = loop {
+    loop {
         tokio::select! {
             ev = handle.events.next() => match ev {
                 Some(Event::Partial { text, speech_events, .. }) => {
@@ -831,7 +881,7 @@ async fn chunked_session(
             },
             msg = next_client_message(socket), if !inbound_done => match msg {
                 Ok(ClientMessage::Audio(bytes)) => {
-                    feed(&mut session, &handle, &bytes, &mut metrics, s.sample_rate).await?
+                    feed(socket, &mut session, &handle, &bytes, &mut metrics, s.sample_rate).await?
                 }
                 Ok(ClientMessage::Commit) => {
                     inbound_done = true;
@@ -850,6 +900,9 @@ async fn chunked_session(
                     debug!("ignoring session.update after audio has started");
                 }
                 Ok(ClientMessage::Ignored) => {}
+                Ok(ClientMessage::Invalid(message)) => {
+                    break Err(reject_input(socket, message).await)
+                }
                 Err(end) => break Err(end),
             },
             // Rearmed every pass, so anything above -- a client message, or an
@@ -859,9 +912,10 @@ async fn chunked_session(
                 break Err(end_idle(socket, limit, inbound_done).await);
             }
         }
-    };
+    }
+    }
+    .await;
     metrics.finished(outcome_of(&result));
-    let _ = socket.send(Message::Close(None)).await;
     result
 }
 
@@ -909,16 +963,14 @@ fn outcome_of(result: &Result<(), SessionEnd>) -> om::Outcome {
 }
 
 async fn feed(
+    socket: &mut WebSocket,
     session: &mut Session,
     handle: &StreamingHandle,
     chunk: &[u8],
     metrics: &mut SessionMetrics,
     sample_rate: u32,
 ) -> Result<(), SessionEnd> {
-    let decoded = session
-        .pcm
-        .decode_chunk(chunk)
-        .map_err(|e| format!("pcm decode: {e}"))?;
+    let decoded = decode_or_reject(socket, session, chunk).await?;
     // A resampling stream can hold a chunk back inside the filter; feeding an
     // empty one would just cost the engine a step.
     if decoded.is_empty() {
@@ -928,10 +980,10 @@ async fn feed(
     // 8 kHz µ-law and one sending 48 kHz f32 have wildly different byte counts
     // for the same second of speech, and RTFx has to be about the speech.
     metrics.audio(decoded.len(), sample_rate);
-    handle
-        .push_chunk(decoded)
-        .await
-        .map_err(|_| "audio channel dropped".to_string())
+    if handle.push_chunk(decoded).await.is_err() {
+        return Err(refuse(socket, "audio channel dropped".to_string()).await);
+    }
+    Ok(())
 }
 
 /// Offline engine: buffer the audio, submit on commit, stream the text back.
@@ -948,114 +1000,118 @@ async fn buffered_session(
     idle: Option<Duration>,
 ) -> Result<(), SessionEnd> {
     let mut metrics = SessionMetrics::new();
-    let mut buffered = BytesMut::new();
-    if let Some(chunk) = pending_audio {
-        let decoded = session
-            .pcm
-            .decode_chunk(&chunk)
-            .map_err(|e| format!("pcm decode: {e}"))?;
-        metrics.audio(decoded.len(), s.sample_rate);
-        buffered.extend_from_slice(&decoded);
-    }
-    let mut committed = already_committed;
-    while !committed {
-        match next_message_within(socket, idle).await? {
-            ClientMessage::Audio(chunk) => {
-                let decoded = session
-                    .pcm
-                    .decode_chunk(&chunk)
-                    .map_err(|e| format!("pcm decode: {e}"))?;
-                metrics.audio(decoded.len(), s.sample_rate);
-                buffered.extend_from_slice(&decoded);
-                if let Some(cap) = s.max_audio_samples {
-                    if buffered.len() / 4 > cap {
-                        let msg = format!("audio exceeds the {cap}-sample limit");
-                        let _ = send_json(socket, error_event(&msg, "invalid_request_error")).await;
-                        return Err(msg);
+    // One block, so that every way the session ends -- an early `?` included --
+    // records its outcome below.
+    let result: Result<(), SessionEnd> = async {
+        let mut buffered = BytesMut::new();
+        if let Some(chunk) = pending_audio {
+            let decoded = decode_or_reject(socket, &mut session, &chunk).await?;
+            metrics.audio(decoded.len(), s.sample_rate);
+            buffered.extend_from_slice(&decoded);
+        }
+        let mut committed = already_committed;
+        while !committed {
+            match next_message_within(socket, idle).await? {
+                ClientMessage::Audio(chunk) => {
+                    let decoded = decode_or_reject(socket, &mut session, &chunk).await?;
+                    metrics.audio(decoded.len(), s.sample_rate);
+                    buffered.extend_from_slice(&decoded);
+                    if let Some(cap) = s.max_audio_samples {
+                        if buffered.len() / 4 > cap {
+                            let msg = format!("audio exceeds the {cap}-sample limit");
+                            let _ =
+                                send_json(socket, error_event(&msg, "invalid_request_error")).await;
+                            return Err(msg);
+                        }
                     }
                 }
+                ClientMessage::Commit => committed = true,
+                ClientMessage::Configure(_) => {
+                    debug!("ignoring session.update after the session has started")
+                }
+                ClientMessage::Ignored => {}
+                ClientMessage::Invalid(message) => return Err(reject_input(socket, message).await),
             }
-            ClientMessage::Commit => committed = true,
-            ClientMessage::Configure(_) => {
-                debug!("ignoring session.update after the session has started")
+        }
+        match session.pcm.flush() {
+            Ok(tail) => buffered.extend_from_slice(&tail),
+            Err(e) => warn!(reason = %e, "resampler flush failed; dropping tail"),
+        }
+        if buffered.is_empty() {
+            let msg = "no audio received before input_audio_buffer.commit";
+            let _ = send_json(socket, error_event(msg, "invalid_request_error")).await;
+            return Err(msg.into());
+        }
+
+        let mut handle: OfflineStreamHandle = match s
+            .pool
+            .submit_offline_streaming(
+                buffered.freeze(),
+                s.sample_rate,
+                0,
+                session.decoding.clone(),
+            )
+            .await
+        {
+            Ok(handle) => handle,
+            Err(e) => {
+                warn!(%e, "realtime (offline) submit rejected");
+                return Err(refuse(socket, format!("submit failed: {e}")).await);
             }
-            ClientMessage::Ignored => {}
-        }
-    }
-    match session.pcm.flush() {
-        Ok(tail) => buffered.extend_from_slice(&tail),
-        Err(e) => warn!(reason = %e, "resampler flush failed; dropping tail"),
-    }
-    if buffered.is_empty() {
-        let msg = "no audio received before input_audio_buffer.commit";
-        let _ = send_json(socket, error_event(msg, "invalid_request_error")).await;
-        return Err(msg.into());
-    }
-
-    let mut handle: OfflineStreamHandle = match s
-        .pool
-        .submit_offline_streaming(
-            buffered.freeze(),
-            s.sample_rate,
-            0,
-            session.decoding.clone(),
-        )
-        .await
-    {
-        Ok(handle) => handle,
-        Err(e) => {
-            warn!(%e, "realtime (offline) submit rejected");
-            return Err(refuse(socket, format!("submit failed: {e}")).await);
-        }
-    };
-    let rid = handle.request_id.clone();
-    let mut emitted = Emitted::default();
-
-    let result = loop {
-        // The same bound after commit: an engine that stops producing events
-        // for this request must not park the session indefinitely.
-        let next = match idle {
-            None => handle.events.next().await,
-            Some(limit) => match tokio::time::timeout(limit, handle.events.next()).await {
-                Ok(ev) => ev,
-                Err(_) => break Err(end_idle(socket, limit, true).await),
-            },
         };
-        match next {
-            Some(Event::Partial { text, .. }) => {
-                metrics.partial();
-                if session.interim_results {
-                    if let Some(ev) = emitted.event(&text) {
-                        send_json(socket, ev).await?;
+        let rid = handle.request_id.clone();
+        let mut emitted = Emitted::default();
+
+        loop {
+            // The same bound after commit: an engine that stops producing events
+            // for this request must not park the session indefinitely.
+            let next = match idle {
+                None => handle.events.next().await,
+                Some(limit) => match tokio::time::timeout(limit, handle.events.next()).await {
+                    Ok(ev) => ev,
+                    Err(_) => break Err(end_idle(socket, limit, true).await),
+                },
+            };
+            match next {
+                Some(Event::Partial { text, .. }) => {
+                    metrics.partial();
+                    if session.interim_results {
+                        if let Some(ev) = emitted.event(&text) {
+                            send_json(socket, ev).await?;
+                        }
                     }
                 }
+                Some(Event::Final {
+                    text,
+                    finish_reason,
+                    ..
+                }) => {
+                    handle.finish();
+                    send_json(socket, completed_event(&text, finish_reason.as_deref())).await?;
+                    info!(
+                        rid = %rid,
+                        transcript = %text,
+                        finish_reason = finish_reason.as_deref().unwrap_or("stop"),
+                        "realtime final"
+                    );
+                    break Ok(());
+                }
+                Some(Event::Error { code, message, .. }) => {
+                    handle.finish();
+                    let _ = send_json(socket, error_event(&message, &format!("{code:?}"))).await;
+                    break Err(message);
+                }
+                Some(_) => {}
+                None => {
+                    let _ =
+                        send_json(socket, error_event("event stream closed", "server_error")).await;
+                    break Err("event stream closed".into());
+                }
             }
-            Some(Event::Final {
-                text,
-                finish_reason,
-                ..
-            }) => {
-                handle.finish();
-                send_json(socket, completed_event(&text, finish_reason.as_deref())).await?;
-                info!(
-                    rid = %rid,
-                    transcript = %text,
-                    finish_reason = finish_reason.as_deref().unwrap_or("stop"),
-                    "realtime final"
-                );
-                break Ok(());
-            }
-            Some(Event::Error { code, message, .. }) => {
-                handle.finish();
-                let _ = send_json(socket, error_event(&message, &format!("{code:?}"))).await;
-                break Err(message);
-            }
-            Some(_) => {}
-            None => break Err("event stream closed".into()),
         }
-    };
+    }
+    .await;
     metrics.finished(outcome_of(&result));
-    let _ = socket.send(Message::Close(None)).await;
     result
 }
 
