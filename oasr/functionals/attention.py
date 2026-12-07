@@ -10,6 +10,7 @@ hot-path callers.
 from __future__ import annotations
 
 import functools
+import threading
 from typing import Optional, Union
 
 import torch
@@ -304,6 +305,92 @@ def _window_disallowed(
     return disallowed
 
 
+# Holders of the "cuDNN SDPA off" window opened by :func:`sdpa`.  The flag is
+# process-global, so it is counted: it goes off with the first holder and
+# comes back with the last.  Two single-query calls on two threads then
+# cannot hand each other cuDNN halfway through.
+_cudnn_sdp_lock = threading.Lock()
+_cudnn_sdp_holders = 0
+_cudnn_sdp_was_enabled = False
+
+
+def _cudnn_sdp_off() -> None:
+    global _cudnn_sdp_holders, _cudnn_sdp_was_enabled
+    with _cudnn_sdp_lock:
+        if _cudnn_sdp_holders == 0:
+            _cudnn_sdp_was_enabled = torch.backends.cuda.cudnn_sdp_enabled()
+            if _cudnn_sdp_was_enabled:
+                torch.backends.cuda.enable_cudnn_sdp(False)
+        _cudnn_sdp_holders += 1
+
+
+def _cudnn_sdp_restore() -> None:
+    global _cudnn_sdp_holders
+    with _cudnn_sdp_lock:
+        _cudnn_sdp_holders -= 1
+        if _cudnn_sdp_holders == 0 and _cudnn_sdp_was_enabled:
+            torch.backends.cuda.enable_cudnn_sdp(True)
+
+
+def sdpa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    attn_mask: Optional[torch.Tensor] = None,
+    is_causal: bool = False,
+    scale: Optional[float] = None,
+    enable_gqa: bool = False,
+) -> torch.Tensor:
+    """``F.scaled_dot_product_attention``, never on cuDNN for a single query.
+
+    Every SDPA call in the package goes through here.  On sm_90, torch 2.12
+    gives cuDNN every masked call it can take.  cuDNN's single-query
+    (``T_q == 1``) path is **not run-to-run reproducible** there: on identical
+    inputs it returns results one ulp apart.  Measured on an H100 at bf16, B 64,
+    32 heads x 128, 600 keys: 27-30 of 30 calls differed from the first, on an
+    idle GPU as on a busy one.  A decode step is exactly that call.  One ulp is
+    enough to flip a greedy token on a logit tie, so Qwen2-Audio transcribed
+    the same audio differently from one run to the next, with nothing else
+    varying.  The memory-efficient and math backends returned identical bits at
+    every shape.  Multi-query calls (prefill, every encoder) were reproducible
+    on cuDNN at every shape measured, so those keep torch's choice.
+
+    ``torch.backends.cudnn.deterministic`` does not change that (25-29 of 30
+    still differed), and ``torch.use_deterministic_algorithms(True)`` takes
+    cuDNN out of SDPA altogether, so torch's own deterministic mode makes the
+    same call, only for every call.
+
+    It is also the faster choice for an eager decode, although cuDNN's kernel
+    is faster per call: the memory-efficient one takes 1.3-1.9x its GPU time at
+    decode self-attention shapes, and 5.7x at a masked 1500-key
+    cross-attention.  cuDNN builds an execution plan the first time it sees a
+    shape: 38-41 ms a shape, measured, and up to 92 ms for the first in a
+    process, against under 0.3 ms for the memory-efficient kernel.  A decode
+    step's key length grows by one every step, so an eager decode meets a new
+    shape on nearly every step: Whisper-tiny on H100 ran 1.53x faster without
+    it.  A graphed decode (bounded shapes, plans built at capture) pays only
+    the slower kernel: 2 % on Qwen2-Audio.
+
+    The switch is torch's own process-global flag.  ``sdpa_kernel`` sets the
+    same flag, but it costs ~19 us of Python per call against well under 1 us
+    here, and a decode step pays it once per layer.  The rule is a property of
+    the call (its query length), never of CUDA-graph capture state, so a
+    captured step replays the kernel an eager step runs (AGENTS.md rule 11).
+    """
+    if q.size(-2) != 1 or not q.is_cuda:
+        return F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale, enable_gqa=enable_gqa
+        )
+    _cudnn_sdp_off()
+    try:
+        return F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale, enable_gqa=enable_gqa
+        )
+    finally:
+        _cudnn_sdp_restore()
+
+
 def _sdpa_reference(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -368,14 +455,7 @@ def _sdpa_reference(
         full_mask.masked_fill_(upper.view(1, 1, T_q, T_kv), float("-inf"))
         causal = False
 
-    return F.scaled_dot_product_attention(
-        q,
-        k,
-        v,
-        attn_mask=full_mask,
-        is_causal=causal,
-        scale=softmax_scale,
-    )
+    return sdpa(q, k, v, attn_mask=full_mask, is_causal=causal, scale=softmax_scale)
 
 
 # ---------------------------------------------------------------------------

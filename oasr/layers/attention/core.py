@@ -99,10 +99,9 @@ from __future__ import annotations
 from typing import Optional
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
-from oasr.functionals.attention import fmha, gather_paged_kv
+from oasr.functionals.attention import fmha, gather_paged_kv, sdpa
 from oasr.functionals.kv_quant import QuantizedKv
 
 from .._backend import (
@@ -357,7 +356,9 @@ class Attention(nn.Module):
             mask = _fold_causal(mask, q.size(2), k.size(2))
             is_causal = False
 
-        out: torch.Tensor = F.scaled_dot_product_attention(
+        # ``sdpa``, not ``F.scaled_dot_product_attention``: a decode step's
+        # single-query call must not reach cuDNN, which is not reproducible there.
+        out: torch.Tensor = sdpa(
             q,
             k,
             v,

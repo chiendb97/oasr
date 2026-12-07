@@ -1541,3 +1541,113 @@ def test_a_paged_config_the_kernel_refuses_still_answers():
         scale=head_dim**-0.5,
     )
     torch.testing.assert_close(out.float(), ref, rtol=2e-3, atol=2e-3)
+
+
+def _other_gpu_work(device: torch.device, i: int) -> None:
+    """Unrelated GPU work of varying size between two calls under test."""
+    n = (256, 1024, 2048, 512)[i % 4]
+    a = torch.ones(n, 1024, device=device, dtype=torch.float16)
+    (a @ a.T).sum().item()
+
+
+class TestASingleQueryIsReproducible:
+    """A decode step's attention returns the same bits every time it is asked.
+
+    On sm_90, torch 2.12 gives cuDNN every masked SDPA call it can take, and
+    cuDNN's single-query path is not run-to-run reproducible there.  At the shape
+    below, 10-30 of 30 calls on identical inputs came back one ulp from the
+    first.  One ulp flips a greedy token on a logit tie, so Qwen2-Audio
+    transcribed the same audio differently from run to run.  Every SDPA call in
+    the package goes through ``oasr.functionals.attention.sdpa``, which keeps a
+    single-query call off cuDNN and leaves every other call with torch's
+    choice.
+    """
+
+    @staticmethod
+    def _spy(monkeypatch, raise_once: bool = False):
+        seen = []
+        real = F.scaled_dot_product_attention
+
+        def spy(*args, **kwargs):
+            seen.append(torch.backends.cuda.cudnn_sdp_enabled())
+            if raise_once and len(seen) == 1:
+                raise RuntimeError("an SDPA call that fails")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(F, "scaled_dot_product_attention", spy)
+        return seen
+
+    @pytest.mark.cuda
+    @pytest.mark.parametrize("caller", ["layer", "fmha_reference"])
+    def test_cudnn_is_off_for_a_single_query_and_only_then(self, cuda, monkeypatch, caller):
+        from oasr.functionals.attention import _sdpa_reference
+        from oasr.layers import Attention
+
+        before = torch.backends.cuda.cudnn_sdp_enabled()
+        torch.backends.cuda.enable_cudnn_sdp(True)
+        try:
+            seen = self._spy(monkeypatch)
+            k = torch.randn(2, 4, 16, 64, device=cuda, dtype=torch.float16)
+            lens = torch.tensor([16, 9], device=cuda, dtype=torch.int32)
+            attn = Attention(4, 64, backend="sdpa")
+            for t_q in (1, 4):
+                q = torch.randn(2, 4, t_q, 64, device=cuda, dtype=torch.float16)
+                if caller == "layer":
+                    attn(q, k, k, kv_lens=lens)
+                else:
+                    _sdpa_reference(q, k, k, 0.125, None, lens)
+            assert seen == [
+                False,
+                True,
+            ], "cuDNN must be off for the single-query call and untouched for the other"
+            assert torch.backends.cuda.cudnn_sdp_enabled(), "the flag was not restored"
+        finally:
+            torch.backends.cuda.enable_cudnn_sdp(before)
+
+    @pytest.mark.cuda
+    def test_the_flag_comes_back_as_it_was(self, cuda, monkeypatch):
+        """Restored when the call raises, and never turned *on* by the switch."""
+        from oasr.functionals.attention import sdpa
+
+        before = torch.backends.cuda.cudnn_sdp_enabled()
+        q = torch.randn(1, 2, 1, 64, device=cuda, dtype=torch.float16)
+        k = torch.randn(1, 2, 8, 64, device=cuda, dtype=torch.float16)
+        try:
+            torch.backends.cuda.enable_cudnn_sdp(True)
+            self._spy(monkeypatch, raise_once=True)
+            with pytest.raises(RuntimeError, match="an SDPA call that fails"):
+                sdpa(q, k, k)
+            assert torch.backends.cuda.cudnn_sdp_enabled()
+
+            torch.backends.cuda.enable_cudnn_sdp(False)
+            sdpa(q, k, k)
+            assert (
+                not torch.backends.cuda.cudnn_sdp_enabled()
+            ), "a caller that switched cuDNN off must find it off afterwards"
+        finally:
+            torch.backends.cuda.enable_cudnn_sdp(before)
+
+    @pytest.mark.cuda
+    def test_a_decode_step_returns_the_same_bits_every_time(self, cuda):
+        """The behaviour itself, on the SDPA fallback a decode step takes on sm_90.
+
+        ``backend="sdpa"`` pins the module there on every GPU, so this runs the
+        same path wherever it runs.  It fails on H100 without the fix.
+        """
+        from oasr.layers import Attention
+
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        B, H, D, T_kv = 64, 32, 128, 600
+        g = torch.Generator(device=cuda).manual_seed(7)
+        q = torch.randn(B, H, 1, D, device=cuda, dtype=dtype, generator=g)
+        k = torch.randn(B, H, T_kv, D, device=cuda, dtype=dtype, generator=g)
+        v = torch.randn(B, H, T_kv, D, device=cuda, dtype=dtype, generator=g)
+        lens = torch.randint(T_kv - 60, T_kv + 1, (B,), device=cuda, generator=g)
+        attn = Attention(H, D, backend="sdpa")
+        with torch.no_grad():
+            first = attn(q, k, v, kv_lens=lens).clone()
+            differ = 0
+            for i in range(30):
+                _other_gpu_work(cuda, i)
+                differ += not torch.equal(attn(q, k, v, kv_lens=lens), first)
+        assert differ == 0, f"{differ} of 30 identical decode calls returned different bits"
