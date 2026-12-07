@@ -117,6 +117,10 @@ class OfflineExecutor(Executor):
     #: "overlap is off" into an ``AttributeError`` on the paths they exercise.
     _decode_overlap: bool = False
     _inflight: Optional[_InflightDecode] = None
+    #: Requests aborted after their micro-batch was collated (staged or in
+    #: flight), keyed by identity: the batch runs as formed and their outputs
+    #: are withheld (:meth:`_drop_abandoned`).  Created on first use.
+    _abandoned: Optional[Dict[int, Request]] = None
 
     def __init__(
         self,
@@ -220,19 +224,77 @@ class OfflineExecutor(Executor):
         )
 
     def abort(self, request_id: str) -> None:
-        """Drop a request — from the waiting queue, or (for incremental
-        strategies) from the in-flight pending pool, releasing its decoder
-        state via ``free_session``.
+        """Drop a request wherever the executor holds it.
 
+        From the in-flight pending pool (incremental strategies), releasing its
+        decoder state via ``free_session``; from the prefetch pipeline
+        (:meth:`_abort_in_pipeline`); else from the scheduler's waiting queue.
         One-shot offline requests don't allocate a per-stream cache, so there
-        is nothing to free beyond the scheduler entry itself.
+        is nothing else to free.
         """
         req = self._pending.pop(request_id, None)
         if req is not None:
             self._op.strategy.free_session(req)
             req.state = RequestState.FINISHED
             return
+        if self._abort_in_pipeline(request_id):
+            return
         self._scheduler.abort_request(request_id)
+
+    def _abort_in_pipeline(self, request_id: str) -> bool:
+        """Abort a request the prefetch pipeline carries; ``False`` if it carries none.
+
+        The pipeline holds rows across ticks that have already left the
+        scheduler -- selected (``_queued``), collated (``_staged``) or decoding
+        (``_inflight``) -- so an abort that asked only the scheduler missed them,
+        and the cancelled request was forwarded, decoded and returned anyway.  A
+        row not yet collated is removed from its micro-batch, which then never
+        spends the GPU on it.  One already collated runs with its batch (its
+        features are part of a padded tensor), and its output is withheld.
+        """
+        for i, (chunk, order) in enumerate(self._queued):
+            for j, req in enumerate(chunk):
+                if req.request_id != request_id:
+                    continue
+                req.state = RequestState.FINISHED
+                rest = chunk[:j] + chunk[j + 1 :]
+                if rest:
+                    self._queued[i] = (rest, None if order is None else order[:j] + order[j + 1 :])
+                else:
+                    del self._queued[i]
+                return True
+        carried = []
+        if self._staged is not None:
+            carried.append(self._staged.chunk)
+        if self._inflight is not None:
+            carried.append(self._inflight.staged.chunk)
+        abandoned = self._abandoned if self._abandoned is not None else {}
+        for chunk in carried:
+            for req in chunk:
+                if req.request_id == request_id and id(req) not in abandoned:
+                    abandoned[id(req)] = req
+                    self._abandoned = abandoned
+                    return True
+        return False
+
+    def _drop_abandoned(self, outputs: List[RequestOutput]) -> List[RequestOutput]:
+        """Withhold this tick's outputs of requests aborted after their collate.
+
+        By identity, not request id: an id can be reused, and a new request
+        under an aborted one's id must still get its output.  A request's batch
+        is finalised (or rejected) and returned in one tick, so an abandoned
+        request whose ``output`` is set has it among *outputs*.
+        """
+        if not self._abandoned:
+            return outputs
+        withheld = set()
+        for key, req in list(self._abandoned.items()):
+            if req.output is not None:
+                withheld.add(id(req.output))
+                del self._abandoned[key]
+        if not withheld:
+            return outputs
+        return [out for out in outputs if id(out) not in withheld]
 
     def shutdown(self) -> None:
         """Release in-flight incremental decode state.
@@ -256,6 +318,7 @@ class OfflineExecutor(Executor):
         self._queued.clear()
         self._staged = None
         self._inflight = None
+        self._abandoned = None
 
     def step(self) -> List[RequestOutput]:
         """One engine tick, always bounded work.
@@ -569,7 +632,7 @@ class OfflineExecutor(Executor):
             # for up to 2 ms after a tick that returned nothing.
             last, self._inflight = self._inflight, None
             outputs.extend(self._collect_inflight(last))
-        return outputs
+        return self._drop_abandoned(outputs)
 
     def _run_staged(self, staged: _StagedBatch) -> List[RequestOutput]:
         """Forward + decode + finalise one staged micro-batch, staging the next
