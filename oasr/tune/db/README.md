@@ -2,7 +2,8 @@
 
 One JSON file per `(arch family, kernel family)`: `sm120/gemm.json`,
 `sm120/conv1d.json`, `sm120/scaled_mm.json` (the int8 W8A8 GEMM of quantized
-layers), `sm120/scaled_mm_fp8.json` (the fp8 e4m3 one), … Read by `oasr.tune.database`; the format, the tier rules and the
+layers), `sm120/scaled_mm_fp8.json` (the fp8 e4m3 one), `sm90/gemm.json` (the
+fp16/bf16 GEMM on H100), … Read by `oasr.tune.database`; the format, the tier rules and the
 validator policy are documented there. The user tier
 (`~/.cache/oasr/tune/v2/…`, written by tuning runs on the machine that measured
 them) wins over these files per signature.
@@ -12,6 +13,76 @@ new one with `oasr tune build` on the target card and review the diff with
 `oasr tune diff`; do not hand-edit timings.
 
 ## Provenance of the files here
+
+### `sm90/gemm.json` — Conformer widths on H100 (2026-12-06)
+
+The first sm_90 file (lane `sm90_wgmma`). Without it, H100 runs every fp16/bf16 GEMM
+the shape heuristic sends to the native lane on one fixed config (`default`:
+128×128×128, cluster 1×2, ping-pong), and the cost-model tier has no device model.
+
+It was built by `oasr tune build --family gemm` (protocol 3, cover partition, 29.8 s)
+on an otherwise idle H100 80GB HBM3 (132 SMs, `provenance.contended` false). Inputs
+were two bf16 censuses of the WeNet U2++ Conformer (`$CKPT_DIR`):
+- offline: LJSpeech-200 durations through the length-sorted batching replay,
+  `max_batch_size=64`;
+- streaming: chunk 16, widths 1–64.
+
+That gives seven signatures and 135 points. The entries are `dt=half`, so they serve
+fp16 and bf16 alike.
+
+What the file selects (looked up per region, against the untuned arm at each point):
+
+| Signature `(N, K)` | Regions | Against untuned |
+|---|---|---|
+| `(256, 256)` | `torch` to M = 12224, then `default` | 1.00–1.89× |
+| `(256, 2048)` | `torch` | 1.06–2.54× |
+| `(256, 4864)` | `torch` ≤ 724, `b64x64x64` ping-pong ≤ 2048, then `torch` | 1.19–3.96× |
+| `(512, 256)` | `torch` to M = 16384, then `b192x128x128` (cluster 1×2) | 1.05–1.88× |
+| `(768, 256)` | `torch` to M = 9152, then `b128x192x128` (cluster 1×2) | 1.03–1.85× |
+| swish FF `(2048, 256)` | `b128x64x64` / `b128x128x64` cooperative ≤ 1024, then `default` | 1.00–1.43× |
+| CTC head `(5008, 256)` | `b64x256x64` ping-pong ≤ 1024, then `default` | 0.95–1.08× |
+
+Over all 135 points, 108 are ≥ 1.05× faster than untuned, 12 are within 1.00–1.05×,
+and 15 are slower:
+- All 15 slower points are the CTC head's GEMM + log-softmax at M = 16–362, at
+  0.95–0.99× of the fused kernel.
+- The partition weights points by census traffic, and the declared streaming mix puts
+  most of its weight on widths 32–64. A separate small-M region did not buy back its
+  boundary.
+- A floor that never serves a config slower than the fallback at a measured point
+  would recover these.
+
+cuBLAS (`torch`) wins most of the small and middle M range. A 128-wide wgmma tile
+leaves most of the 132 SMs idle there, and at M = 128 the K-deep projections run 2.5×
+and 4.0× faster on cuBLAS.
+
+End to end, `OASR_TUNE_USER_DB=off` against the file, U2++ in bf16, ABBA ×2, n = 4 per
+arm:
+
+| Workload | Speed-up |
+|---|---|
+| Engine bench, streaming, 10 streams, chunk 8 / 16 / 32 | **1.074× / 1.158× / 1.154×** |
+| Engine bench, offline, batch 64 (host-bound) | 1.017× |
+| Accuracy harness, streaming, chunk 16, width 1 / 4 | **1.044× / 1.051×** |
+
+In streaming, every tuned run beat every untuned one. LJSpeech-200 transcripts are
+identical with and without the file (0/200 differ): WER 4.055 offline and 3.585
+streaming. `tests/kernels/tune` passes with the file shipped.
+
+Regenerate in one go:
+
+```bash
+set -a; source .env; set +a
+export CUDA_VISIBLE_DEVICES=0 OASR_TUNE_USER_DB=off
+WORK=$(mktemp -d)
+oasr tune census --ckpt-dir $CKPT_DIR --service-mode offline --max-batch-size 64 \
+    --dtype bfloat16 --manifest benchmarks/manifests/ljspeech_200.jsonl \
+    --audio-root $WAV_DIR --out $WORK/census_offline.json
+oasr tune census --ckpt-dir $CKPT_DIR --service-mode streaming --max-batch-size 64 \
+    --chunk-size 16 --dtype bfloat16 --out $WORK/census_streaming.json
+oasr tune build --census $WORK/census_offline.json --census $WORK/census_streaming.json \
+    --family gemm --out system --fresh --log $WORK/gemm_measurements.jsonl
+```
 
 ### `sm120/scaled_mm_fp8.json` — Conformer fp8 widths (2026-10-21)
 
