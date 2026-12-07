@@ -37,6 +37,7 @@ from oasr.jit.scaled_mm import (
     LANE_ID,
     NATIVE_LANE_ID,
     NativeScaledMmConfig,
+    ScaledGemvConfig,
     get_production_configs,
     scaled_mm_func_name,
     scaled_mm_quant_func_name,
@@ -60,7 +61,11 @@ class TestConfigSpace:
     @pytest.mark.parametrize("key", sorted(NATIVE_LANE_ID))
     def test_every_native_tile_is_buildable(self, key):
         sm, fmt = key
-        cfgs = get_production_configs(sm, fmt, NATIVE_LANE_ID[key])
+        cfgs = {
+            name: cfg
+            for name, cfg in get_production_configs(sm, fmt, NATIVE_LANE_ID[key]).items()
+            if not isinstance(cfg, ScaledGemvConfig)
+        }
         assert len(cfgs) == len(jsm._NATIVE_TILES[sm]), "a production tile failed the predicate"
         for name, cfg in cfgs.items():
             assert isinstance(cfg, NativeScaledMmConfig)
@@ -94,6 +99,25 @@ class TestConfigSpace:
             params = jsm.config_to_params(cfg)
             assert params["lane"] == NATIVE_LANE_ID[key]
             assert jsm.config_from_params(params) == cfg
+
+    @pytest.mark.parametrize("key", sorted(NATIVE_LANE_ID))
+    def test_only_the_measured_lane_builds_the_gemv(self, key):
+        """sm90 int8 carries the GEMV variants, under its own names; nothing else does."""
+        sm, fmt = key
+        gemv = [
+            cfg
+            for cfg in get_production_configs(sm, fmt, NATIVE_LANE_ID[key]).values()
+            if isinstance(cfg, ScaledGemvConfig)
+        ]
+        if sm not in jsm._NATIVE_GEMV_SM or fmt != "int8":
+            assert not gemv
+            return
+        assert len(gemv) == len(jsm._GEMV_PRODUCTION)
+        for cfg in gemv:
+            assert cfg.sm == sm and cfg.lane == NATIVE_LANE_ID[key]
+            assert cfg.compile_name.startswith(f"sm{sm}_gemv_")
+        mma = get_production_configs(sm, fmt, LANE_ID[fmt]).values()
+        assert all(c.sm == 0 for c in mma if isinstance(c, ScaledGemvConfig))
 
     def test_names_are_unique_across_lanes(self):
         names = [
@@ -159,9 +183,42 @@ class TestHeuristic:
                 assert built[cfg.compile_name] == cfg
                 assert cfg.block_m == 64 or 2 * m > cfg.block_m, (m, n, k, cfg.compile_name)
 
-    def test_a_decode_step_takes_the_smallest_tile(self):
-        cfg = jsm.heuristic_config(1, 256, 256, sm=90, num_sms=132, lane="sm90_int8_wgmma")
-        assert (cfg.block_m, cfg.block_n, cfg.schedule) == (64, 64, "pingpong")
+    @pytest.mark.parametrize("lane", ["sm90_fp8_wgmma", "sm100_int8_umma", "sm100_fp8_umma"])
+    def test_a_decode_step_takes_the_smallest_tile(self, lane):
+        sm = jsm._NATIVE_LANE_KEY[lane][0]
+        fmt = jsm.lane_format(lane)
+        cfg = jsm.heuristic_config(1, 256, 256, sm=sm, num_sms=132, fmt=fmt, lane=lane)
+        assert (cfg.block_m, cfg.block_n) == (64, 64)
+
+    @pytest.mark.parametrize(
+        "m, n, k, want",
+        [
+            (1, 256, 256, "sm90_gemv_r1_c4_w4"),
+            (1, 4096, 11008, "sm90_gemv_r1_c4_w4"),
+            # Two rows read the weight once: the single-row 8-warp variant the
+            # mma.sync bands take from K = 1024 lost to wgmma by 1.48x here.
+            (2, 5120, 1280, "sm90_gemv_r2_c4_w8"),
+            (2, 18944, 3584, "sm90_gemv_r2_c4_w8"),
+            (4, 512, 2048, "sm90_gemv_r1_c4_w8"),  # the mma.sync bands from M = 3
+            (4, 4096, 11008, "sm90_b64x64x128_c1x1_pp"),  # a wide layer fills the GPU
+            (17, 256, 256, "sm90_b64x64x128_c1x1_pp"),
+        ],
+    )
+    def test_small_m_on_hopper_int8_takes_the_gemv(self, m, n, k, want):
+        """Measured on an H100 (``_NATIVE_GEMV_SM``): wgmma's 64-row tile is padding there."""
+        cfg = jsm.heuristic_config(m, n, k, sm=90, num_sms=132, lane="sm90_int8_wgmma")
+        assert cfg.compile_name == want
+        assert get_production_configs(90, "int8", "sm90_int8_wgmma")[want] == cfg
+
+    def test_the_gemv_switch_turns_it_off(self, monkeypatch):
+        """``OASR_SCALED_MM_GEMV=0`` holds for the native lane too: the smallest tile."""
+        monkeypatch.setattr(jsm, "_GEMV_ENABLED", False)
+        jsm._select.cache_clear()
+        try:
+            cfg = jsm.heuristic_config(1, 256, 256, sm=90, num_sms=132, lane="sm90_int8_wgmma")
+            assert isinstance(cfg, NativeScaledMmConfig) and (cfg.block_m, cfg.block_n) == (64, 64)
+        finally:
+            jsm._select.cache_clear()
 
 
 class TestTuningEntries:
@@ -175,6 +232,10 @@ class TestTuningEntries:
         assert "belongs to lane" in jsm._unusable_reason("scaled_mm", mma, 90, "sm90_int8_wgmma")
         # The default lane on this (faked) Hopper is the native one.
         assert jsm._unusable_reason("scaled_mm", native, 90) is None
+        # A GEMV entry is its lane's too: the same kernel, another module.
+        gemv = get_production_configs(90, "int8", "sm90_int8_wgmma")["sm90_gemv_r1_c4_w4"]
+        assert jsm._unusable_reason("scaled_mm_quant", gemv, 90, "sm90_int8_wgmma") is None
+        assert "belongs to lane" in jsm._unusable_reason("scaled_mm", gemv, 90, LANE_ID["int8"])
 
 
 class TestBuild:

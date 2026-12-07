@@ -46,7 +46,9 @@ with its own config space, module and tuning entries:
 **Unmeasured:** the native production sets and their shape heuristic below are
 starting points chosen without Hopper or Blackwell hardware.  They are
 compile-checked, not tuned; a measured tuning entry (``oasr tune build``)
-overrides the heuristic per shape.
+overrides the heuristic per shape.  The exception is small M on sm90, measured on
+an H100: there the int8 lane also builds the GEMV variants and serves M <= 2 and
+the narrow small-M bands with them (:data:`_NATIVE_GEMV_SM`).
 """
 
 from __future__ import annotations
@@ -54,7 +56,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from . import env
@@ -236,7 +238,7 @@ class NativeScaledMmConfig:
 
 @dataclass(frozen=True)
 class ScaledGemvConfig:
-    """The int8 ``mma.sync`` lane's small-M variant (``include/oasr/scaled_mm/scaled_gemv.cuh``).
+    """An int8 lane's small-M variant (``include/oasr/scaled_mm/scaled_gemv.cuh``).
 
     ``rows`` x ``cols`` outputs per CTA, ``warps`` warps splitting K: the grid is
     ``N / cols`` CTAs however small M is, where a tiled kernel's output tiles
@@ -244,11 +246,18 @@ class ScaledGemvConfig:
     tiled epilogue's own functors, so it computes the tiled kernel's bits; it is
     one more production variant of the lane, picked by M (:func:`_select_int8`)
     or by a tuning entry.  int8 only: an fp8 accumulator's bits depend on order.
+
+    ``sm`` names the lane it is built into: ``0`` for the ``mma.sync`` lane, else
+    the SM family of a native int8 lane that carries it too
+    (:data:`_NATIVE_GEMV_SM`).  The kernel is the same either way -- CUDA cores,
+    no tensor-core generation -- but a lane's variants live in its own module
+    and its own tuning entries, under names no other lane exports.
     """
 
     rows: int
     cols: int
     warps: int
+    sm: int = 0
 
     #: Not a split of the tiled kernel's: no Stream-K variant, no fp8 one.
     stream_k = False
@@ -261,11 +270,12 @@ class ScaledGemvConfig:
 
     @property
     def lane(self) -> str:
-        return LANE_ID["int8"]
+        return NATIVE_LANE_ID[(self.sm, "int8")] if self.sm else LANE_ID["int8"]
 
     @property
     def compile_name(self) -> str:
-        return f"gemv_r{self.rows}_c{self.cols}_w{self.warps}"
+        prefix = f"sm{self.sm}_" if self.sm else ""
+        return f"{prefix}gemv_r{self.rows}_c{self.cols}_w{self.warps}"
 
     # The shape the heuristic's CTA arithmetic reads (``_ctas``).
     @property
@@ -423,6 +433,35 @@ def _gemv_pick(m: int, n: int, k: int, num_sms: int) -> Optional[ScaledGemvConfi
             return _GEMV_R4_WIDE
         return _GEMV_R2 if k >= 1024 else _GEMV_R1
     return _GEMV_R4
+
+
+#: The native int8 lanes that also build the GEMV variants (with ``sm`` set) and
+#: serve small M with them.  wgmma's smallest tile is 64 rows, so at a decode step
+#: or a one-utterance chunk it computes mostly padding, and the warp-specialized
+#: TMA kernel has a fixed cost of ~3.6 us where the GEMV takes ~2.  Measured on an
+#: H100 SXM (2026-12-05; graph-captured, the weight cold in L2; 18 Conformer,
+#: Whisper and Qwen2-7B layer shapes, M = 1..16), :func:`_native_gemv_pick`
+#: against the 64-row ping-pong tile the native heuristic takes there: 0.56x its
+#: time at M = 1 (worst 0.85x), 0.62x at M = 2 (worst 0.87x), and 0.53-0.63x
+#: where the bands take it at M = 3..16 (worst 0.68x) -- e.g. a 4096 x 11008
+#: projection at M = 1 in 17 us instead of 27.  Every variant computes the native
+#: kernel's bits.  sm100 is not measured: it keeps its native tiles at every M.
+_NATIVE_GEMV_SM = frozenset({90})
+
+
+def _native_gemv_pick(m: int, n: int, k: int, num_sms: int) -> Optional[ScaledGemvConfig]:
+    """The GEMV variant a native int8 lane serves ``[m, k] @ [n, k]ᵀ`` with, or ``None``.
+
+    :func:`_gemv_pick`'s bands, refit at M <= 2 on the H100: its 8-warp single-row
+    variant (``_GEMV_R1_DEEP``, taken from K = 1024) lost to wgmma by up to 1.48x
+    on a wide layer (N >= 5120) at M = 2, where each row's CTAs read the weight
+    again.  One row takes the 4-warp ``_GEMV_R1``, two take ``_GEMV_R2``, which
+    reads the weight once for both; neither lost on any shape.
+    """
+    pick = _gemv_pick(m, n, k, num_sms)
+    if pick is None or m > 2:
+        return pick
+    return _GEMV_R1 if m == 1 else _GEMV_R2
 
 
 #: The Stream-K variants.  Exact (the partials are int32), so a Stream-K choice
@@ -627,7 +666,10 @@ def _production_configs(sm: int, fmt: str, lane: str) -> Tuple[AnyScaledMmConfig
             NativeScaledMmConfig(sm, bm, bn, cm, cn, schedule, fp8=fmt == "fp8")
             for bm, bn, cm, cn, schedule in _NATIVE_TILES[sm]
         )
-        return tuple(cfg for cfg in native if _native_buildable(cfg))
+        gemv: Tuple[ScaledGemvConfig, ...] = ()
+        if fmt == "int8" and sm in _NATIVE_GEMV_SM:
+            gemv = tuple(replace(cfg, sm=sm) for cfg in _GEMV_PRODUCTION)
+        return tuple(cfg for cfg in native if _native_buildable(cfg)) + gemv
     space: Tuple[Union[ScaledMmConfig, ScaledGemvConfig], ...] = (
         _FP8_PRODUCTION if fmt == "fp8" else _PRODUCTION + _GEMV_PRODUCTION + _STREAMK_PRODUCTION
     )
@@ -710,8 +752,11 @@ def _select_native(
     launches half a wave (the fp8 ``mma.sync`` rule; a 2-SM tile occupies two
     SMs); else the smallest.  A measured tuning entry overrides it per shape; the
     int8 ``mma.sync`` ladder above is the model of what a fitted rule looks like.
+    Only tensor-core tiles: a GEMV variant the lane also builds is
+    :func:`_native_gemv_pick`'s to choose.
     """
-    by_size = sorted(built.values(), key=lambda c: (c.block_m * c.block_n, c.block_m), reverse=True)
+    tiles = [c for c in built.values() if isinstance(c, NativeScaledMmConfig)]
+    by_size = sorted(tiles, key=lambda c: (c.block_m * c.block_n, c.block_m), reverse=True)
     for cfg in by_size:
         if cfg.block_m > 64 and 2 * m <= cfg.block_m:
             continue
@@ -727,6 +772,10 @@ def _select(
     lane = _resolve_lane(sm, fmt, lane)
     built = get_production_configs(sm, fmt, lane)
     if is_native_lane_id(lane):
+        if fmt == "int8" and sm in _NATIVE_GEMV_SM:
+            gemv = _native_gemv_pick(m, n, k, num_sms)
+            if gemv is not None:
+                return built[replace(gemv, sm=sm).compile_name]
         return _select_native(m, n, num_sms, built)
     if fmt == "int8":
         return _select_int8(m, n, k, num_sms, built)
@@ -794,7 +843,8 @@ def select_config(
     tile that fills enough of the GPU for its K, within 1 % of the best of 25
     tiles on five architectures' shapes); for fp8 the largest data-parallel tile
     that still launches at least half a wave of CTAs, else the smallest; for a
-    native lane :func:`_select_native`.  *lane* defaults to :func:`default_lane`;
+    native lane :func:`_select_native`, after the small-M GEMV where the lane
+    builds one (:func:`_native_gemv_pick`).  *lane* defaults to :func:`default_lane`;
     an entry naming another lane's config is warned about once and skipped.
 
     A function of shape, device and the tuning-DB snapshot alone — never of
@@ -925,12 +975,15 @@ def config_from_params(params: Dict[str, object]) -> AnyScaledMmConfig:
     lanes = {lane: fmt for fmt, lane in LANE_ID.items()}
     lane = params.get("lane")
     if params.get("kind") == "gemv":
-        if lane != LANE_ID["int8"]:
-            raise ValueError(f"a gemv config belongs to the {LANE_ID['int8']} lane: {params}")
+        gemv_lanes = {LANE_ID["int8"]: 0}
+        gemv_lanes.update({NATIVE_LANE_ID[(sm, "int8")]: sm for sm in sorted(_NATIVE_GEMV_SM)})
+        if lane not in gemv_lanes:
+            raise ValueError(f"a gemv config belongs to one of {sorted(gemv_lanes)}: {params}")
         return ScaledGemvConfig(
             rows=int(params["rows"]),  # type: ignore[call-overload]
             cols=int(params["cols"]),  # type: ignore[call-overload]
             warps=int(params["warps"]),  # type: ignore[call-overload]
+            sm=gemv_lanes[str(lane)],
         )
     if params.get("kind") == "cutlass" and lane in _NATIVE_LANE_KEY:
         sm, fmt = _NATIVE_LANE_KEY[str(lane)]
@@ -1292,7 +1345,7 @@ def _render_variants(configs: Dict[str, AnyScaledMmConfig]) -> List:
 def _render_gemv_variant(cfg: ScaledGemvConfig, sm: int) -> GeneratedSource:
     from .templates import render_template
 
-    variant = f"scaled_mm_sm{sm}_{cfg.compile_name}"
+    variant = f"scaled_mm_{cfg.compile_name}" if cfg.sm else f"scaled_mm_sm{sm}_{cfg.compile_name}"
     rendered = render_template(
         "scaled_gemv_template.cu.jinja",
         op_name=variant,
