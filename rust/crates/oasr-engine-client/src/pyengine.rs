@@ -23,6 +23,16 @@ use thiserror::Error;
 use crate::engine_metrics::{EngineLabels, EngineSnapshot};
 use crate::payload_copy::{CopyInFlight, DstPtr, PayloadCopy, RELEASE_GIL_MIN_BYTES};
 
+/// Why the engine refused one spec of a bulk admission.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdmitRejection {
+    pub message: String,
+    /// `InvalidCmd` when the request was at fault (a bad option, a rate or a
+    /// length the frontend cannot take); `Internal` when the engine failed
+    /// admitting it (`"kind": "internal"` from `add_requests_batch_checked`).
+    pub code: ErrorCode,
+}
+
 /// One unit of admission for [`PyEngine::add_requests_batch_locked`].
 ///
 /// Owns its audio buffer (when present) so the dispatcher can drain
@@ -252,7 +262,7 @@ impl PyEngine {
         py: Python<'py>,
         bound: &Bound<'py, PyAny>,
         specs: &[AdmitSpec],
-    ) -> Result<Vec<Option<String>>, PyEngineError> {
+    ) -> Result<Vec<Option<AdmitRejection>>, PyEngineError> {
         if specs.is_empty() {
             return Ok(Vec::new());
         }
@@ -330,15 +340,26 @@ impl PyEngine {
         }
         let out = bound.call_method1("add_requests_batch_checked", (list,))?;
         let rows: Vec<Bound<'py, PyAny>> = out.extract()?;
-        let mut errors: Vec<Option<String>> = Vec::with_capacity(specs.len());
+        let mut errors: Vec<Option<AdmitRejection>> = Vec::with_capacity(specs.len());
         for row in rows.iter() {
-            // `{"request_id": str}` on success, `{..., "error": str}` on rejection.
-            let err = row
-                .get_item("error")
-                .ok()
-                .and_then(|v| v.extract::<Option<String>>().ok())
-                .flatten();
-            errors.push(err);
+            // `{"request_id": str}` on success, `{..., "error": str}` on rejection,
+            // with `"kind": "internal"` when the engine rather than the request
+            // was at fault.
+            let field = |key: &str| {
+                row.get_item(key)
+                    .ok()
+                    .and_then(|v| v.extract::<Option<String>>().ok())
+                    .flatten()
+            };
+            let internal = field("kind").as_deref() == Some("internal");
+            errors.push(field("error").map(|message| AdmitRejection {
+                message,
+                code: if internal {
+                    ErrorCode::Internal
+                } else {
+                    ErrorCode::InvalidCmd
+                },
+            }));
         }
         // Defensive: a length mismatch would misattribute errors, so treat it as
         // batch-wide rather than guessing which spec each row belongs to.

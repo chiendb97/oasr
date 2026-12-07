@@ -76,6 +76,26 @@ def _tensor_bytes(obj) -> int:
     return 0
 
 
+#: Admission exceptions that describe the *request*: a malformed spec, an option
+#: the decode family rejects, a rate or a length the frontend cannot take, a
+#: mode this checkpoint cannot serve.  Anything else raised while admitting -- a
+#: CUDA error, an exhausted pool, an assertion -- is the engine's, and is
+#: reported as such (``"kind": "internal"``): the serving front-ends turn the
+#: first into 400 / INVALID_ARGUMENT and the second into 500 / INTERNAL, so a
+#: client does not give up on a request the engine failed, and an engine fault
+#: is not filed under client errors where no alert looks for it.
+_REQUEST_ERRORS = (ValueError, TypeError, KeyError, NotImplementedError)
+
+
+def _admission_rejection(request_id: Optional[str], exc: BaseException) -> Dict:
+    """The per-spec result row for an admission that raised."""
+    row = {"request_id": request_id or "", "error": f"{type(exc).__name__}: {exc}"}
+    if not isinstance(exc, _REQUEST_ERRORS):
+        row["kind"] = "internal"
+        logger.error("admitting request %r failed inside the engine", request_id, exc_info=exc)
+    return row
+
+
 class ASREngine:
     """Single-mode ASR inference engine.
 
@@ -1586,16 +1606,18 @@ class ASREngine:
         for res in results:
             err = res.get("error")
             if err:
-                raise ValueError(err)
+                raise (RuntimeError if res.get("kind") == "internal" else ValueError)(err)
         return [str(res["request_id"]) for res in results]
 
     def add_requests_batch_checked(self, specs: List[Dict]) -> List[Dict]:
         """:meth:`add_requests_batch` with per-spec outcomes instead of a raise.
 
         Returns one dict per spec, in order: ``{"request_id": str}`` on success,
-        ``{"request_id": str, "error": str}`` when that spec was rejected. A
-        rejected spec is never admitted and never enters the scheduler; every
-        other spec in the batch is admitted normally.
+        ``{"request_id": str, "error": str}`` when that spec was rejected, plus
+        ``"kind": "internal"`` when the engine, not the request, was at fault
+        (see ``_REQUEST_ERRORS``). A rejected spec is never admitted and never
+        enters the scheduler; every other spec in the batch is admitted
+        normally.
 
         This is the entry point the PyO3 dispatcher uses. Bulk admission
         coalesces up to ``admit_threshold`` envelopes into one call, so a
@@ -1659,7 +1681,7 @@ class ASREngine:
             if fanned is None:
                 self._executor.admit(req)
         except Exception as exc:
-            return {"request_id": rid or "", "error": f"{type(exc).__name__}: {exc}"}
+            return _admission_rejection(rid, exc)
         return {"request_id": req.request_id}
 
     # ------------------------------------------------------------------
@@ -1702,7 +1724,7 @@ class ASREngine:
                     # Raise here, not on the prep thread, where it would only be logged.
                     self._input_processor.check_audio_duration(req.audio)
             except Exception as exc:
-                results.append({"request_id": rid or "", "error": f"{type(exc).__name__}: {exc}"})
+                results.append(_admission_rejection(rid, exc))
                 continue
             if fanned is None:
                 reqs.append(req)

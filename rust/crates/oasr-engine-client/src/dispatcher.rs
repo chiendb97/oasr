@@ -34,7 +34,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::engine_metrics::{replay, EngineLabels, TickHandles, DRAIN_INTERVAL};
-use crate::pyengine::{engine_error_event, AdmitSpec, PyEngine};
+use crate::pyengine::{engine_error_event, AdmitRejection, AdmitSpec, PyEngine};
 use crate::router::RouterActor;
 
 /// Maximum time the dispatcher blocks waiting for a command on an idle tick.
@@ -1065,8 +1065,15 @@ fn flush_admit_batch_locked<'py>(
             rewrite_rejected_admits(admit_batch, shared, out_events, &per_spec);
         }
         Err(e) => {
-            let msg = format!("{e}");
-            let all: Vec<Option<String>> = vec![Some(msg); admit_batch.len()];
+            // The call itself failed, so no spec was judged: that is the
+            // engine's fault, never the requests'.
+            let all = vec![
+                Some(AdmitRejection {
+                    message: format!("{e}"),
+                    code: ErrorCode::Internal,
+                });
+                admit_batch.len()
+            ];
             rewrite_rejected_admits(admit_batch, shared, out_events, &all);
         }
     }
@@ -1080,22 +1087,23 @@ fn rewrite_rejected_admits(
     admit_batch: &mut Vec<AdmitSpec>,
     shared: &DispatcherShared,
     out_events: &mut Vec<Event>,
-    errors: &[Option<String>],
+    errors: &[Option<AdmitRejection>],
 ) {
     let n = admit_batch.len();
     let mut n_rejected = 0usize;
     for (i, spec) in admit_batch.drain(..).enumerate() {
-        let Some(msg) = errors.get(i).and_then(|e| e.as_deref()) else {
+        let Some(rejection) = errors.get(i).and_then(Option::as_ref) else {
             continue; // admitted; its Accepted event stands
         };
         n_rejected += 1;
         let rid = spec.request_id();
-        // InvalidCmd maps to INVALID_ARGUMENT / 400 on both front-ends — a
-        // rejected option is a client error, not an engine fault.
+        // InvalidCmd maps to INVALID_ARGUMENT / 400 on both front-ends -- a
+        // rejected option is a client error; Internal to 500 / INTERNAL -- the
+        // engine failed to admit a request it had no reason to refuse.
         let ev = Event::Error {
             request_id: rid.to_owned(),
-            code: ErrorCode::InvalidCmd,
-            message: msg.to_owned(),
+            code: rejection.code,
+            message: rejection.message.clone(),
         };
         match out_events
             .iter()
@@ -1384,6 +1392,55 @@ mod tests {
                 ("c".into(), Some(false), vec![6; 4]),
             ]
         );
+    }
+
+    fn streaming_spec(rid: &str) -> AdmitSpec {
+        AdmitSpec::Streaming {
+            rid: rid.into(),
+            sample_rate: 16_000,
+            priority: 0,
+            decoding: None,
+        }
+    }
+
+    /// Each refusal keeps the code the engine gave it: a bad option is the
+    /// client's (400), a fault while admitting is the engine's (500).
+    #[test]
+    fn a_refusal_keeps_whose_fault_it_was() {
+        let shared = DispatcherShared::new("t".into(), None);
+        let mut batch = vec![
+            streaming_spec("bad"),
+            streaming_spec("fault"),
+            streaming_spec("ok"),
+        ];
+        let mut events: Vec<Event> = ["bad", "fault", "ok"]
+            .iter()
+            .map(|rid| Event::Accepted {
+                request_id: (*rid).into(),
+            })
+            .collect();
+        let errors = vec![
+            Some(AdmitRejection {
+                message: "ValueError: top_p".into(),
+                code: ErrorCode::InvalidCmd,
+            }),
+            Some(AdmitRejection {
+                message: "RuntimeError: CUDA error".into(),
+                code: ErrorCode::Internal,
+            }),
+            None,
+        ];
+        rewrite_rejected_admits(&mut batch, &shared, &mut events, &errors);
+        assert!(batch.is_empty());
+        assert!(matches!(
+            &events[0],
+            Event::Error { request_id, code: ErrorCode::InvalidCmd, .. } if request_id == "bad"
+        ));
+        assert!(matches!(
+            &events[1],
+            Event::Error { request_id, code: ErrorCode::Internal, .. } if request_id == "fault"
+        ));
+        assert!(matches!(&events[2], Event::Accepted { request_id } if request_id == "ok"));
     }
 
     /// A refusal is terminal but was never counted in.  Taking one off a low
