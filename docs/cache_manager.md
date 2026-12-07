@@ -99,7 +99,14 @@ Derived properties of interest:
 - `cnn_cache_frames → kernel_size - 1` — left-context frames stored by the
   causal depthwise conv per layer.
 - `max_logical_blocks → ceil(chunk_size * num_left_chunks / block_size_frames)`
-  or `None` when history is unlimited.
+  or `None` when history is unlimited.  The cap counts the chunk being
+  forwarded: eviction runs before its page is allocated, so a forward attends to
+  `max_logical_blocks - 1` pages of history plus its own.  That is why
+  `EngineConfig.streaming_cache_geometry` builds this config with
+  `num_left_chunks + 1` (the engine knob counts *past* chunks) and pages by
+  `min(block_size_frames, chunk_size)` -- one page per chunk, since a wider
+  page is half-written when the next is allocated and eviction would then
+  retain pages nothing wrote.
 - `blocks_per_stream` — how many logical blocks one stream may hold before it is
   **at capacity**: `max_logical_blocks` when eviction is on, else
   `min(max_blocks_per_seq, max_num_blocks // max_batch_size)`.
