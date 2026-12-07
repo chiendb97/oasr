@@ -644,6 +644,12 @@ fn dispatch_loop(
                                         message: format!("engine.step extract error: {e}"),
                                     });
                                 }
+                                // To its clients this tick failed exactly as a
+                                // failed step does, so it counts toward the
+                                // wedged-engine streak.  An engine whose outputs
+                                // can never be read otherwise stays "ready" while
+                                // failing every request it is sent.
+                                step_failed = true;
                             }
                         }
                         t_extract = extract_t0.elapsed();
