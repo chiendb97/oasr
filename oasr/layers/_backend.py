@@ -113,10 +113,11 @@ KERNEL_GAPS: Dict[str, KernelGap] = {
             id="fmha-arch",
             what=(
                 "fused attention on an SM no attention lane is built for: the "
-                "CuTeDSL kernel covers sm_80 / sm_86 / sm_89 / sm_120 and the "
-                "C++ CuTe kernel those plus Hopper (sm_90), so data-center "
-                "Blackwell (sm_100) runs every masked attention call -- padding, "
-                "windows, biases -- on SDPA, the mask materialized"
+                "CuTeDSL and C++ CuTe kernels both cover sm_80 / sm_86 / sm_89 / "
+                "sm_90 / sm_120 (each with a warp-specialized TMA + wgmma kernel "
+                "on Hopper), so data-center Blackwell (sm_100) runs every masked "
+                "attention call -- padding, windows, biases -- on SDPA, the mask "
+                "materialized"
             ),
             fix=(
                 "kernel: a Blackwell attention lane (TMA with tcgen05), or the C++ "

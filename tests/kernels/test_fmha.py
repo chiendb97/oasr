@@ -637,7 +637,7 @@ class TestRingDepthFitsSmem:
     #: Every arch ``pick_arch_cls`` serves.  sm_86 / sm_89 were absent here
     #: while the class they resolved to claimed sm_80's budget, which is
     #: precisely why the over-budget ring was never seen.
-    ARCH_STRS = ["sm_80", "sm_86", "sm_89", "sm_120"]
+    ARCH_STRS = ["sm_80", "sm_86", "sm_89", "sm_90", "sm_120"]
 
     @pytest.mark.parametrize("arch_str", ARCH_STRS)
     @pytest.mark.parametrize("head_dim", [32, 64, 128, 256])
@@ -1418,6 +1418,47 @@ def test_offline_path_matches_sdpa(attn, device, B, T):
 
     assert cache is None
     torch.testing.assert_close(out_new, out_ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("T", [7, 13, 16])
+def test_offline_bias_rows_are_whole_vectors(attn, device, dtype, T, monkeypatch):
+    """The offline rel-pos bias is built 8 columns at a time, which changes nothing.
+
+    An odd row width starts every other row on an odd 2-byte boundary, and the
+    fused kernels then read the bias element by element (3.2x slower at
+    T = 249 on H100); 16-byte rows also let the Hopper lane load it by TMA.
+    The padded columns lie past every key, so the output must match the
+    reference exactly as before -- with a padded utterance in the batch, whose
+    key mask is padded along with the bias.
+    """
+    if dtype is not torch.float32 and device.type != "cuda":
+        pytest.skip("half precision runs the fused kernels on CUDA only")
+    import oasr.functionals.attention as fa
+
+    seen = {}
+    real = fa.fmha
+
+    def spy(*args, **kwargs):
+        seen["bias"] = kwargs["attn_bias"]
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(fa, "fmha", spy)
+    module = attn.to(dtype)
+    B = 2
+    x = torch.randn(B, T, N_FEAT, device=device, dtype=dtype)
+    pos_emb = torch.randn(B, T, N_FEAT, device=device, dtype=dtype)
+    mask = torch.zeros(B, 1, T, device=device, dtype=dtype)
+    mask[1, :, T - 3 :] = -1e4
+
+    with torch.no_grad():
+        out, _ = module(x, mask, pos_emb, cache=None)
+        ref = _ref_offline(module, x, mask, pos_emb)
+
+    width = seen["bias"].size(-1)
+    assert width >= T and width % 8 == 0
+    tol = 1e-4 if dtype is torch.float32 else 2e-2
+    torch.testing.assert_close(out.float(), ref.float(), rtol=tol, atol=tol)
 
 
 def test_paged_path_matches_sdpa(attn, device):

@@ -73,11 +73,24 @@ class TestSplitRule:
 # =============================================================================
 
 
-def _requires_decode():
+def _requires_decode(monkeypatch):
+    """Skip where the decode kernel is not routed to; keep the Hopper lane off where it is.
+
+    On sm_90 the Hopper lane takes every single-query step it can address
+    (``test_fmha_sm90.py::TestSingleQuerySteps``) and the decode kernel the
+    rest, so this file reaches the kernel there with ``OASR_FMHA_SM90=0``.
+    """
+    from oasr.jit.fmha import sm90_lane_enabled
+
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
     if device_sm() not in jf.DECODE_KERNEL_SM:
         pytest.skip(f"the decode kernel is not routed to on sm_{device_sm()}")
+    monkeypatch.setenv("OASR_FMHA_SM90", "0")
+    sm90_lane_enabled.cache_clear()
+    yield
+    monkeypatch.delenv("OASR_FMHA_SM90")
+    sm90_lane_enabled.cache_clear()
 
 
 def _step(B, H, T, D, *, H_kv=None, dtype=torch.float16, page=0, left_pad=False, seed=0):
@@ -140,8 +153,8 @@ def _ref(ops, ref_kv):
 
 class TestParity:
     @pytest.fixture(autouse=True)
-    def _gate(self):
-        _requires_decode()
+    def _gate(self, monkeypatch):
+        yield from _requires_decode(monkeypatch)
 
     @pytest.mark.parametrize("splits", [0, 1, 3, 8])
     @pytest.mark.parametrize("page", [0, 16, 32])
@@ -189,7 +202,8 @@ class TestRouting:
 
     @pytest.fixture(autouse=True)
     def _gate(self, monkeypatch):
-        _requires_decode()
+        gate = _requires_decode(monkeypatch)
+        next(gate)
         self.calls = 0
         real = jf.get_fmha_decode_fn
 
@@ -198,6 +212,8 @@ class TestRouting:
             return real(**kw)
 
         monkeypatch.setattr(jf, "get_fmha_decode_fn", spy)
+        yield
+        next(gate, None)
 
     def test_a_decode_step_takes_it(self):
         ops, _ = _step(2, 6, 512, 64, page=16)
@@ -243,8 +259,8 @@ class TestRouting:
 
 class TestGraphs:
     @pytest.fixture(autouse=True)
-    def _gate(self):
-        _requires_decode()
+    def _gate(self, monkeypatch):
+        yield from _requires_decode(monkeypatch)
 
     @pytest.mark.parametrize("splits", [1, 6])
     def test_replay_recomputes_and_equals_eager(self, splits):

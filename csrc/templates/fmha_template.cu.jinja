@@ -6,8 +6,17 @@
 // and shared-memory size are *derived* from these by `fmhaResolveTile`, not
 // passed in, so there is nothing here for the Python side to get out of step
 // with -- see `include/oasr/attention/cutlass_fmha_configs.h`.
+{% if hopper_ws %}
+//
+// Hopper lane (sm_90a): TMA + wgmma, warp-specialised, persistent -- see
+// `include/oasr/attention/fmha_launch_template_sm90.h`.  No varlen entry: packed
+// input stays on the Ampere-class collective.
+
+#include <oasr/attention/fmha_launch_template_sm90.h>
+{% else %}
 
 #include <oasr/attention/fmha_launch_template.h>
+{% endif %}
 
 #include "fmha_launcher.h"
 #include "tvm_ffi_utils.h"
@@ -18,7 +27,7 @@ using namespace oasr::attention::launcher;
 namespace {
 
 using Element = {{ cutlass_dtype }};
-constexpr int kSm = {{ sm_version }};
+[[maybe_unused]] constexpr int kSm = {{ sm_version }};
 constexpr int kHeadDim = {{ head_dim }};
 //! What `q`, `k`, `v`, the output and a bias must be, and the 128-bit vector
 //! width in elements that the loads and stores move them in.
@@ -138,15 +147,26 @@ void {{ func_name }}(TensorView output, TensorView q, TensorView k, TensorView v
     args.window_size_right = int(window_right);
 
     auto params = to_underlying_arguments(args);
+{% if hopper_ws %}
+    cudaError_t status =
+        run_fmha_sm90<kHeadDim, Element, kIsCausal, kIsLocal, kHasBias, kPagedKV, false
+                      {%- if sm90_tile %}, {{ sm90_tile | join(', ') }}{% endif %}>(params, stream);
+    // Not addressable by TMA (alignment, page size): the router checks the
+    // same facts first, so reaching this is a caller of the module itself.
+    TVM_FFI_ICHECK(status != cudaErrorNotSupported)
+        << "{{ func_name }}: the Hopper lane needs 16-byte aligned bases and strides "
+        << "and pages of a multiple of 16 rows";
+{% else %}
     cudaError_t status =
         run_fmha<kSm, kHeadDim, kHeadDim, Element, kIsCausal, kIsLocal, kHasBias,
                      kPagedKV>(params, stream);
+{% endif %}
     TVM_FFI_ICHECK(status == cudaSuccess)
         << "{{ func_name }} failed: " << cudaGetErrorString(status);
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC({{ func_name }}, {{ func_name }});
-{% if not paged_kv %}
+{% if not paged_kv and not hopper_ws %}
 
 /*! \brief Variable-length (sequence-packed) fused attention.
  *

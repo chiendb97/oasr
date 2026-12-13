@@ -1,0 +1,4015 @@
+{
+ "schema": 2,
+ "family": "fmha",
+ "arch": {
+  "family": 90,
+  "lane": "attention"
+ },
+ "validators": {
+  "hard": {
+   "schema": 2,
+   "family": "fmha",
+   "arch_family": 90,
+   "lane": "attention"
+  },
+  "soft": {
+   "nvcc": "13.0.88",
+   "cutlass": "95e7c73a46ba3b4c",
+   "sku": {
+    "name": "NVIDIA H100 80GB HBM3",
+    "sms": 132,
+    "l2": 52428800
+   },
+   "impl_hash": "24921d56cd4c3523",
+   "runners": {
+    "sdpa": {
+     "torch": "2.12.1+cu130",
+     "cudnn": 92000
+    },
+    "cudnn": {
+     "torch": "2.12.1+cu130",
+     "cudnn": 92000
+    },
+    "fa3": {
+     "flash_attn_3": "3.0.1"
+    },
+    "flashinfer": {
+     "flashinfer": "0.7.6.post1"
+    }
+   }
+  }
+ },
+ "provenance": {
+  "created": "2026-12-10T11:33:43+00:00",
+  "tool": "oasr tune build",
+  "bench_protocol": 3,
+  "census": {
+   "censuses": [
+    {
+     "path": "u2pp_offline.json",
+     "family": "fmha",
+     "service_mode": "offline",
+     "max_batch_size": 64,
+     "traffic": "manifest:benchmarks/manifests/ljspeech_200.jsonl",
+     "utterances": 200,
+     "signatures": 2,
+     "q_classes": [
+      "L"
+     ],
+     "batch_buckets": [
+      8,
+      64
+     ],
+     "model_name": "20210610_u2pp_conformer_exp_librispeech"
+    },
+    {
+     "path": "u2pp_streaming.json",
+     "family": "fmha",
+     "service_mode": "streaming",
+     "max_batch_size": 64,
+     "traffic": "manifest:benchmarks/manifests/ljspeech_200.jsonl",
+     "streaming_levels": {
+      "1": 0.333333,
+      "16": 0.333333,
+      "64": 0.333333
+     },
+     "utterances": 200,
+     "signatures": 6,
+     "q_classes": [
+      "16"
+     ],
+     "batch_buckets": [
+      1,
+      4,
+      8,
+      16,
+      32,
+      64
+     ],
+     "model_name": "20210610_u2pp_conformer_exp_librispeech"
+    },
+    {
+     "path": "whisper_offline_b16.json",
+     "family": "fmha",
+     "service_mode": "offline",
+     "max_batch_size": 16,
+     "traffic": "manifest:benchmarks/manifests/ljspeech_200.jsonl",
+     "utterances": 200,
+     "signatures": 8,
+     "q_classes": [
+      "1",
+      "16"
+     ],
+     "batch_buckets": [
+      1,
+      2,
+      4,
+      8,
+      16
+     ],
+     "model_name": "whisper-tiny"
+    },
+    {
+     "path": "whisper_offline_b64.json",
+     "family": "fmha",
+     "service_mode": "offline",
+     "max_batch_size": 64,
+     "traffic": "manifest:benchmarks/manifests/ljspeech_200.jsonl",
+     "utterances": 200,
+     "signatures": 10,
+     "q_classes": [
+      "1",
+      "16"
+     ],
+     "batch_buckets": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      64
+     ],
+     "model_name": "whisper-tiny"
+    },
+    {
+     "path": "paraformer_offline.json",
+     "family": "fmha",
+     "service_mode": "offline",
+     "max_batch_size": 64,
+     "traffic": "manifest:benchmarks/manifests/ljspeech_200.jsonl",
+     "utterances": 200,
+     "signatures": 4,
+     "q_classes": [
+      "64",
+      "L"
+     ],
+     "batch_buckets": [
+      8,
+      64
+     ],
+     "model_name": "paraformer-zh"
+    },
+    {
+     "path": "nemotron_streaming.json",
+     "family": "fmha",
+     "service_mode": "streaming",
+     "max_batch_size": 64,
+     "traffic": "manifest:benchmarks/manifests/ljspeech_200.jsonl",
+     "streaming_levels": {
+      "1": 0.333333,
+      "16": 0.333333,
+      "64": 0.333333
+     },
+     "utterances": 200,
+     "signatures": 6,
+     "q_classes": [
+      "16"
+     ],
+     "batch_buckets": [
+      1,
+      4,
+      8,
+      16,
+      32,
+      64
+     ],
+     "model_name": "nemotron-3.5-asr-streaming-0.6b"
+    },
+    {
+     "path": "qwen2_audio_b16.json",
+     "family": "fmha",
+     "service_mode": "offline",
+     "max_batch_size": 16,
+     "traffic": "manifest:benchmarks/manifests/ljspeech_200.jsonl",
+     "utterances": 200,
+     "signatures": 11,
+     "q_classes": [
+      "1",
+      "L"
+     ],
+     "batch_buckets": [
+      1,
+      2,
+      4,
+      8,
+      16
+     ],
+     "model_name": "qwen2-audio-7b-instruct"
+    },
+    {
+     "path": "qwen2_audio_b32.json",
+     "family": "fmha",
+     "service_mode": "offline",
+     "max_batch_size": 32,
+     "traffic": "manifest:benchmarks/manifests/ljspeech_200.jsonl",
+     "utterances": 200,
+     "signatures": 12,
+     "q_classes": [
+      "1",
+      "L"
+     ],
+     "batch_buckets": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32
+     ],
+     "model_name": "qwen2-audio-7b-instruct"
+    }
+   ]
+  },
+  "contended": false,
+  "elapsed_s": 18.4,
+  "fallback": "auto: OASR_ATTN_BACKEND=auto routing (CuTeDSL 64x64x128 where built, else the C++ lane -- on sm_90 its Hopper kernel at sm90_tile_for's tile; the C++ lane for a decode step; routing revision 3)",
+  "candidates": {
+   "cute_tiles": [
+    [
+     64,
+     64,
+     128
+    ],
+    [
+     64,
+     32,
+     128
+    ],
+    [
+     64,
+     16,
+     128
+    ],
+    [
+     32,
+     64,
+     64
+    ],
+    [
+     32,
+     32,
+     64
+    ],
+    [
+     32,
+     16,
+     64
+    ],
+    [
+     128,
+     32,
+     256
+    ]
+   ],
+   "cxx_splits": [
+    0,
+    1,
+    2,
+    4,
+    8
+   ],
+   "cxx_tiles": {
+    "64": [
+     [
+      64,
+      64,
+      2
+     ],
+     [
+      128,
+      64,
+      2
+     ],
+     [
+      128,
+      128,
+      2
+     ],
+     [
+      192,
+      64,
+      2
+     ],
+     [
+      192,
+      128,
+      2
+     ]
+    ],
+    "128": [
+     [
+      64,
+      64,
+      2
+     ],
+     [
+      64,
+      128,
+      2
+     ],
+     [
+      128,
+      64,
+      2
+     ],
+     [
+      128,
+      128,
+      2
+     ]
+    ]
+   },
+   "sdpa": "measured as a reference only",
+   "cudnn": "measured as a reference only",
+   "fa3": "measured as a reference only",
+   "flashinfer": "measured as a reference only"
+  },
+  "weighted_ms": {
+   "auto": 4.841625,
+   "tuned": 4.829224,
+   "with_sdpa": 4.829224,
+   "with_external": 4.829224
+  },
+  "notes": [
+   "sm_90 attention lanes and Hopper tiles: the C++ lane's warp-specialized wgmma/TMA kernel at the tiles of oasr.jit.fmha.SM90_TUNED_TILES, its split-KV settings, and the decode kernel's; H100 80GB HBM3 censuses (u2pp offline/streaming b64, whisper-tiny b16/b64, paraformer b64, nemotron streaming b64, qwen2-audio-7b b16/b32, ljspeech_200); external lanes measured as references only"
+  ]
+ },
+ "configs": {
+  "auto": {
+   "kind": "auto"
+  },
+  "cxx_t64x64x2": {
+   "kind": "cxx",
+   "splits": 0,
+   "tile": [
+    64,
+    64,
+    2
+   ]
+  }
+ },
+ "coverage_basis": [],
+ "entries": {
+  "fmha|op=fmha|dt=half|D=128|H=32|Hkv=32|mask=causal|bias=0|ba=0|kv=paged16|ss=1|q=L|B=1": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.1%",
+    "T_k=192 B=1 T_q=176: auto (fallback is fastest [sdpa 44.0 us, cudnn 44.1 us, reference only])",
+    "T_k=256 B=1 T_q=221: auto (fallback is fastest [cudnn 45.4 us, sdpa 45.4 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=192": {
+     "cxx_t64x64x2": [
+      0.008843,
+      4.3e-05,
+      12
+     ],
+     "cxx": [
+      0.008848,
+      1.7e-05,
+      12
+     ],
+     "auto": [
+      0.008848,
+      1.7e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.008874,
+      5e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=256": {
+     "cxx_s1": [
+      0.00945,
+      3.5e-05,
+      12
+     ],
+     "cxx": [
+      0.009464,
+      2.4e-05,
+      12
+     ],
+     "auto": [
+      0.009464,
+      2.4e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.009466,
+      1.1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=32|Hkv=32|mask=causal|bias=0|ba=0|kv=paged16|ss=1|q=L|B=16": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.3%",
+    "T_k=320 B=16 T_q=271: auto (fallback is fastest [cudnn 248.4 us, sdpa 248.9 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=320": {
+     "cxx_t128x64x2": [
+      0.09497,
+      0.000169,
+      12
+     ],
+     "cxx_s1": [
+      0.094992,
+      0.000329,
+      12
+     ],
+     "cxx": [
+      0.095224,
+      0.00016,
+      12
+     ],
+     "auto": [
+      0.095224,
+      0.00016,
+      12
+     ],
+     "_l2": "warm"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=32|Hkv=32|mask=causal|bias=0|ba=0|kv=paged16|ss=1|q=L|B=32": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.4%",
+    "T_k=320 B=32 T_q=295: auto (fallback is fastest [cudnn 464.1 us, sdpa 466.7 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=320": {
+     "cxx_t64x64x2": [
+      0.192224,
+      0.00032,
+      12
+     ],
+     "cxx_t128x64x2": [
+      0.192926,
+      0.000187,
+      12
+     ],
+     "cxx": [
+      0.193074,
+      0.000498,
+      12
+     ],
+     "auto": [
+      0.193074,
+      0.000498,
+      12
+     ],
+     "_l2": "warm"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=32|Hkv=32|mask=causal|bias=0|ba=0|kv=paged16|ss=1|q=L|B=8": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.0%",
+    "T_k=320 B=8 T_q=295: auto (fallback is fastest [cudnn 144.4 us, sdpa 144.8 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=320": {
+     "cxx": [
+      0.049622,
+      0.000133,
+      12
+     ],
+     "auto": [
+      0.049622,
+      0.000133,
+      12
+     ],
+     "cxx_s1": [
+      0.049644,
+      9.2e-05,
+      12
+     ],
+     "cxx_t128x64x2": [
+      0.049664,
+      0.000116,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=32|Hkv=32|mask=none|bias=0|ba=0|kv=paged16|ss=1|q=1|B=1": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.0%",
+    "T_k=256 B=1 T_q=1: auto (fallback is fastest [fa3 11.3 us, sdpa 34.5 us, reference only])",
+    "T_k=320 B=1 T_q=1: auto (fallback is fastest [fa3 12.8 us, sdpa 40.1 us, reference only])",
+    "T_k=384 B=1 T_q=1: auto (fallback is fastest [fa3 12.8 us, sdpa 41.1 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=256": {
+     "cxx_s1": [
+      0.007352,
+      2.3e-05,
+      12
+     ],
+     "cxx": [
+      0.007354,
+      1.6e-05,
+      12
+     ],
+     "auto": [
+      0.007354,
+      1.6e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.009029,
+      3.6e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=320": {
+     "cxx": [
+      0.008287,
+      3e-05,
+      12
+     ],
+     "auto": [
+      0.008287,
+      3e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.008299,
+      2.2e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.009267,
+      2e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=384": {
+     "cxx": [
+      0.009112,
+      1.2e-05,
+      12
+     ],
+     "auto": [
+      0.009112,
+      1.2e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.009133,
+      3.2e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.009541,
+      3.9e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=32|Hkv=32|mask=none|bias=0|ba=0|kv=paged16|ss=1|q=1|B=16": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.1%",
+    "T_k=320 B=16 T_q=1: auto (fallback is fastest [fa3 39.6 us, sdpa 130.3 us, reference only])",
+    "T_k=384 B=9 T_q=1: auto (fallback is fastest [fa3 31.3 us, sdpa 103.5 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=320": {
+     "cxx_s1": [
+      0.030864,
+      3e-05,
+      12
+     ],
+     "cxx": [
+      0.030898,
+      0.000122,
+      12
+     ],
+     "auto": [
+      0.030898,
+      0.000122,
+      12
+     ],
+     "cxx_s4": [
+      0.039286,
+      8.6e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=384": {
+     "cxx": [
+      0.025998,
+      0.000101,
+      12
+     ],
+     "auto": [
+      0.025998,
+      0.000101,
+      12
+     ],
+     "cxx_s1": [
+      0.026114,
+      0.000136,
+      12
+     ],
+     "cxx_s4": [
+      0.028982,
+      8.9e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=32|Hkv=32|mask=none|bias=0|ba=0|kv=paged16|ss=1|q=1|B=2": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.3%",
+    "T_k=320 B=2 T_q=1: auto (fallback is fastest [fa3 12.9 us, sdpa 44.0 us, reference only])",
+    "T_k=384 B=2 T_q=1: auto (fallback is fastest [fa3 13.0 us, sdpa 46.0 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=320": {
+     "cxx_s1": [
+      0.008487,
+      3.3e-05,
+      12
+     ],
+     "cxx": [
+      0.008515,
+      3.5e-05,
+      12
+     ],
+     "auto": [
+      0.008515,
+      3.5e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.010339,
+      5e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=384": {
+     "cxx": [
+      0.009356,
+      4e-05,
+      12
+     ],
+     "auto": [
+      0.009356,
+      4e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.009393,
+      1.9e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.010597,
+      4.9e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=32|Hkv=32|mask=none|bias=0|ba=0|kv=paged16|ss=1|q=1|B=32": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.0%",
+    "T_k=320 B=32 T_q=1: auto (fallback is fastest [fa3 69.0 us, sdpa 231.1 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=320": {
+     "cxx": [
+      0.058902,
+      0.000374,
+      12
+     ],
+     "auto": [
+      0.058902,
+      0.000374,
+      12
+     ],
+     "cxx_s1": [
+      0.05899,
+      0.000385,
+      12
+     ],
+     "cxx_s2": [
+      0.065676,
+      8.9e-05,
+      12
+     ],
+     "_l2": "warm"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=32|Hkv=32|mask=none|bias=0|ba=0|kv=paged16|ss=1|q=1|B=4": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.0%",
+    "T_k=320 B=4 T_q=1: auto (fallback is fastest [fa3 15.0 us, sdpa 55.2 us, reference only])",
+    "T_k=384 B=3 T_q=1: auto (fallback is fastest [fa3 14.0 us, sdpa 52.8 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=320": {
+     "cxx": [
+      0.010683,
+      4.6e-05,
+      12
+     ],
+     "auto": [
+      0.010683,
+      4.6e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.010713,
+      4.3e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.014613,
+      6.6e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=384": {
+     "cxx": [
+      0.01013,
+      4.4e-05,
+      12
+     ],
+     "auto": [
+      0.01013,
+      4.4e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.010147,
+      5.5e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.014598,
+      4.5e-05,
+      9
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=32|Hkv=32|mask=none|bias=0|ba=0|kv=paged16|ss=1|q=1|B=8": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.6%",
+    "T_k=320 B=6 T_q=1: auto (fallback is fastest [fa3 22.1 us, sdpa 67.3 us, reference only])",
+    "T_k=384 B=5 T_q=1: auto (fallback is fastest [fa3 21.4 us, sdpa 67.3 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=320": {
+     "cxx_s1": [
+      0.015697,
+      5.5e-05,
+      12
+     ],
+     "cxx": [
+      0.015787,
+      6.2e-05,
+      12
+     ],
+     "auto": [
+      0.015787,
+      6.2e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.018836,
+      0.000115,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=384": {
+     "cxx": [
+      0.016218,
+      7.3e-05,
+      12
+     ],
+     "auto": [
+      0.016218,
+      7.3e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.01624,
+      7.7e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.018036,
+      6.2e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=4|Hkv=4|mask=none|bias=0|ba=0|kv=dense|ss=0|q=64|B=64": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.3%",
+    "T_k=166 B=64 T_q=52: auto (fallback is fastest [fa3 18.5 us, sdpa 36.0 us, cudnn 36.2 us, reference only])",
+    "T_k=167 B=64 T_q=57: auto (fallback is fastest [fa3 18.5 us, sdpa 45.4 us, cudnn 45.4 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=166": {
+     "cxx_s1": [
+      0.011693,
+      8.5e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.011695,
+      4.7e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.0117,
+      5.6e-05,
+      12
+     ],
+     "cxx": [
+      0.011726,
+      2.8e-05,
+      12
+     ],
+     "auto": [
+      0.011726,
+      2.8e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=167": {
+     "cxx_s4": [
+      0.012065,
+      5e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.012071,
+      3.9e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.012088,
+      7.7e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.01209,
+      5.9e-05,
+      9
+     ],
+     "auto": [
+      0.012097,
+      4.3e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=4|Hkv=4|mask=none|bias=0|ba=0|kv=dense|ss=0|q=64|B=8": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.1%",
+    "T_k=167 B=8 T_q=44: auto (fallback is fastest [fa3 11.3 us, cudnn 28.9 us, sdpa 28.9 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=167": {
+     "cxx_t64x64x2": [
+      0.006248,
+      2.5e-05,
+      12
+     ],
+     "cxx": [
+      0.006256,
+      1.6e-05,
+      12
+     ],
+     "auto": [
+      0.006256,
+      1.6e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.006257,
+      9e-06,
+      9
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=4|Hkv=4|mask=none|bias=0|ba=0|kv=dense|ss=0|q=L|B=64": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto', 'cxx_t64x64x2'] (eps 3%), 1 segment(s)",
+    "M 166..167: cxx_t64x64x2 only 1.05x -> auto",
+    "worst measured regret 5.8%",
+    "T_k=166 B=64 T_q=166: cxx_t64x64x2 (1.06x vs auto [fa3 27.7 us, cudnn 52.3 us, sdpa 52.5 us, reference only])",
+    "T_k=167 B=64 T_q=167: auto (fallback is fastest [fa3 27.7 us, cudnn 71.6 us, sdpa 71.9 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=166": {
+     "cxx_t64x64x2": [
+      0.020458,
+      0.000109,
+      12
+     ],
+     "cxx_s1": [
+      0.021562,
+      8.1e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.021574,
+      6.6e-05,
+      9
+     ],
+     "cxx_s8": [
+      0.021574,
+      6.6e-05,
+      9
+     ],
+     "auto": [
+      0.021642,
+      9.3e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=167": {
+     "cxx_t64x64x2": [
+      0.021205,
+      0.000121,
+      12
+     ],
+     "cxx_t128x64x2": [
+      0.021579,
+      5.2e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.021613,
+      7.8e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.021622,
+      0.000114,
+      9
+     ],
+     "auto": [
+      0.021706,
+      8.1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=4|Hkv=4|mask=none|bias=0|ba=0|kv=dense|ss=0|q=L|B=8": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.4%",
+    "T_k=167 B=8 T_q=167: auto (fallback is fastest [fa3 11.2 us, cudnn 29.6 us, sdpa 29.7 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=167": {
+     "cxx_t64x64x2": [
+      0.006608,
+      2.3e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.006613,
+      1.8e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.006623,
+      1.5e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.006626,
+      2.1e-05,
+      9
+     ],
+     "auto": [
+      0.006632,
+      2.2e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=8|Hkv=8|mask=none|bias=1|ba=1|kv=paged16|ss=0|q=16|B=1": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.2%",
+    "T_k=128 B=1 T_q=16: auto (fallback is fastest [sdpa 29.1 us, cudnn 29.2 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=128": {
+     "cxx_s2": [
+      0.006328,
+      8e-06,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.006328,
+      1e-05,
+      12
+     ],
+     "cxx": [
+      0.006342,
+      1.2e-05,
+      12
+     ],
+     "auto": [
+      0.006342,
+      1.2e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=8|Hkv=8|mask=none|bias=1|ba=1|kv=paged16|ss=0|q=16|B=16": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.3%",
+    "T_k=128 B=16 T_q=16: auto (fallback is fastest [cudnn 36.8 us, sdpa 37.0 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=128": {
+     "cxx_s8": [
+      0.007389,
+      2.5e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.007392,
+      1.9e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.007413,
+      1.4e-05,
+      12
+     ],
+     "cxx": [
+      0.007414,
+      2.2e-05,
+      12
+     ],
+     "auto": [
+      0.007414,
+      2.2e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=8|Hkv=8|mask=none|bias=1|ba=1|kv=paged16|ss=0|q=16|B=32": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.1%",
+    "T_k=128 B=22 T_q=16: auto (fallback is fastest [cudnn 44.3 us, sdpa 44.5 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=128": {
+     "cxx_s2": [
+      0.010259,
+      2.7e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.010261,
+      3.1e-05,
+      12
+     ],
+     "cxx": [
+      0.010267,
+      3e-05,
+      12
+     ],
+     "auto": [
+      0.010267,
+      3e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=8|Hkv=8|mask=none|bias=1|ba=1|kv=paged16|ss=0|q=16|B=4": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.0%",
+    "T_k=128 B=4 T_q=16: auto (fallback is fastest [sdpa 32.2 us, cudnn 32.2 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=128": {
+     "cxx": [
+      0.006575,
+      1.9e-05,
+      12
+     ],
+     "auto": [
+      0.006575,
+      1.9e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.00658,
+      1.7e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.006582,
+      2.6e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=8|Hkv=8|mask=none|bias=1|ba=1|kv=paged16|ss=0|q=16|B=64": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.2%",
+    "T_k=128 B=64 T_q=16: auto (fallback is fastest [sdpa 76.6 us, cudnn 76.6 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=128": {
+     "cxx_s1": [
+      0.016825,
+      8.3e-05,
+      12
+     ],
+     "cxx": [
+      0.016867,
+      6.5e-05,
+      12
+     ],
+     "auto": [
+      0.016867,
+      6.5e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.01688,
+      7.9e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=128|H=8|Hkv=8|mask=none|bias=1|ba=1|kv=paged16|ss=0|q=16|B=8": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.0%",
+    "T_k=128 B=8 T_q=16: auto (fallback is fastest [cudnn 33.6 us, sdpa 33.7 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=128": {
+     "cxx_s1": [
+      0.006684,
+      1.2e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.006686,
+      1.3e-05,
+      9
+     ],
+     "cxx": [
+      0.006687,
+      1.9e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.006687,
+      1.8e-05,
+      12
+     ],
+     "auto": [
+      0.006687,
+      1.9e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=20|Hkv=20|mask=none|bias=0|ba=0|kv=dense|ss=0|q=L|B=1": {
+   "regions": [
+    [
+     null,
+     "cxx_t64x64x2"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto', 'cxx_t64x64x2'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.0%",
+    "T_k=1500 B=1 T_q=1500: cxx_t64x64x2 (1.18x vs auto [fa3 22.1 us, sdpa 70.8 us, cudnn 70.8 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=1500": {
+     "cxx_t64x64x2": [
+      0.012115,
+      8.3e-05,
+      16
+     ],
+     "cxx_t128x64x2": [
+      0.012569,
+      0.000115,
+      16
+     ],
+     "cxx_s1": [
+      0.014162,
+      0.000102,
+      16
+     ],
+     "cxx": [
+      0.014253,
+      9e-05,
+      16
+     ],
+     "auto": [
+      0.014253,
+      9e-05,
+      16
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=20|Hkv=20|mask=none|bias=0|ba=0|kv=dense|ss=0|q=L|B=16": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.0%",
+    "T_k=1500 B=16 T_q=1500: auto (fallback is fastest [fa3 161.7 us, sdpa 792.7 us, cudnn 793.6 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=1500": {
+     "cxx": [
+      0.141522,
+      0.001159,
+      12
+     ],
+     "auto": [
+      0.141522,
+      0.001159,
+      12
+     ],
+     "cxx_t192x128x2": [
+      0.141766,
+      0.000397,
+      12
+     ],
+     "cxx_s1": [
+      0.141802,
+      0.000451,
+      12
+     ],
+     "_l2": "warm"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=20|Hkv=20|mask=none|bias=0|ba=0|kv=dense|ss=0|q=L|B=32": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.3%",
+    "T_k=1500 B=32 T_q=1500: auto (fallback is fastest [fa3 300.7 us, cudnn 1547.3 us, sdpa 1558.9 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=1500": {
+     "cxx_s1": [
+      0.256396,
+      0.001337,
+      12
+     ],
+     "cxx_t192x128x2": [
+      0.256792,
+      0.001646,
+      12
+     ],
+     "cxx": [
+      0.2571,
+      0.00228,
+      12
+     ],
+     "auto": [
+      0.2571,
+      0.00228,
+      12
+     ],
+     "_l2": "warm"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=20|Hkv=20|mask=none|bias=0|ba=0|kv=dense|ss=0|q=L|B=8": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.0%",
+    "T_k=1500 B=8 T_q=1500: auto (fallback is fastest [fa3 90.5 us, sdpa 409.3 us, cudnn 410.6 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=1500": {
+     "cxx": [
+      0.074926,
+      0.000234,
+      12
+     ],
+     "auto": [
+      0.074926,
+      0.000234,
+      12
+     ],
+     "cxx_t192x128x2": [
+      0.075004,
+      0.000252,
+      12
+     ],
+     "cxx_s1": [
+      0.075014,
+      0.000122,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=4|Hkv=4|mask=none|bias=1|ba=1|kv=dense|ss=0|q=L|B=64": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.2%",
+    "T_k=247 B=64 T_q=247: auto (fallback is fastest [sdpa 45.4 us, cudnn 45.6 us, reference only])",
+    "T_k=248 B=64 T_q=248: auto (fallback is fastest [sdpa 45.7 us, cudnn 45.7 us, reference only])",
+    "T_k=249 B=64 T_q=249: auto (fallback is fastest [sdpa 44.2 us, cudnn 44.4 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=247": {
+     "cxx_s1": [
+      0.029398,
+      0.000125,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.02942,
+      0.000104,
+      12
+     ],
+     "cxx": [
+      0.029466,
+      0.000142,
+      12
+     ],
+     "auto": [
+      0.029466,
+      0.000142,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=248": {
+     "cxx": [
+      0.029578,
+      8.9e-05,
+      12
+     ],
+     "auto": [
+      0.029578,
+      8.9e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.029656,
+      0.00016,
+      12
+     ],
+     "cxx_s1": [
+      0.029664,
+      5.6e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=249": {
+     "cxx_t64x64x2": [
+      0.025748,
+      9.2e-05,
+      12
+     ],
+     "cxx": [
+      0.025748,
+      5.6e-05,
+      12
+     ],
+     "auto": [
+      0.025748,
+      5.6e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.025784,
+      0.000125,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=4|Hkv=4|mask=none|bias=1|ba=1|kv=dense|ss=0|q=L|B=8": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.3%",
+    "T_k=249 B=8 T_q=249: auto (fallback is fastest [cudnn 14.2 us, sdpa 14.2 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=249": {
+     "cxx_t64x64x2": [
+      0.006867,
+      2.8e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.006874,
+      2e-05,
+      12
+     ],
+     "cxx": [
+      0.006887,
+      2.9e-05,
+      12
+     ],
+     "auto": [
+      0.006887,
+      2.9e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=4|Hkv=4|mask=none|bias=1|ba=1|kv=paged16|ss=0|q=16|B=1": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 2.0%",
+    "T_k=64 B=1 T_q=16: auto (fallback is fastest [cudnn 26.4 us, sdpa 26.5 us, reference only])",
+    "T_k=128 B=1 T_q=16: auto (fallback is fastest [cudnn 27.0 us, sdpa 27.0 us, reference only])",
+    "T_k=192 B=1 T_q=16: auto (fallback is fastest [sdpa 30.1 us, cudnn 30.2 us, reference only])",
+    "T_k=256 B=1 T_q=16: auto (fallback is fastest [sdpa 29.8 us, cudnn 29.8 us, reference only])",
+    "T_k=320 B=1 T_q=16: auto (fallback is fastest [sdpa 32.6 us, cudnn 32.8 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=64": {
+     "cxx_s4": [
+      0.003966,
+      7e-06,
+      12
+     ],
+     "cxx_s8": [
+      0.003967,
+      1e-05,
+      12
+     ],
+     "cxx": [
+      0.003968,
+      1e-05,
+      12
+     ],
+     "auto": [
+      0.003968,
+      1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=128": {
+     "cxx_s1": [
+      0.003957,
+      2.2e-05,
+      15
+     ],
+     "cxx": [
+      0.003975,
+      3.7e-05,
+      15
+     ],
+     "auto": [
+      0.003975,
+      3.7e-05,
+      15
+     ],
+     "cxx_t64x64x2": [
+      0.003976,
+      8e-06,
+      15
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=192": {
+     "cxx_s2": [
+      0.00519,
+      1.3e-05,
+      13
+     ],
+     "cxx_s1": [
+      0.005289,
+      2.7e-05,
+      13
+     ],
+     "cxx": [
+      0.005297,
+      4.1e-05,
+      13
+     ],
+     "auto": [
+      0.005297,
+      4.1e-05,
+      13
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=256": {
+     "cxx_t64x64x2": [
+      0.006104,
+      2.3e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.006124,
+      2.8e-05,
+      12
+     ],
+     "cxx": [
+      0.006129,
+      3.9e-05,
+      12
+     ],
+     "auto": [
+      0.006129,
+      3.9e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=320": {
+     "cxx_s1": [
+      0.006751,
+      6.2e-05,
+      12
+     ],
+     "cxx": [
+      0.00677,
+      5.3e-05,
+      12
+     ],
+     "auto": [
+      0.00677,
+      5.3e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.006781,
+      6.1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=4|Hkv=4|mask=none|bias=1|ba=1|kv=paged16|ss=0|q=16|B=16": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 2.9%",
+    "T_k=64 B=16 T_q=16: auto (fallback is fastest [sdpa 30.4 us, cudnn 30.5 us, reference only])",
+    "T_k=128 B=16 T_q=16: auto (fallback is fastest [sdpa 30.6 us, cudnn 30.6 us, reference only])",
+    "T_k=192 B=16 T_q=16: auto (fallback is fastest [cudnn 34.3 us, sdpa 34.6 us, reference only])",
+    "T_k=256 B=9 T_q=16: auto (fallback is fastest [sdpa 33.1 us, cudnn 33.3 us, reference only])",
+    "T_k=320 B=15 T_q=16: auto (fallback is fastest [cudnn 37.8 us, sdpa 37.8 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=64": {
+     "cxx_t64x64x2": [
+      0.00447,
+      1.6e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.004481,
+      2.3e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.004501,
+      2.1e-05,
+      12
+     ],
+     "cxx": [
+      0.004599,
+      1.1e-05,
+      12
+     ],
+     "auto": [
+      0.004599,
+      1.1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=128": {
+     "cxx": [
+      0.004878,
+      2.1e-05,
+      12
+     ],
+     "auto": [
+      0.004878,
+      2.1e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.004891,
+      1.8e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.004893,
+      2.2e-05,
+      9
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=192": {
+     "cxx_s2": [
+      0.005795,
+      1.4e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.005807,
+      3.3e-05,
+      12
+     ],
+     "cxx": [
+      0.005808,
+      2.9e-05,
+      12
+     ],
+     "auto": [
+      0.005808,
+      2.9e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=256": {
+     "cxx_t64x64x2": [
+      0.0065,
+      1.3e-05,
+      12
+     ],
+     "cxx": [
+      0.006518,
+      2e-05,
+      12
+     ],
+     "auto": [
+      0.006518,
+      2e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.00653,
+      1.3e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=320": {
+     "cxx_s1": [
+      0.007175,
+      3.2e-05,
+      12
+     ],
+     "cxx": [
+      0.007177,
+      4.3e-05,
+      12
+     ],
+     "auto": [
+      0.007177,
+      4.3e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.007186,
+      2.5e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=4|Hkv=4|mask=none|bias=1|ba=1|kv=paged16|ss=0|q=16|B=32": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.1%",
+    "T_k=256 B=27 T_q=16: auto (fallback is fastest [sdpa 37.8 us, cudnn 37.8 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=256": {
+     "cxx_t64x64x2": [
+      0.006581,
+      2.7e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.006589,
+      2.6e-05,
+      12
+     ],
+     "cxx": [
+      0.006591,
+      2e-05,
+      12
+     ],
+     "auto": [
+      0.006591,
+      2e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=4|Hkv=4|mask=none|bias=1|ba=1|kv=paged16|ss=0|q=16|B=4": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.1%",
+    "T_k=320 B=4 T_q=16: auto (fallback is fastest [sdpa 34.1 us, cudnn 34.1 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=320": {
+     "cxx_s1": [
+      0.007032,
+      1.8e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.007032,
+      9e-06,
+      12
+     ],
+     "cxx": [
+      0.007039,
+      1.1e-05,
+      12
+     ],
+     "auto": [
+      0.007039,
+      1.1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=4|Hkv=4|mask=none|bias=1|ba=1|kv=paged16|ss=0|q=16|B=64": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 1.8%",
+    "T_k=64 B=64 T_q=16: auto (fallback is fastest [sdpa 36.4 us, cudnn 36.7 us, reference only])",
+    "T_k=128 B=64 T_q=16: auto (fallback is fastest [cudnn 40.1 us, sdpa 40.2 us, reference only])",
+    "T_k=192 B=60 T_q=16: auto (fallback is fastest [sdpa 47.3 us, cudnn 47.5 us, reference only])",
+    "T_k=256 B=42 T_q=16: auto (fallback is fastest [cudnn 45.9 us, sdpa 46.0 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=64": {
+     "cxx_s1": [
+      0.005252,
+      1.7e-05,
+      17
+     ],
+     "cxx_s2": [
+      0.005293,
+      3.4e-05,
+      17
+     ],
+     "cxx_t64x64x2": [
+      0.00534,
+      3.6e-05,
+      17
+     ],
+     "cxx": [
+      0.005347,
+      2.9e-05,
+      17
+     ],
+     "auto": [
+      0.005347,
+      2.9e-05,
+      17
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=128": {
+     "cxx": [
+      0.005946,
+      1.4e-05,
+      12
+     ],
+     "auto": [
+      0.005946,
+      1.4e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.005948,
+      3.1e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.005952,
+      2.5e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=192": {
+     "cxx": [
+      0.00736,
+      1.6e-05,
+      12
+     ],
+     "auto": [
+      0.00736,
+      1.6e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.007361,
+      1.3e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.007366,
+      1.8e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=256": {
+     "cxx": [
+      0.007637,
+      3.1e-05,
+      12
+     ],
+     "auto": [
+      0.007637,
+      3.1e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.007667,
+      4.5e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.007673,
+      3.1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=4|Hkv=4|mask=none|bias=1|ba=1|kv=paged16|ss=0|q=16|B=8": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.2%",
+    "T_k=256 B=8 T_q=16: auto (fallback is fastest [cudnn 32.3 us, sdpa 32.4 us, reference only])",
+    "T_k=320 B=6 T_q=16: auto (fallback is fastest [sdpa 34.9 us, cudnn 34.9 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=256": {
+     "cxx": [
+      0.007127,
+      2.3e-05,
+      12
+     ],
+     "auto": [
+      0.007127,
+      2.3e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.007136,
+      1.3e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.00714,
+      1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=320": {
+     "cxx_s1": [
+      0.007105,
+      9e-06,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.007114,
+      1e-05,
+      12
+     ],
+     "cxx": [
+      0.007121,
+      1.7e-05,
+      12
+     ],
+     "auto": [
+      0.007121,
+      1.7e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=6|Hkv=6|mask=none|bias=0|ba=0|kv=paged16|ss=0|q=16|B=1": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 1.4%",
+    "T_k=1536 B=1 T_q=4: auto (fallback is fastest [fa3 14.2 us, sdpa 46.2 us, cudnn 46.3 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=1536": {
+     "cxx_t64x64x2": [
+      0.008331,
+      2.8e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.008418,
+      2.7e-05,
+      12
+     ],
+     "cxx": [
+      0.008446,
+      2.4e-05,
+      12
+     ],
+     "auto": [
+      0.008446,
+      2.4e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=6|Hkv=6|mask=none|bias=0|ba=0|kv=paged16|ss=0|q=16|B=16": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto', 'cxx_s2'] (eps 3%), 1 segment(s)",
+    "M 1536..1536: cxx_s2 only 1.04x -> auto",
+    "worst measured regret 4.3%",
+    "T_k=1536 B=16 T_q=4: auto (fallback is fastest [fa3 35.4 us, sdpa 71.5 us, cudnn 71.7 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=1536": {
+     "cxx_s2": [
+      0.019306,
+      0.00013,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.020101,
+      7.8e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.020112,
+      0.000123,
+      12
+     ],
+     "cxx": [
+      0.020139,
+      8.5e-05,
+      12
+     ],
+     "auto": [
+      0.020139,
+      8.5e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=6|Hkv=6|mask=none|bias=0|ba=0|kv=paged16|ss=0|q=16|B=64": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.0%",
+    "T_k=1536 B=64 T_q=4: auto (fallback is fastest [fa3 80.4 us, sdpa 193.9 us, cudnn 195.0 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=1536": {
+     "cxx": [
+      0.05548,
+      0.000166,
+      12
+     ],
+     "auto": [
+      0.05548,
+      0.000166,
+      12
+     ],
+     "cxx_s1": [
+      0.05552,
+      0.00016,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.05557,
+      0.000145,
+      12
+     ],
+     "_l2": "warm"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=6|Hkv=6|mask=none|bias=0|ba=0|kv=paged16|ss=0|q=16|B=8": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.4%",
+    "T_k=1536 B=8 T_q=4: auto (fallback is fastest [fa3 27.3 us, sdpa 58.7 us, cudnn 58.8 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=1536": {
+     "cxx_s4": [
+      0.012732,
+      5.3e-05,
+      12
+     ],
+     "cxx_t64x64x2": [
+      0.01276,
+      6.1e-05,
+      12
+     ],
+     "cxx": [
+      0.012779,
+      3e-05,
+      12
+     ],
+     "auto": [
+      0.012779,
+      3e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=6|Hkv=6|mask=none|bias=0|ba=0|kv=paged16|ss=0|q=1|B=1": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 2.3%",
+    "T_k=64 B=1 T_q=1: auto (fallback is fastest [fa3 8.9 us, sdpa 20.3 us, reference only])",
+    "T_k=128 B=1 T_q=1: auto (fallback is fastest [fa3 9.3 us, sdpa 24.6 us, reference only])",
+    "T_k=192 B=1 T_q=1: auto (fallback is fastest [fa3 11.0 us, sdpa 28.4 us, reference only])",
+    "T_k=256 B=1 T_q=1: auto (fallback is fastest [fa3 11.0 us, sdpa 31.7 us, reference only])",
+    "T_k=384 B=1 T_q=1: auto (fallback is fastest [fa3 12.5 us, sdpa 38.4 us, reference only])",
+    "T_k=512 B=1 T_q=1: auto (fallback is fastest [fa3 14.0 us, sdpa 45.2 us, reference only])",
+    "T_k=768 B=1 T_q=1: auto (fallback is fastest [fa3 12.2 us, sdpa 57.6 us, reference only])",
+    "T_k=1024 B=1 T_q=1: auto (fallback is fastest [fa3 14.2 us, sdpa 70.2 us, reference only])",
+    "T_k=1536 B=1 T_q=1: auto (fallback is fastest [fa3 14.0 us, sdpa 95.3 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=64": {
+     "cxx_s8": [
+      0.003539,
+      3e-06,
+      12
+     ],
+     "cxx_s2": [
+      0.003546,
+      8e-06,
+      12
+     ],
+     "cxx_s4": [
+      0.003548,
+      1.3e-05,
+      12
+     ],
+     "cxx": [
+      0.003552,
+      1.2e-05,
+      12
+     ],
+     "auto": [
+      0.003552,
+      1.2e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=128": {
+     "cxx_s8": [
+      0.004603,
+      3.1e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.004611,
+      3.1e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.004614,
+      2.7e-05,
+      12
+     ],
+     "cxx": [
+      0.004626,
+      2.3e-05,
+      12
+     ],
+     "auto": [
+      0.004626,
+      2.3e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=192": {
+     "cxx_s1": [
+      0.005334,
+      1.1e-05,
+      12
+     ],
+     "cxx": [
+      0.005339,
+      1e-05,
+      12
+     ],
+     "auto": [
+      0.005339,
+      1e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.005343,
+      9e-06,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=256": {
+     "cxx_s1": [
+      0.005813,
+      1.3e-05,
+      12
+     ],
+     "cxx": [
+      0.005826,
+      1.6e-05,
+      12
+     ],
+     "auto": [
+      0.005826,
+      1.6e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.007138,
+      1.1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=384": {
+     "cxx_s1": [
+      0.006954,
+      1.8e-05,
+      12
+     ],
+     "cxx": [
+      0.007115,
+      2.1e-05,
+      12
+     ],
+     "auto": [
+      0.007115,
+      2.1e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.007192,
+      8e-06,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=512": {
+     "cxx": [
+      0.00704,
+      3e-05,
+      12
+     ],
+     "auto": [
+      0.00704,
+      3e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.007069,
+      4.7e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.007069,
+      4.4e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=768": {
+     "cxx_s8": [
+      0.00765,
+      4.7e-05,
+      12
+     ],
+     "cxx": [
+      0.007716,
+      5.5e-05,
+      12
+     ],
+     "auto": [
+      0.007716,
+      5.5e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.007817,
+      6.5e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=1024": {
+     "cxx_s8": [
+      0.007671,
+      2.2e-05,
+      12
+     ],
+     "cxx": [
+      0.007691,
+      1.3e-05,
+      12
+     ],
+     "auto": [
+      0.007691,
+      1.3e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.008408,
+      1.4e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=1536": {
+     "cxx": [
+      0.008175,
+      2.8e-05,
+      12
+     ],
+     "auto": [
+      0.008175,
+      2.8e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.008179,
+      2.6e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.009445,
+      2.4e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=6|Hkv=6|mask=none|bias=0|ba=0|kv=paged16|ss=0|q=1|B=16": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto', 'cxx_s1'] (eps 3%), 1 segment(s)",
+    "worst measured regret 9.0%",
+    "T_k=64 B=16 T_q=1: auto (fallback is fastest [fa3 9.3 us, sdpa 24.0 us, reference only])",
+    "T_k=128 B=16 T_q=1: auto (fallback is fastest [fa3 9.7 us, sdpa 28.3 us, reference only])",
+    "T_k=192 B=16 T_q=1: auto (fallback is fastest [fa3 11.4 us, sdpa 32.9 us, reference only])",
+    "T_k=256 B=16 T_q=1: auto (fallback is fastest [fa3 11.5 us, sdpa 36.9 us, reference only])",
+    "T_k=384 B=16 T_q=1: auto (fallback is fastest [fa3 12.9 us, sdpa 45.8 us, reference only])",
+    "T_k=512 B=16 T_q=1: auto (fallback is fastest [fa3 14.5 us, sdpa 54.8 us, reference only])",
+    "T_k=768 B=16 T_q=1: auto (fallback is fastest [fa3 24.2 us, sdpa 75.4 us, reference only])",
+    "T_k=1024 B=16 T_q=1: cxx_s1 (1.09x vs auto [fa3 27.7 us, sdpa 95.9 us, reference only])",
+    "T_k=1536 B=16 T_q=1: auto (fallback is fastest [fa3 34.7 us, sdpa 135.7 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=64": {
+     "cxx": [
+      0.004245,
+      3.8e-05,
+      14
+     ],
+     "auto": [
+      0.004245,
+      3.8e-05,
+      14
+     ],
+     "cxx_s8": [
+      0.004246,
+      1.6e-05,
+      14
+     ],
+     "cxx_s4": [
+      0.004314,
+      3.8e-05,
+      14
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=128": {
+     "cxx": [
+      0.005228,
+      2.2e-05,
+      12
+     ],
+     "auto": [
+      0.005228,
+      2.2e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.005233,
+      1.3e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.005241,
+      1.8e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=192": {
+     "cxx_s1": [
+      0.005846,
+      2.3e-05,
+      12
+     ],
+     "cxx": [
+      0.005849,
+      2.3e-05,
+      12
+     ],
+     "auto": [
+      0.005849,
+      2.3e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.005861,
+      3.8e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=256": {
+     "cxx": [
+      0.006455,
+      2e-05,
+      12
+     ],
+     "auto": [
+      0.006455,
+      2e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.006472,
+      6e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.008589,
+      2.2e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=384": {
+     "cxx_s1": [
+      0.007844,
+      2.9e-05,
+      12
+     ],
+     "cxx": [
+      0.007855,
+      3.8e-05,
+      12
+     ],
+     "auto": [
+      0.007855,
+      3.8e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.009515,
+      2.6e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=512": {
+     "cxx_s1": [
+      0.009194,
+      2.4e-05,
+      12
+     ],
+     "cxx": [
+      0.009218,
+      4.4e-05,
+      12
+     ],
+     "auto": [
+      0.009218,
+      4.4e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.01061,
+      5.8e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=768": {
+     "cxx_s1": [
+      0.011997,
+      4.6e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.012584,
+      6.2e-05,
+      12
+     ],
+     "cxx": [
+      0.012596,
+      3.7e-05,
+      12
+     ],
+     "auto": [
+      0.012596,
+      3.7e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=1024": {
+     "cxx_s1": [
+      0.01449,
+      2.6e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.014663,
+      8.9e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.015609,
+      9.3e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.015678,
+      0.000113,
+      9
+     ],
+     "auto": [
+      0.01579,
+      9.7e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=1536": {
+     "cxx_s2": [
+      0.018607,
+      9.5e-05,
+      12
+     ],
+     "cxx": [
+      0.019152,
+      6.3e-05,
+      12
+     ],
+     "auto": [
+      0.019152,
+      6.3e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.019306,
+      0.000121,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=6|Hkv=6|mask=none|bias=0|ba=0|kv=paged16|ss=0|q=1|B=2": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto', 'cxx_s1'] (eps 3%), 1 segment(s)",
+    "worst measured regret 3.7%",
+    "T_k=64 B=2 T_q=1: auto (fallback is fastest [fa3 9.3 us, sdpa 21.8 us, reference only])",
+    "T_k=128 B=2 T_q=1: auto (fallback is fastest [fa3 9.3 us, sdpa 25.5 us, reference only])",
+    "T_k=192 B=2 T_q=1: auto (fallback is fastest [fa3 11.0 us, sdpa 29.4 us, reference only])",
+    "T_k=256 B=2 T_q=1: auto (fallback is fastest [fa3 11.0 us, sdpa 32.8 us, reference only])",
+    "T_k=384 B=2 T_q=1: auto (fallback is fastest [fa3 12.6 us, sdpa 39.2 us, reference only])",
+    "T_k=512 B=2 T_q=1: auto (fallback is fastest [fa3 14.1 us, sdpa 45.5 us, reference only])",
+    "T_k=768 B=2 T_q=1: auto (fallback is fastest [fa3 12.3 us, sdpa 58.7 us, reference only])",
+    "T_k=1024 B=2 T_q=1: auto (fallback is fastest [fa3 14.2 us, sdpa 70.9 us, reference only])",
+    "T_k=1536 B=2 T_q=1: auto (fallback is fastest [fa3 14.2 us, sdpa 97.8 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=64": {
+     "cxx_s8": [
+      0.00375,
+      2.9e-05,
+      24
+     ],
+     "cxx_s4": [
+      0.003786,
+      4.7e-05,
+      24
+     ],
+     "cxx_s1": [
+      0.00385,
+      4.1e-05,
+      24
+     ],
+     "cxx": [
+      0.003868,
+      3.5e-05,
+      24
+     ],
+     "auto": [
+      0.003868,
+      3.5e-05,
+      24
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=128": {
+     "cxx": [
+      0.004722,
+      5e-06,
+      12
+     ],
+     "auto": [
+      0.004722,
+      5e-06,
+      12
+     ],
+     "cxx_s1": [
+      0.004725,
+      1e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.004725,
+      5e-06,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=192": {
+     "cxx_s1": [
+      0.00531,
+      3e-05,
+      12
+     ],
+     "cxx": [
+      0.005311,
+      2.9e-05,
+      12
+     ],
+     "auto": [
+      0.005311,
+      2.9e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.005327,
+      1.8e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=256": {
+     "cxx_s1": [
+      0.005845,
+      1.5e-05,
+      12
+     ],
+     "cxx": [
+      0.005848,
+      8e-06,
+      12
+     ],
+     "auto": [
+      0.005848,
+      8e-06,
+      12
+     ],
+     "cxx_s2": [
+      0.007102,
+      8e-06,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=384": {
+     "cxx_s1": [
+      0.007065,
+      1.5e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.007172,
+      2.8e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.007189,
+      1.7e-05,
+      12
+     ],
+     "cxx": [
+      0.007329,
+      2.2e-05,
+      12
+     ],
+     "auto": [
+      0.007329,
+      2.2e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=512": {
+     "cxx_s4": [
+      0.007199,
+      1.2e-05,
+      12
+     ],
+     "cxx": [
+      0.007232,
+      1.2e-05,
+      12
+     ],
+     "auto": [
+      0.007232,
+      1.2e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.007285,
+      1.9e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=768": {
+     "cxx_s8": [
+      0.007663,
+      2.5e-05,
+      12
+     ],
+     "cxx": [
+      0.007801,
+      1.6e-05,
+      12
+     ],
+     "auto": [
+      0.007801,
+      1.6e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.007854,
+      1.8e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=1024": {
+     "cxx": [
+      0.007972,
+      2.7e-05,
+      12
+     ],
+     "auto": [
+      0.007972,
+      2.7e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.008104,
+      2.8e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.008487,
+      3e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=1536": {
+     "cxx_s8": [
+      0.008676,
+      3.2e-05,
+      12
+     ],
+     "cxx": [
+      0.008904,
+      2.6e-05,
+      12
+     ],
+     "auto": [
+      0.008904,
+      2.6e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.009747,
+      4.9e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=6|Hkv=6|mask=none|bias=0|ba=0|kv=paged16|ss=0|q=1|B=32": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.6%",
+    "T_k=64 B=30 T_q=1: auto (fallback is fastest [fa3 13.5 us, sdpa 25.7 us, reference only])",
+    "T_k=128 B=30 T_q=1: auto (fallback is fastest [fa3 13.9 us, sdpa 31.6 us, reference only])",
+    "T_k=192 B=30 T_q=1: auto (fallback is fastest [fa3 17.1 us, sdpa 38.2 us, reference only])",
+    "T_k=256 B=30 T_q=1: auto (fallback is fastest [fa3 17.5 us, sdpa 43.8 us, reference only])",
+    "T_k=384 B=30 T_q=1: auto (fallback is fastest [fa3 20.5 us, sdpa 56.2 us, reference only])",
+    "T_k=512 B=30 T_q=1: auto (fallback is fastest [fa3 23.6 us, sdpa 69.6 us, reference only])",
+    "T_k=768 B=30 T_q=1: auto (fallback is fastest [fa3 33.9 us, sdpa 94.6 us, reference only])",
+    "T_k=1024 B=30 T_q=1: auto (fallback is fastest [fa3 40.5 us, sdpa 118.8 us, reference only])",
+    "T_k=1536 B=30 T_q=1: auto (fallback is fastest [fa3 53.9 us, sdpa 166.7 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=64": {
+     "cxx_s8": [
+      0.005102,
+      1.2e-05,
+      12
+     ],
+     "cxx": [
+      0.005109,
+      2.5e-05,
+      12
+     ],
+     "auto": [
+      0.005109,
+      2.5e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.005111,
+      2.6e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=128": {
+     "cxx": [
+      0.006232,
+      1.5e-05,
+      12
+     ],
+     "auto": [
+      0.006232,
+      1.5e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.006242,
+      3.7e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.006248,
+      2.6e-05,
+      9
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=192": {
+     "cxx_s2": [
+      0.006938,
+      4.4e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.006946,
+      2.5e-05,
+      12
+     ],
+     "cxx": [
+      0.006946,
+      3.1e-05,
+      12
+     ],
+     "auto": [
+      0.006946,
+      3.1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=256": {
+     "cxx_s1": [
+      0.007943,
+      6e-05,
+      12
+     ],
+     "cxx": [
+      0.007989,
+      4e-05,
+      12
+     ],
+     "auto": [
+      0.007989,
+      4e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.011606,
+      5.8e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=384": {
+     "cxx": [
+      0.009774,
+      5.8e-05,
+      12
+     ],
+     "auto": [
+      0.009774,
+      5.8e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.009836,
+      3.7e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.013213,
+      6.8e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=512": {
+     "cxx": [
+      0.011845,
+      4.5e-05,
+      12
+     ],
+     "auto": [
+      0.011845,
+      4.5e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.011903,
+      2.8e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.015249,
+      5.9e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=768": {
+     "cxx": [
+      0.01592,
+      1.3e-05,
+      12
+     ],
+     "auto": [
+      0.01592,
+      1.3e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.01594,
+      6e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.018597,
+      0.000142,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=1024": {
+     "cxx": [
+      0.020102,
+      6.6e-05,
+      12
+     ],
+     "auto": [
+      0.020102,
+      6.6e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.020107,
+      4.7e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.023189,
+      0.000116,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=1536": {
+     "cxx": [
+      0.02782,
+      0.000145,
+      12
+     ],
+     "auto": [
+      0.02782,
+      0.000145,
+      12
+     ],
+     "cxx_s1": [
+      0.027834,
+      4.4e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.031054,
+      6.5e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=6|Hkv=6|mask=none|bias=0|ba=0|kv=paged16|ss=0|q=1|B=4": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto', 'cxx_s1'] (eps 3%), 1 segment(s)",
+    "worst measured regret 3.8%",
+    "T_k=64 B=3 T_q=1: auto (fallback is fastest [fa3 9.3 us, sdpa 22.7 us, reference only])",
+    "T_k=128 B=3 T_q=1: auto (fallback is fastest [fa3 9.4 us, sdpa 26.3 us, reference only])",
+    "T_k=192 B=3 T_q=1: auto (fallback is fastest [fa3 11.2 us, sdpa 30.0 us, reference only])",
+    "T_k=256 B=3 T_q=1: auto (fallback is fastest [fa3 11.1 us, sdpa 33.2 us, reference only])",
+    "T_k=384 B=3 T_q=1: auto (fallback is fastest [fa3 12.6 us, sdpa 39.6 us, reference only])",
+    "T_k=512 B=3 T_q=1: auto (fallback is fastest [fa3 14.2 us, sdpa 46.2 us, reference only])",
+    "T_k=768 B=3 T_q=1: auto (fallback is fastest [fa3 12.6 us, sdpa 60.2 us, reference only])",
+    "T_k=1024 B=3 T_q=1: auto (fallback is fastest [fa3 14.4 us, sdpa 73.5 us, reference only])",
+    "T_k=1536 B=3 T_q=1: auto (fallback is fastest [fa3 14.6 us, sdpa 99.9 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=64": {
+     "cxx_s1": [
+      0.004194,
+      1.8e-05,
+      16
+     ],
+     "cxx_s4": [
+      0.004195,
+      2.5e-05,
+      16
+     ],
+     "cxx": [
+      0.004221,
+      3.9e-05,
+      16
+     ],
+     "auto": [
+      0.004221,
+      3.9e-05,
+      16
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=128": {
+     "cxx_s2": [
+      0.004815,
+      7e-06,
+      12
+     ],
+     "cxx": [
+      0.004816,
+      1.5e-05,
+      12
+     ],
+     "auto": [
+      0.004816,
+      1.5e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.004821,
+      7e-06,
+      9
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=192": {
+     "cxx_s1": [
+      0.005449,
+      8e-06,
+      12
+     ],
+     "cxx_s2": [
+      0.005454,
+      1e-05,
+      12
+     ],
+     "cxx": [
+      0.005456,
+      1.1e-05,
+      12
+     ],
+     "auto": [
+      0.005456,
+      1.1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=256": {
+     "cxx": [
+      0.005953,
+      2.1e-05,
+      12
+     ],
+     "auto": [
+      0.005953,
+      2.1e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.005966,
+      2e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.007378,
+      1.7e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=384": {
+     "cxx_s1": [
+      0.007126,
+      1.1e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.007389,
+      1.1e-05,
+      12
+     ],
+     "cxx": [
+      0.007394,
+      1.1e-05,
+      12
+     ],
+     "auto": [
+      0.007394,
+      1.1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=512": {
+     "cxx": [
+      0.007487,
+      1.7e-05,
+      12
+     ],
+     "auto": [
+      0.007487,
+      1.7e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.007513,
+      1.4e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.00754,
+      2.3e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=768": {
+     "cxx": [
+      0.008051,
+      2.5e-05,
+      12
+     ],
+     "auto": [
+      0.008051,
+      2.5e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.008071,
+      1.8e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.008154,
+      3.5e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=1024": {
+     "cxx_s8": [
+      0.00851,
+      3.4e-05,
+      12
+     ],
+     "cxx": [
+      0.008528,
+      2.6e-05,
+      12
+     ],
+     "auto": [
+      0.008528,
+      2.6e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.008759,
+      5.6e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=1536": {
+     "cxx_s8": [
+      0.009358,
+      2.2e-05,
+      12
+     ],
+     "cxx": [
+      0.009634,
+      5.9e-05,
+      12
+     ],
+     "auto": [
+      0.009634,
+      5.9e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.009969,
+      3.6e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=6|Hkv=6|mask=none|bias=0|ba=0|kv=paged16|ss=0|q=1|B=64": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto'] (eps 3%), 1 segment(s)",
+    "worst measured regret 0.4%",
+    "T_k=64 B=64 T_q=1: auto (fallback is fastest [fa3 18.3 us, sdpa 29.3 us, reference only])",
+    "T_k=128 B=64 T_q=1: auto (fallback is fastest [fa3 19.1 us, sdpa 38.6 us, reference only])",
+    "T_k=192 B=64 T_q=1: auto (fallback is fastest [fa3 23.8 us, sdpa 48.6 us, reference only])",
+    "T_k=256 B=64 T_q=1: auto (fallback is fastest [fa3 24.5 us, sdpa 58.6 us, reference only])",
+    "T_k=384 B=64 T_q=1: auto (fallback is fastest [fa3 29.5 us, sdpa 77.0 us, reference only])",
+    "T_k=512 B=64 T_q=1: auto (fallback is fastest [fa3 34.3 us, sdpa 95.5 us, reference only])",
+    "T_k=768 B=64 T_q=1: auto (fallback is fastest [fa3 48.2 us, sdpa 130.7 us, reference only])",
+    "T_k=1024 B=64 T_q=1: auto (fallback is fastest [fa3 58.7 us, sdpa 165.8 us, reference only])",
+    "T_k=1536 B=64 T_q=1: auto (fallback is fastest [fa3 79.5 us, sdpa 236.4 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=64": {
+     "cxx_s1": [
+      0.006594,
+      5.1e-05,
+      12
+     ],
+     "cxx": [
+      0.006619,
+      4.3e-05,
+      12
+     ],
+     "auto": [
+      0.006619,
+      4.3e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.006691,
+      3.6e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=128": {
+     "cxx_s8": [
+      0.009281,
+      5.1e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.009294,
+      4.1e-05,
+      12
+     ],
+     "cxx": [
+      0.009306,
+      4.6e-05,
+      12
+     ],
+     "auto": [
+      0.009306,
+      4.6e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=192": {
+     "cxx_s1": [
+      0.010965,
+      2.8e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.010971,
+      5.9e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.010975,
+      5.4e-05,
+      12
+     ],
+     "cxx": [
+      0.010989,
+      4.2e-05,
+      12
+     ],
+     "auto": [
+      0.010989,
+      4.2e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=256": {
+     "cxx": [
+      0.012993,
+      8.2e-05,
+      12
+     ],
+     "auto": [
+      0.012993,
+      8.2e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.013064,
+      6.5e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.015763,
+      0.00013,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=384": {
+     "cxx": [
+      0.017567,
+      5.3e-05,
+      12
+     ],
+     "auto": [
+      0.017567,
+      5.3e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.017593,
+      5.1e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.019771,
+      0.000101,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=512": {
+     "cxx": [
+      0.021766,
+      0.000107,
+      12
+     ],
+     "auto": [
+      0.021766,
+      0.000107,
+      12
+     ],
+     "cxx_s1": [
+      0.021843,
+      0.000173,
+      12
+     ],
+     "cxx_s2": [
+      0.024093,
+      0.000185,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=768": {
+     "cxx": [
+      0.03039,
+      0.000104,
+      12
+     ],
+     "auto": [
+      0.03039,
+      0.000104,
+      12
+     ],
+     "cxx_s1": [
+      0.030426,
+      9.2e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.03244,
+      0.000148,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=1024": {
+     "cxx": [
+      0.03855,
+      7.7e-05,
+      12
+     ],
+     "auto": [
+      0.03855,
+      7.7e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.038706,
+      0.000107,
+      12
+     ],
+     "cxx_s2": [
+      0.040224,
+      9.2e-05,
+      12
+     ],
+     "_l2": "warm"
+    },
+    "T_k=1536": {
+     "cxx": [
+      0.055196,
+      0.000222,
+      12
+     ],
+     "auto": [
+      0.055196,
+      0.000222,
+      12
+     ],
+     "cxx_s1": [
+      0.055248,
+      6.8e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.055566,
+      0.000136,
+      12
+     ],
+     "_l2": "warm"
+    }
+   }
+  },
+  "fmha|op=fmha|dt=half|D=64|H=6|Hkv=6|mask=none|bias=0|ba=0|kv=paged16|ss=0|q=1|B=8": {
+   "regions": [
+    [
+     null,
+     "auto"
+    ]
+   ],
+   "source": "aot",
+   "notes": [
+    "partition: cover ['auto', 'cxx_s1'] (eps 3%), 1 segment(s)",
+    "worst measured regret 11.5%",
+    "T_k=64 B=8 T_q=1: auto (fallback is fastest [fa3 9.6 us, sdpa 24.1 us, reference only])",
+    "T_k=128 B=8 T_q=1: auto (fallback is fastest [fa3 9.7 us, sdpa 27.4 us, reference only])",
+    "T_k=192 B=8 T_q=1: auto (fallback is fastest [fa3 11.3 us, sdpa 31.0 us, reference only])",
+    "T_k=256 B=8 T_q=1: auto (fallback is fastest [fa3 11.3 us, sdpa 34.6 us, reference only])",
+    "T_k=384 B=8 T_q=1: cxx_s1 (1.12x vs auto [fa3 12.9 us, sdpa 42.2 us, reference only])",
+    "T_k=512 B=8 T_q=1: auto (fallback is fastest [fa3 14.3 us, sdpa 49.9 us, reference only])",
+    "T_k=768 B=8 T_q=1: auto (fallback is fastest [fa3 16.3 us, sdpa 64.8 us, reference only])",
+    "T_k=1024 B=8 T_q=1: auto (fallback is fastest [fa3 18.0 us, sdpa 80.9 us, reference only])",
+    "T_k=1536 B=8 T_q=1: auto (fallback is fastest [fa3 27.5 us, sdpa 116.6 us, reference only])"
+   ],
+   "evidence": {
+    "T_k=64": {
+     "cxx_s8": [
+      0.004486,
+      1e-05,
+      12
+     ],
+     "cxx": [
+      0.00449,
+      1.4e-05,
+      12
+     ],
+     "auto": [
+      0.00449,
+      1.4e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.004491,
+      1.3e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=128": {
+     "cxx_s4": [
+      0.004916,
+      1.1e-05,
+      12
+     ],
+     "cxx": [
+      0.004916,
+      1e-05,
+      12
+     ],
+     "auto": [
+      0.004916,
+      1e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.004919,
+      8e-06,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=192": {
+     "cxx_s4": [
+      0.005522,
+      3.2e-05,
+      12
+     ],
+     "cxx": [
+      0.005526,
+      1.5e-05,
+      12
+     ],
+     "auto": [
+      0.005526,
+      1.5e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.005529,
+      1.9e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=256": {
+     "cxx": [
+      0.006108,
+      2.2e-05,
+      12
+     ],
+     "auto": [
+      0.006108,
+      2.2e-05,
+      12
+     ],
+     "cxx_s1": [
+      0.006124,
+      1.3e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.007658,
+      1.1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=384": {
+     "cxx_s1": [
+      0.00738,
+      3.8e-05,
+      12
+     ],
+     "cxx": [
+      0.00823,
+      3.2e-05,
+      12
+     ],
+     "auto": [
+      0.00823,
+      3.2e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.008265,
+      3.6e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=512": {
+     "cxx_s1": [
+      0.008623,
+      2.6e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.008692,
+      2.3e-05,
+      12
+     ],
+     "cxx": [
+      0.008694,
+      2.1e-05,
+      12
+     ],
+     "auto": [
+      0.008694,
+      2.1e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=768": {
+     "cxx": [
+      0.009526,
+      3e-05,
+      12
+     ],
+     "auto": [
+      0.009526,
+      3e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.009566,
+      4.5e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.010187,
+      3.7e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=1024": {
+     "cxx": [
+      0.010681,
+      4.5e-05,
+      12
+     ],
+     "auto": [
+      0.010681,
+      4.5e-05,
+      12
+     ],
+     "cxx_s4": [
+      0.010699,
+      3e-05,
+      12
+     ],
+     "cxx_s2": [
+      0.011631,
+      7.9e-05,
+      12
+     ],
+     "_l2": "rotated"
+    },
+    "T_k=1536": {
+     "cxx_s4": [
+      0.012624,
+      7.1e-05,
+      12
+     ],
+     "cxx": [
+      0.012734,
+      2.4e-05,
+      12
+     ],
+     "auto": [
+      0.012734,
+      2.4e-05,
+      12
+     ],
+     "cxx_s8": [
+      0.013804,
+      2.2e-05,
+      12
+     ],
+     "_l2": "rotated"
+    }
+   }
+  }
+ }
+}

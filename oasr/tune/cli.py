@@ -39,7 +39,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 
 def _cmd_census(args) -> int:
@@ -360,7 +360,13 @@ def _cmd_build_fmha(args, paths: Sequence[str], sm: int) -> int:
     opts = _build_options(args)
     if args.max_points == 24:  # the GEMM default; attention signatures need fewer
         opts.max_points_per_sig = 12
-    tf = build_fmha(merged, sm=sm, opts=opts, base=base, allow_external=args.allow_external)
+    tf = build_fmha(
+        merged,
+        sm=sm,
+        opts=opts,
+        base=base,
+        allow_external=_allow_external_arg(args.allow_external),
+    )
     _write_built(args, tf, out, since)
     return 0
 
@@ -759,6 +765,15 @@ def _cmd_export_misses(args) -> int:
     return 0
 
 
+def _allow_external_arg(value: Optional[str]) -> Union[None, bool, List[str]]:
+    """``--allow-external``: absent (``None``), bare (every external lane) or a comma list."""
+    if value is None:
+        return None
+    if value == "all":
+        return True
+    return [x.strip() for x in value.split(",") if x.strip()]
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="oasr tune", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -838,9 +853,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     b.add_argument(
         "--allow-external",
-        action="store_true",
-        help="fmha: let torch SDPA win a region (it is always measured, as a reference; a "
-        "region it wins is a policy hit at every dispatch)",
+        nargs="?",
+        const="all",
+        default=None,
+        metavar="LANES",
+        help="fmha: let external lanes win a region -- all of them (sdpa, cudnn, fa3, "
+        "flashinfer), or a comma-separated subset.  Each is always measured where it imports, "
+        "as a reference; a region one wins is a policy hit at every dispatch, and is served "
+        "only where that library imports",
     )
     b.add_argument(
         "--note",

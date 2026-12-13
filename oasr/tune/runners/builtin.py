@@ -7,8 +7,9 @@ fast path (a compiled variant looked up by name), so those runners describe
 rather than dispatch.  cuBLAS is the exception: its ``"torch"`` kind is served
 through :meth:`CublasGemm.bind`, the path every further runner takes.
 
-The attention family (``fmha``) dispatches all three of its runners -- the
-CuTeDSL kernel, the C++ kernel, torch SDPA -- inside
+The attention family (``fmha``) dispatches all six of its runners -- the
+CuTeDSL kernel, the C++ kernel, torch SDPA, and the external cuDNN,
+FlashAttention-3 and FlashInfer lanes -- inside
 :func:`oasr.functionals.attention.fmha`, which already owns every lane.
 """
 
@@ -239,6 +240,35 @@ class SdpaFmha(Runner):
         return out
 
 
+class _ExternalFmha(Runner):
+    """An external attention library (``oasr.functionals.attention_external``).
+
+    Dispatched inside :func:`oasr.functionals.attention.fmha` like the others;
+    this describes it -- whether it imports here, and the versions its
+    measurements depend on.  External: a region naming it is a policy hit at
+    dispatch, and a build lets it win one only with ``--allow-external``.
+    """
+
+    family = "fmha"
+    ops = FMHA_OPS
+    traits = RunnerTraits(capturable=True, external=True)
+
+    def __init__(self, lane: str, issue_class: str) -> None:
+        self.name = lane
+        self.kinds = (lane,)
+        self.issue_class = issue_class
+
+    def unavailable(self) -> Optional[str]:
+        from oasr.functionals.attention_external import unavailable
+
+        return unavailable(self.name)
+
+    def versions(self) -> Dict[str, Any]:
+        from oasr.functionals.attention_external import versions
+
+        return versions(self.name)
+
+
 # --------------------------------------------------------------------------
 # The recurrent and gated-MLP paths (``oasr.jit.recurrent_select``,
 # ``oasr.jit.mlp_select``): every path is OASR's own, dispatched by the
@@ -297,6 +327,9 @@ register_runner(OasrScaledMm("scaled_mm_fp8"))
 register_runner(OasrCuteFmha())
 register_runner(OasrCxxFmha())
 register_runner(SdpaFmha())
+register_runner(_ExternalFmha("cudnn", "torch"))
+register_runner(_ExternalFmha("fa3", "fa3"))
+register_runner(_ExternalFmha("flashinfer", "flashinfer"))
 for _runner in (
     # ``auto`` is today's hand-timed rules; owned by the path they default to.
     _FamilyRunner("recurrent", "oasr_scalar", ("scalar", "auto"), compiled=False),

@@ -213,8 +213,14 @@ CUTLASS_REF = _cutlass_ref()
 #: than written out again here: an asset that gains a public source drops off
 #: this list by itself, which is the failure mode the flag exists to prevent
 #: (an allow-list that quietly outlives the gap it documented).
+#: The optional libraries the opt-in attention lanes call (``FLASH_ATTN_3``,
+#: ``FLASHINFER``) are not installed in the image either: FlashAttention-3 is an
+#: hour's source build, and neither is a dependency.
 ALLOW_MISSING: tuple[str, ...] = tuple(
-    sorted(set(modal_assets.NO_PUBLIC_SOURCE) | {"SPEECH_LLM_TINY_REF", "OASR_PARAFORMER_REF"})
+    sorted(
+        set(modal_assets.NO_PUBLIC_SOURCE)
+        | {"SPEECH_LLM_TINY_REF", "OASR_PARAFORMER_REF", "FLASH_ATTN_3", "FLASHINFER"}
+    )
 )
 
 #: Container asset paths derive from the central declarations. Assets without a

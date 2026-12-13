@@ -217,12 +217,19 @@ names a tile, or the heuristic (an illustrative entry):
 `OASR_ATTN_BACKEND=auto` picks one attention lane per process -- the CuTeDSL
 kernel wherever it is built, except that an untuned single-query decode step
 takes the C++ lane on the architectures where a sweep showed it faster (sm120;
-`oasr.jit.attention.DECODE_PREFERS_CXX_SM`) -- and runs it with one tile. Neither lane is right
-everywhere, and neither is its default tile: on an RTX 5090 the C++ lane's
-split-KV is 1.4-3.4x on a Whisper decode step, and inside the CuTeDSL lane a
-32x16 tile is 1.8x the default 64x64 on the U2++ offline encoder. So the choice is
-per shape and joint over `(lane, configuration)`, and it is the `fmha` family of
-the database (`oasr/jit/attention_select.py`):
+`oasr.jit.attention.DECODE_PREFERS_CXX_SM`) -- and runs it with one tile. On
+sm_90 it is the C++ lane (`CXX_PREFERRED_SM`), whose Hopper kernel takes its
+tile from a hand-fitted rule of the shape and the SM count
+(`oasr.jit.fmha.sm90_tile_for`). The CuTeDSL lane's own Hopper kernel runs
+there only when named, and a build does not measure it: a lane that is not the
+process's is unusable to a tuning entry (`attention_select.unusable_reason`).
+Neither lane is right everywhere, and neither is its default tile: on an RTX 5090
+the C++ lane's split-KV is 1.4-3.4x on a Whisper decode step, and inside the
+CuTeDSL lane a 32x16 tile is 1.8x the default 64x64 on the U2++ offline encoder;
+on an H100 a 64x64 Hopper tile is 1.2x the rule's 128x64 on the Paraformer
+encoder at batch 8. So the choice is per shape and joint over
+`(lane, configuration)`, and it is the `fmha` family of the database
+(`oasr/jit/attention_select.py`):
 
 ```json
 "fmha|op=fmha|dt=half|D=64|H=6|Hkv=6|mask=none|bias=0|ba=0|kv=paged16|ss=0|q=1|B=8": {
@@ -240,20 +247,45 @@ the database (`oasr/jit/attention_select.py`):
 - **Configurations.** `cute_m{M}n{N}t{threads}` -- a CuTeDSL tile, seven measured
   (`CUTE_TILES`); `cxx` -- the C++ lane with its own split rule, `cxx_s{n}` with
   `n`-way split-KV (`n=1`: never; a split count is cut to what the key range can
-  use, a pure function of the shape); `sdpa` -- torch's SDPA, an external runner;
-  and `auto`, "measured; today's routing is best here". A paged call takes no tile
-  taller than 64 rows (the paged path pads to 64). What `auto` stands for is part
-  of the file's identity: `ROUTING_REVISION` is folded into the `impl_hash` soft
-  validator, so a file measured before the decode route changed is reported stale.
+  use, a pure function of the shape); `cxx_t{M}x{N}x{stages}` (and
+  `cxx_t{M}x{N}x{stages}_s{n}`) -- the C++ lane's Hopper kernel at a measured tile
+  instead of `sm90_tile_for`'s (see below); the external lanes `sdpa`, `cudnn`,
+  `fa3` and `flashinfer` (see [External lanes](#external-attention-lanes)); and
+  `auto`, "measured; today's routing is best here". A paged call takes no CuTeDSL
+  tile taller than 64 rows (the paged path pads to 64). What `auto` stands for is
+  part of the file's identity: `ROUTING_REVISION`, `oasr/jit/fmha.py` (which holds
+  `sm90_tile_for`) and the external lanes' module are folded into the `impl_hash`
+  soft validator, so a file measured before the routing changed is reported stale.
+- **Hopper tiles.** `oasr.jit.fmha.SM90_TUNED_TILES` lists the tiles a build may
+  measure per head dim: 64x64, 128x64, 128x128, 192x64 and 192x128 at D=64, and
+  64x64, 64x128, 128x64 and 128x128 at D=128, all two-stage. It leaves out the
+  tiles that spill in every variant: D=64 64x128 (two CTAs an SM cap it at 128
+  registers) and any three-warpgroup tile at D=128. Two listed tiles spill only
+  in masked variants -- D=128 64x128 when causal or windowed, D=64 128x128 when
+  windowed -- and are measured like the rest, so a spilling variant simply
+  loses. A bias narrows a tile in the launcher
+  (`sm90_fit_bias`), so the build measures each *fitted* tile once. A tile is
+  refused where the Hopper kernel does not run: off sm_90, under
+  `OASR_FMHA_SM90=0`, for a page that is not whole 16-row TMA boxes, and for a
+  single-query decode step, which is not tuned by tile: the Hopper kernel runs
+  it as one 64-row tile of its packed query heads, and the decode kernel, which
+  serves what TMA cannot address, has no tile
+  (`attention_select.cxx_tile_refusal`). A call whose strides TMA cannot address
+  runs the Ampere-class collective, as it would untuned. The AOT list compiles
+  `sm90_tile_for`'s tiles and every tile the shipped `sm90/fmha.json` names
+  (`sm90_shipped_tiles`), so a tuned region never meets a cold JIT in a wheel.
 - **Resolution** (`tuned_choice`, called by `oasr.fmha`): only when nobody named
   a lane -- `OASR_ATTN_BACKEND=auto` and no `backend=` -- and only for fp16 / bf16
   dense or paged calls; `fmha_varlen` and the fp8 KV cache keep their own routing.
   User tier, then system; a choice this process cannot serve (a CuTeDSL tile for a
   windowed call, a lane not built here) is warned about once and falls through.
   With no `fmha` file the lookup returns at once (an epoch compare). Memoised per `(epoch,
-  shape)`, counted by tier (`auto` = untuned) and by runner; an `sdpa` region is a
-  policy hit (`tuned-sdpa:fmha.fmha`). `oasr.fmha(..., backend=AttnChoice(...))`
-  names a lane *with* its configuration.
+  shape)`, counted by tier (`auto` = untuned) and by runner; a region naming an
+  external lane is a policy hit (`tuned-sdpa:fmha.fmha`, `tuned-fa3:fmha.fmha`, ...).
+  A region names a signature, not a call, so an external lane can still refuse a
+  call in it (FlashInfer given per-row lengths): that call runs as untuned, and
+  the refusal is counted and named in `fmha_coverage_report()`.
+  `oasr.fmha(..., backend=AttnChoice(...))` names a lane *with* its configuration.
 - **Numerics.** The lanes compute in a different order, so a table can change a
   transcript at the rounding level: gate it with the WER references, as any
   attention change. Graph and eager agree, because the choice is a function of
@@ -278,9 +310,75 @@ the database (`oasr/jit/attention_select.py`):
   configuration that can serve each point through `oasr.fmha` itself, under the
   shared protocol, numerics-gated against an fp32 SDPA reference (within four
   times torch's own half-precision error), and partitions against the `auto`
-  pseudo-arm. SDPA is always measured and logged; it may win a region only with
-  `--allow-external`. The file's provenance records census-weighted attention
-  time for `auto`, the table, and the table with SDPA.
+  pseudo-arm. A dense bias is built as the layers build it, its rows padded to a
+  multiple of 8 (`_BIAS_ROW_ALIGN`): an exactly-`T_k`-wide bias at an odd `T_k`
+  measures the unaligned fallback, which production never runs for an aligned
+  signature. Every external lane that imports is measured and logged, and the
+  build note of each point lists them; one may win a region only when allowed --
+  `--allow-external` for all of them, `--allow-external fa3,cudnn` for some. The
+  provenance records each external lane's status (`selectable`, `measured as a
+  reference only`, or why it is unavailable) and census-weighted attention time
+  for `auto`, the table, the table with SDPA, and the table with every external
+  lane (`with_external`): what allowing them would buy, measured either way.
+- **The shipped sm_90 table** (`oasr/tune/db/sm90/fmha.json`) was built from
+  H100 censuses of every architecture that reaches `fmha` -- U2++ offline and
+  streaming, Whisper's decoder, Paraformer, Nemotron streaming and Qwen2-Audio --
+  with the external lanes as references only. `sm90_tile_for` is right for all
+  but one signature: the table moves Qwen2-Audio's batch-1 encoder to a 64x64
+  tile. Earlier tables also named a 64x64 tile for the Paraformer encoder and
+  a split for Qwen2-Audio's batch-1 decode step; the rule now counts its grid
+  in waves and runs a decode step on the Hopper kernel, and measured best as
+  it is for both. A shipped
+  table names only OASR's own lanes (a test holds it to that): a region naming an
+  optional library would describe a process other than the one most installs
+  run.
+
+### External attention lanes
+
+`oasr.functionals.attention_external` serves an `fmha` call on a library instead
+of OASR's kernels: `cudnn` (SDPA's cuDNN backend, forced), `fa3`
+(FlashAttention-3, sm_90 only) and `flashinfer` (its batch prefill). None is a
+dependency. Each runs only where it is asked for: `oasr.fmha(..., backend="fa3")`,
+which raises `NotImplementedError` naming the reason when the lane cannot serve
+the call, or a tuning region built with `--allow-external`, which runs as untuned
+instead. A region naming a library that does not import here is unusable and
+falls through to the next tier, so a file built on a box with FlashAttention-3
+stays valid on one without it.
+
+A lane serves a call only where it computes `fmha`'s semantics exactly:
+
+| | bias | causal / window | per-row lengths, left pad | paged K/V | decode step |
+|---|---|---|---|---|---|
+| `cudnn` | yes | yes | yes (one mask) | gathered dense first | refused |
+| `fa3` | refused | `T_q == T_k`, dense, no lengths | yes (`seqused_k`, `leftpad_k`) | yes | yes |
+| `flashinfer` | refused | causal only, as `fa3` | refused | refused | yes |
+
+`fmha`'s causal and window diagonals are top-left; FlashAttention-3's and
+FlashInfer's are bottom-right, aligned to each row's valid length, and the two
+agree only on dense self-attention with no row lengths. cuDNN's single-query
+path is refused because it is not run-to-run reproducible on sm_90
+(`oasr.functionals.attention.sdpa`). Empty rows come back as zeros on all three,
+as on the fused lanes. Every refusal reads shapes, strides and which optional
+tensors were passed, never device data or capture state, and each lane writes
+into the caller's `out`, so all three capture into a CUDA graph.
+
+Two costs a steady-state measurement cannot see:
+
+- **cuDNN** builds an execution plan the first time it meets a shape (38-41 ms on
+  H100), so an eager stream of new key lengths pays it per call; a graphed shape
+  pays it once, at capture.
+- **FlashInfer** plans a wrapper per shape on the host (about 0.7 ms) and keeps it,
+  with its plan buffers, for the life of the process, because a captured graph
+  reads the plan at the address it was captured with. One 128 MiB float
+  workspace is shared per device.
+
+To measure them, install them into the environment the build runs in --
+FlashAttention-3 from `hopper/` of Dao-AILab/flash-attention, FlashInfer as
+`flashinfer-python` -- and `oasr tune build` logs them as references. Their
+library versions are soft validators of a file that selects them. The suite
+declares both as assets (`FLASH_ATTN_3`, `FLASHINFER` in `tests/assets.py`);
+`tests/kernels/test_fmha_external.py` checks every lane against the SDPA oracle on
+one table of calls, its named refusals, graph replay and the tuned fall-back.
 
 ### Recurrent and gated-MLP paths (`recurrent`, `gated_mlp`)
 
@@ -440,6 +538,9 @@ config's `"kind"` is owned by exactly one runner of its family.
 | `gemm` | `cublas` | `torch` | **yes** | `Runner.bind` → `oasr.functionals.gemm_torch` |
 | `conv1d` | `oasr_cutlass` | `cutlass`, `default` | no | the family's own resolver |
 | `scaled_mm`, `scaled_mm_fp8` | `oasr_cutlass` | `cutlass`, `heuristic` | no | the family's own resolver |
+| `fmha` | `oasr_cute` | `cute`, `auto` | no | `oasr.fmha`'s tuned choice |
+| `fmha` | `oasr_cxx` | `cxx` (split, Hopper tile) | no | `oasr.fmha`'s tuned choice |
+| `fmha` | `sdpa`, `cudnn`, `fa3`, `flashinfer` | the runner's name | **yes** | `oasr.fmha` → `oasr.functionals.attention_external` (`sdpa`: torch's own pick) |
 
 **What a runner declares.** `RunnerTraits`: `capturable` (may serve a shape a
 captured graph reaches), `batch_invariant` (a runner-wide guarantee that rows do

@@ -27,6 +27,7 @@ AUDIO = "audio"  # wav files to transcribe
 REFERENCE = "reference"  # an upstream implementation or a captured oracle
 GRAPH = "graph"  # a decoding graph (HLG / lang dir)
 BUILD = "build"  # a compiled extension `pip install -e .` produces
+LIBRARY = "library"  # an optional third-party library an opt-in kernel lane calls
 
 #: Optional single root holding the reference layout of every asset below.
 ROOT_ENV = "OASR_ASSET_ROOT"
@@ -55,7 +56,7 @@ class Asset:
     probe: Optional[Callable[[Path], bool]] = None
     #: One line on how to obtain it, shown when the asset is missing.
     how: str = ""
-    #: For a ``BUILD`` asset: the extension module.  It has no path to point at,
+    #: For a ``BUILD`` or ``LIBRARY`` asset: the module.  It has no path to point at,
     #: so ``env`` is only its name here; it is present when the module imports
     #: and carries every name in ``attrs`` (its pybind submodules, which a build
     #: from an older tree may lack).
@@ -247,6 +248,20 @@ _ASSET_LIST: List[Asset] = [
         module="oasr._C",
         attrs=("alignment", "decoder", "streaming"),
         how="pip install -e . builds it; a fresh checkout or `git clean -x` has none",
+    ),
+    Asset(
+        env="FLASH_ATTN_3",
+        kind=LIBRARY,
+        what="FlashAttention-3 (the flash_attn_3 package): the opt-in fa3 attention lane",
+        module="flash_attn_3",
+        how="build hopper/ of Dao-AILab/flash-attention (`python setup.py install`); sm_90 only",
+    ),
+    Asset(
+        env="FLASHINFER",
+        kind=LIBRARY,
+        what="FlashInfer (the flashinfer package): the opt-in flashinfer attention lane",
+        module="flashinfer",
+        how="pip install flashinfer-python",
     ),
     Asset(
         env="CUTLASS_DIR",

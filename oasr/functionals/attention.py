@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import functools
 import threading
-from typing import Optional, Union
+from typing import Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -28,6 +28,8 @@ from oasr.jit.attention import (
     select_backend,
 )
 from oasr.jit.attention_select import AttnChoice as _AttnChoice, tuned_choice as _tuned_choice
+
+from . import attention_external as _attn_ext
 
 __all__ = ["fmha", "fmha_varlen"]
 
@@ -69,6 +71,7 @@ from oasr.jit.cute_runtime import current_stream as _current_stream
 _dummy_bias_cache: dict = {}
 _dummy_block_table_cache: dict = {}
 _dummy_bias_offsets_cache: dict = {}
+_dummy_partial_cache: dict = {}
 
 # Must match the kernel tile. Paged bias reads full tiles, so padding is required
 # to keep every read in bounds, especially with graph-pool allocations.
@@ -413,6 +416,29 @@ def _sdpa_reference(
         n_repeat = H // H_kv
         k = k.repeat_interleave(n_repeat, dim=1)
         v = v.repeat_interleave(n_repeat, dim=1)
+    full_mask, causal = _sdpa_mask(
+        q, T_kv, attn_bias, cache_seqlens, causal, cache_seqstarts, window_left, window_right
+    )
+    return sdpa(q, k, v, attn_mask=full_mask, is_causal=causal, scale=softmax_scale)
+
+
+def _sdpa_mask(
+    q: torch.Tensor,
+    T_kv: int,
+    attn_bias: Optional[torch.Tensor],
+    cache_seqlens: Optional[torch.Tensor],
+    causal: bool,
+    cache_seqstarts: Optional[torch.Tensor],
+    window_left: int,
+    window_right: int,
+) -> Tuple[Optional[torch.Tensor], bool]:
+    """``(attn_mask, is_causal)`` that make SDPA compute :func:`fmha`'s semantics.
+
+    Shared by the reference and the cuDNN lane
+    (:mod:`oasr.functionals.attention_external`), so the two cannot disagree on
+    what a bias, a length, a left pad, a causal diagonal or a window means.
+    """
+    B, _, T_q, _ = q.shape
 
     # ``attn_bias`` may be padded along the T_q / T_k axes (callers pad up
     # to the cute kernel's (M_BLOCK, N_BLOCK) tile size so the kernel's
@@ -455,12 +481,63 @@ def _sdpa_reference(
         full_mask.masked_fill_(upper.view(1, 1, T_q, T_kv), float("-inf"))
         causal = False
 
-    return sdpa(q, k, v, attn_mask=full_mask, is_causal=causal, scale=softmax_scale)
+    return full_mask, causal
 
 
 # ---------------------------------------------------------------------------
 # Validation (single-pass; only run when validate=True)
 # ---------------------------------------------------------------------------
+
+
+#: Every lane ``fmha(..., backend=...)`` takes by name.
+_BACKENDS = ("sdpa", "cute", "cxx") + _attn_ext.LANES
+
+
+def _unpack_choice(
+    choice: _AttnChoice,
+) -> Tuple[str, Optional[tuple], Optional[int], Optional[tuple]]:
+    """``(lane, CuTeDSL tile, split-KV, Hopper tile)`` of a measured or named choice."""
+    if choice.lane == "cute":
+        # Split-KV means something only to the CuTeDSL Hopper kernel; the
+        # Ampere-class one runs the choice unsplit.
+        return (
+            choice.lane,
+            (choice.m_block, choice.n_block, choice.threads),
+            choice.splits,
+            None,
+        )
+    if choice.lane == "cxx":
+        return choice.lane, None, choice.splits, (tuple(choice.tile) or None)
+    return choice.lane, None, None, None
+
+
+def _untuned_backend(
+    q: torch.Tensor, *, D: int, paged: bool, causal: bool, windowed: bool, has_bias: bool
+) -> str:
+    """The lane an untuned, unnamed call runs: what a table's ``"auto"`` stands for.
+
+    ``fmha_backend_for`` degrades to a lane that can serve the call rather than
+    raising; a *named* backend skips this deliberately.
+    ``oasr.jit.attention_select._routed_lane`` is the same rule.
+    """
+    half = q.dtype in (torch.float16, torch.bfloat16)
+    dtype_str = "float16" if q.dtype is torch.float16 else "bfloat16"
+    if windowed and half:
+        return fmha_backend_for(
+            head_dim=D, dtype_str=dtype_str, paged=paged, causal=causal, local=windowed
+        )
+    if half and q.size(2) == 1 and not has_bias and not causal:
+        # A decode step: the lane that splits its keys, where measured
+        # (`fmha_decode_backend`).
+        return fmha_decode_backend(head_dim=D, dtype_str=dtype_str, paged=paged)
+    backend = select_backend()
+    if backend == "cxx" and half:
+        # `auto` resolved to the C++ lane (`CXX_PREFERRED_SM`), which has no
+        # second fused lane behind it: a head dim it cannot tile degrades to
+        # SDPA here instead of raising in the launcher.  A *named* `cxx` still
+        # requires it.
+        backend = fmha_backend_for(head_dim=D, dtype_str=dtype_str, paged=paged, causal=causal)
+    return backend
 
 
 def _validate_inputs(
@@ -748,9 +825,12 @@ def fmha(
     # flip; this argument is what makes a parametrised test fixture or an
     # interleaved benchmark arm affordable.
     windowed = window_left >= 0 or window_right >= 0
+    half = q.dtype in (torch.float16, torch.bfloat16)
     # The measured choice's lane configuration, when a tuning file names one.
     tile: Optional[tuple] = None
     splits: Optional[int] = None
+    sm90_tile: Optional[tuple] = None
+    tuned = False
 
     if backend is None:
         # Nobody named one, so the shape gets a say.  First the measured
@@ -758,7 +838,6 @@ def fmha(
         # `fmha` tuning file is loaded, and never consulted when
         # OASR_ATTN_BACKEND names a lane -- naming one means requiring it.
         choice = None
-        half = q.dtype in (torch.float16, torch.bfloat16)
         if half and _jit_attention._BACKEND_MODE == "auto":
             choice = _tuned_choice(
                 "float16" if q.dtype is torch.float16 else "bfloat16",
@@ -775,54 +854,53 @@ def fmha(
                 attn_bias is not None and attn_bias.size(-1) % 2 == 0,
             )
         if choice is not None:
-            backend = choice.lane
-            if backend == "cute":
-                tile = (choice.m_block, choice.n_block, choice.threads)
-            elif backend == "cxx":
-                splits = choice.splits
+            tuned = True
+            backend, tile, splits, sm90_tile = _unpack_choice(choice)
         else:
-            # `fmha_backend_for` degrades to a lane that can serve the call
-            # rather than raising.  A *named* backend skips this deliberately.
-            if windowed and half:
-                backend = fmha_backend_for(
-                    head_dim=D,
-                    dtype_str="float16" if q.dtype is torch.float16 else "bfloat16",
-                    paged=paged,
-                    causal=causal,
-                    local=windowed,
-                )
-            elif half and T_q == 1 and attn_bias is None and not causal:
-                # A decode step: the lane that splits its keys, where measured
-                # (`fmha_decode_backend`).  `attention_select._routed_lane` is the
-                # same rule, so a table's "auto" means what this branch runs.
-                backend = fmha_decode_backend(
-                    head_dim=D,
-                    dtype_str="float16" if q.dtype is torch.float16 else "bfloat16",
-                    paged=paged,
-                )
-            else:
-                backend = select_backend()
-                if backend == "cxx" and half:
-                    # `auto` resolved to the C++ lane (`CXX_PREFERRED_SM`), which
-                    # has no second fused lane behind it: a head dim it cannot
-                    # tile degrades to SDPA here instead of raising in the
-                    # launcher.  A *named* `cxx` still requires it.
-                    backend = fmha_backend_for(
-                        head_dim=D,
-                        dtype_str="float16" if q.dtype is torch.float16 else "bfloat16",
-                        paged=paged,
-                        causal=causal,
-                    )
+            backend = _untuned_backend(
+                q,
+                D=D,
+                paged=paged,
+                causal=causal,
+                windowed=windowed,
+                has_bias=attn_bias is not None,
+            )
     elif isinstance(backend, _AttnChoice):
         # A lane *and* its configuration, named: what the tuner's arms and the
         # tests call.  Required like a named lane -- there is no fallback.
-        if backend.lane == "cute":
-            tile = (backend.m_block, backend.n_block, backend.threads)
-        elif backend.lane == "cxx":
-            splits = backend.splits
-        backend = backend.lane
-    elif backend not in ("sdpa", "cute", "cxx"):
-        raise ValueError(f"fmha: unknown backend {backend!r}")
+        backend, tile, splits, sm90_tile = _unpack_choice(backend)
+    elif backend not in _BACKENDS:
+        raise ValueError(f"fmha: unknown backend {backend!r}; expected one of {_BACKENDS}")
+
+    if backend in _attn_ext.LANES and half:
+        # An external library (`oasr.functionals.attention_external`), named or
+        # chosen by an `--allow-external` tuning file.  It serves the call only
+        # where it computes fmha's semantics exactly; named, a refusal raises,
+        # and tuned, the call runs as untuned -- a function of the call's
+        # shapes and optional arguments, never of capture state (rule 11).
+        why = _attn_ext.run(
+            backend,
+            q,
+            k,
+            v,
+            out,
+            softmax_scale=softmax_scale,
+            attn_bias=attn_bias,
+            cache_seqlens=cache_seqlens,
+            cache_seqstarts=cache_seqstarts,
+            block_table=block_table,
+            causal=causal,
+            window_left=window_left,
+            window_right=window_right,
+        )
+        if why is None:
+            return out
+        if not tuned:
+            raise NotImplementedError(f"fmha: backend {backend!r} cannot serve this call: {why}")
+        _attn_ext.note_refusal(backend, why)
+        backend = _untuned_backend(
+            q, D=D, paged=paged, causal=causal, windowed=windowed, has_bias=attn_bias is not None
+        )
 
     if backend == "cxx" and q.dtype in (torch.float16, torch.bfloat16):
         return _call_cxx(
@@ -846,6 +924,7 @@ def fmha(
             window_left=window_left,
             window_right=window_right,
             splits=splits,
+            sm90_tile=sm90_tile,
         )
 
     # The CuTeDSL kernel has no per-row sliding window -- its `local` axis is
@@ -885,7 +964,19 @@ def fmha(
         return out
 
     if block_table is not None:
-        attn_bias, block_table = _pad_paged_inputs(attn_bias, block_table, block_size=block_size)
+        m_tile, n_tile, _ = tile if tile is not None else _CUTE_DEFAULT_TILE
+        # The CuTeDSL lane's warp-specialized kernel predicates its bias reads
+        # and resolves each TMA box's page against the stream's length, so it
+        # needs neither half of the padding -- and the cut, which floors to whole
+        # pages, would drop the last page of one larger than a K tile, a page the
+        # Ampere-class kernel cannot take and this one can.  Untuned, the tile
+        # `_call_cute_dsl` picks runs on it exactly when 64 x 64 would.
+        if not _cute_hopper_runs(
+            D=D, paged=True, block_size=block_size, m_block=int(m_tile), n_block=int(n_tile)
+        ):
+            attn_bias, block_table = _pad_paged_inputs(
+                attn_bias, block_table, block_size=block_size
+            )
     return _call_cute_dsl(
         q,
         k,
@@ -906,6 +997,7 @@ def fmha(
         block_table=block_table,
         causal=causal,
         tile=tile,
+        splits=splits,
     )
 
 
@@ -1652,6 +1744,7 @@ def _call_cxx(
     window_left: int = -1,
     window_right: int = -1,
     splits: Optional[int] = None,
+    sm90_tile: Optional[tuple] = None,
 ) -> torch.Tensor:
     """Invoke the C++ CUTLASS/CuTe kernel.
 
@@ -1665,6 +1758,11 @@ def _call_cxx(
     ``None`` or 0 takes the lane's own rule, 1 never splits, ``s`` splits up to
     ``s`` ways -- fewer when the K range is too short to give each split
     ``MIN_BLOCKS_PER_SPLIT`` tiles, a pure function of the shape again.
+
+    ``sm90_tile`` is a measured Hopper-kernel tile ``(block_m, block_n,
+    stages)``: on sm_90 it replaces ``sm90_tile_for``'s rule for a call the
+    Hopper kernel serves, and means nothing to a call it does not (a decode
+    step, a view TMA cannot address), which runs as an untuned one would.
     """
     from oasr.jit.fmha import get_fmha_fn
 
@@ -1681,11 +1779,84 @@ def _call_cxx(
     if _needs_operand_copy(out):
         out = torch.empty(out.shape, dtype=out.dtype, device=out.device)
 
+    # --- sm_90: a single-query step on the Hopper lane ----------------------
+    # One query row, no bias, no mask but the key window.  A grouped call's
+    # query heads are packed into the rows of one tile -- `(B, H, 1, D)` viewed
+    # as `(B, H_kv, H / H_kv, D)`, a prefill of `H / H_kv` rows over the KV
+    # heads -- so each K/V row is read once for the group, by wgmma, where the
+    # decode kernel below reads it once per query head on CUDA cores.  Measured
+    # (`sm90_single_query_splits`): 0.49x the decode kernel's time grouped,
+    # 0.91x ungrouped.  What TMA cannot address keeps the decode kernel.
+    if T_q == 1 and attn_bias is None and not causal and not local:
+        packed = _sm90_pack_single_query(
+            q, k, v, out, B=B, H=H, H_kv=H_kv, D=D, dtype_str=dtype_str, paged=paged
+        )
+        if packed is not None:
+            from oasr.jit.fmha import (
+                Sm90Tile,
+                sm90_clamp_splits,
+                sm90_single_query_splits,
+                sm90_tile_for,
+            )
+
+            q_rows, out_rows = packed
+            rows = H // H_kv
+            tile = (
+                Sm90Tile(*sm90_tile)
+                if sm90_tile is not None
+                else sm90_tile_for(
+                    D,
+                    T_q=rows,
+                    T_k=T_k,
+                    has_bias=False,
+                    causal=False,
+                    local=False,
+                    batch_heads=B * H_kv,
+                    num_sms=_multiprocessor_count(),
+                )
+            )
+            if splits:
+                n = sm90_clamp_splits(splits, T_k=T_k, tile=tile)
+            else:
+                n = sm90_single_query_splits(
+                    cta_count=B * H_kv * -(-rows // tile.block_m),
+                    T_k=T_k,
+                    head_dim=D,
+                    tile=tile,
+                    num_sms=_multiprocessor_count(),
+                )
+            _call_sm90(
+                q_rows,
+                k,
+                v,
+                out_rows,
+                dtype_str=dtype_str,
+                D=D,
+                T_q=rows,
+                T_k=T_k,
+                paged=paged,
+                softmax_scale=softmax_scale,
+                attn_bias=None,
+                cache_seqlens=cache_seqlens,
+                cache_seqstarts=cache_seqstarts,
+                block_table=block_table,
+                causal=False,
+                local=False,
+                window_left=-1,
+                window_right=-1,
+                splits=n,
+                tile=(tile.block_m, tile.block_n, tile.stages),
+            )
+            if out_target is not out:
+                out_target.copy_(out)
+            return out_target
+
     # --- a single-query decode step: the CUDA-core decode kernel ------------
     # One query row, no bias, no mask but the key window -- where the kernel is
     # built (`decode_supported`: sm_90+ for its cluster merge, measured on
-    # sm_120).  Its split count is a pure function of shape and SM count, like
-    # the MMA path's (rule 11); a measured `cxx_s{n}` caps it the same way.
+    # sm_120) and, on sm_90, where the Hopper lane above cannot address it.
+    # Its split count is a pure function of shape and SM count, like the MMA
+    # path's (rule 11); a measured `cxx_s{n}` caps it the same way.
     if T_q == 1 and attn_bias is None and not causal and not local:
         from oasr.jit.fmha import (
             clamp_decode_splits,
@@ -1714,6 +1885,64 @@ def _call_cxx(
                 out_target.copy_(out)
             return out_target
 
+    # --- sm_90: the warp-specialized wgmma/TMA lane ------------------------
+    # Same semantics and arguments as the Ampere-class collective below; it
+    # takes every call TMA can address (`_sm90_lane_serves`), with its tile
+    # chosen from the shape and the SM count alone (`sm90_tile_for`, rule 11),
+    # and its key range split by that tile's grid (`sm90_splits`), not the
+    # Ampere-class one the C++ lane's own count assumes.
+    if _sm90_lane_serves(q, k, v, out, D=D, dtype_str=dtype_str, paged=paged):
+        from oasr.jit.fmha import Sm90Tile, sm90_clamp_splits, sm90_splits, sm90_tile_for
+
+        masked_call = causal or local
+        tile = (
+            Sm90Tile(*sm90_tile)
+            if sm90_tile is not None
+            else sm90_tile_for(
+                D,
+                T_q=T_q,
+                T_k=T_k,
+                has_bias=attn_bias is not None,
+                causal=causal and not local,
+                local=local,
+                batch_heads=B * H,
+                num_sms=_multiprocessor_count(),
+            )
+        )
+        if masked_call:
+            splits = 1  # split variants are rendered for unmasked attention only
+        elif not splits:
+            splits = sm90_splits(
+                batch_heads=B * H, T_q=T_q, T_k=T_k, tile=tile, num_sms=_multiprocessor_count()
+            )
+        elif splits > 1:
+            splits = sm90_clamp_splits(splits, T_k=T_k, tile=tile)
+        _call_sm90(
+            q,
+            k,
+            v,
+            out,
+            dtype_str=dtype_str,
+            D=D,
+            T_q=T_q,
+            T_k=T_k,
+            paged=paged,
+            softmax_scale=softmax_scale,
+            attn_bias=attn_bias,
+            cache_seqlens=cache_seqlens,
+            cache_seqstarts=cache_seqstarts,
+            block_table=block_table,
+            causal=causal and not local,
+            local=local,
+            window_left=window_left,
+            window_right=window_right,
+            splits=splits,
+            tile=(tile.block_m, tile.block_n, tile.stages),
+        )
+        if out_target is not out:
+            out_target.copy_(out)
+        return out_target
+
     # --- split-KV (flash decoding) ---------------------------------------
     # Worth it exactly when the unsplit grid cannot fill the machine, which at
     # these shapes means a decode step: `B*H*m_blocks` CTAs against 170 SMs.
@@ -1724,6 +1953,7 @@ def _call_cxx(
         splits = _split_count(B=B, H=H, T_q=T_q, T_k=T_k, D=D, causal=causal, local=local)
     elif splits > 1:
         splits = _clamp_splits(splits, T_k=T_k, D=D, causal=causal, local=local)
+
     if splits > 1:
         fn = get_fmha_fn(
             dtype_str=dtype_str,
@@ -1783,6 +2013,202 @@ def _call_cxx(
     if out_target is not out:
         out_target.copy_(out)
     return out_target
+
+
+def _sm90_lane_serves(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    D: int,
+    dtype_str: str,
+    paged: bool,
+) -> bool:
+    """Does the Hopper lane take this call?
+
+    sm_90, head dim 64 or 128, ``OASR_FMHA_SM90`` not ``0``, and what TMA can
+    address: 16-byte aligned bases and strides for q, k, v and the output, and
+    pages of a multiple of 16 rows.  The launcher's own check
+    (``fmhaSm90Addressable``) is the same rule; it refuses rather than falls
+    back, so asking first is what keeps a misaligned view on the Ampere-class
+    collective instead of raising.  The bias needs nothing: an unaligned one is
+    read from global memory instead of through TMA.
+    """
+    from oasr.jit.fmha import sm90_cell_supported, sm90_lane_enabled
+
+    if D not in (64, 128) or not sm90_lane_enabled():
+        return False
+    if not sm90_cell_supported(sm=_target_sm(), dtype_str=dtype_str, head_dim=D):
+        return False
+    for t in (q, k, v, out):
+        if t.data_ptr() % _VECTOR_BYTES:
+            return False
+        if any((st * t.element_size()) % _VECTOR_BYTES for st in t.stride()[:-1]):
+            return False
+    return not paged or k.size(1) % 16 == 0
+
+
+def _sm90_pack_single_query(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    B: int,
+    H: int,
+    H_kv: int,
+    D: int,
+    dtype_str: str,
+    paged: bool,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """A single-query step as the Hopper lane's rows, or ``None`` if it cannot take it.
+
+    ``q`` and ``out`` are ``(B, H, 1, D)``; the views returned are
+    ``(B, H_kv, H / H_kv, D)``: each KV head's query heads become the rows of
+    one unmasked prefill, which computes the same thing because nothing but
+    the key window masks a decode step and every row sees the same keys.
+    Dropping the length-1 query axis and splitting the head axis is always a
+    view, never a copy.  ``None`` when the lane does not serve the views
+    (``_sm90_lane_serves``: not sm_90, a head dim it is not built for, or
+    something TMA cannot address).
+    """
+    if B <= 0 or H_kv <= 0 or H % H_kv:
+        return None
+    try:
+        q_rows = q.view(B, H_kv, H // H_kv, D)
+        out_rows = out.view(B, H_kv, H // H_kv, D)
+    except RuntimeError:
+        return None
+    if not _sm90_lane_serves(q_rows, k, v, out_rows, D=D, dtype_str=dtype_str, paged=paged):
+        return None
+    return q_rows, out_rows
+
+
+#: Columns a re-staged bias row is padded to: 16 bytes of a 16-bit dtype.
+_SM90_BIAS_ROW = 8
+
+
+def _sm90_bias_rows(bias: torch.Tensor) -> torch.Tensor:
+    """Re-stage a bias whose rows start on odd 2-byte boundaries into 16-byte rows.
+
+    Such a bias (an odd row stride) cannot ride the Hopper lane's TMA stage and
+    is read element by element instead, which on H100 cost 117 us against 23 us
+    for the same values in aligned rows (U2++ offline, ``B = 64``, ``T = 249``).
+    One copy into rows padded to ``_SM90_BIAS_ROW`` columns costs a read and a
+    write of the bias and wins every time the rows are odd; rows that are only
+    4-byte aligned already load in pairs, and there the copy measured slower,
+    so those are left alone.  Broadcast (stride-0) dimensions stay broadcast.
+    The padding columns lie outside the view handed on, so the kernel never
+    reads them (TMA zero-fills past the view's extent).
+
+    A pure function of the layout, never of capture state (rule 11); the
+    buffer comes from torch's allocator, so a captured graph owns it.
+    """
+    if bias.stride(-2) % 2 == 0 or bias.size(-2) <= 1:
+        return bias
+    index = tuple(slice(0, 1) if st == 0 else slice(None) for st in bias.stride()[:-2])
+    base = bias[index]
+    width = base.size(-1)
+    padded = -(-width // _SM90_BIAS_ROW) * _SM90_BIAS_ROW
+    staged = torch.empty(*base.shape[:-1], padded, dtype=base.dtype, device=base.device)
+    staged = staged[..., :width]
+    staged.copy_(base)
+    return staged.expand(bias.shape)
+
+
+def _call_sm90(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    dtype_str: str,
+    D: int,
+    T_q: int,
+    T_k: int,
+    paged: bool,
+    softmax_scale: float,
+    attn_bias: Optional[torch.Tensor],
+    cache_seqlens: Optional[torch.Tensor],
+    cache_seqstarts: Optional[torch.Tensor],
+    block_table: Optional[torch.Tensor],
+    causal: bool,
+    local: bool,
+    window_left: int,
+    window_right: int,
+    splits: int,
+    tile: Optional[tuple] = None,
+) -> None:
+    """Invoke the Hopper lane (``include/oasr/attention/fmha_kernel_sm90.h``).
+
+    ``tile`` is a measured ``(block_m, block_n, stages)``; ``None`` takes the
+    lane's rule (``sm90_tile_for``).  Either way a bias variant runs it fitted
+    (``sm90_fit_bias``, in the launcher).
+    """
+    from oasr.jit.fmha import Sm90Tile, get_fmha_sm90_fn, sm90_tile_for
+
+    if attn_bias is not None:
+        attn_bias = _sm90_bias_rows(attn_bias)
+
+    if tile is None:
+        rule = sm90_tile_for(
+            D,
+            T_q=T_q,
+            T_k=T_k,
+            has_bias=attn_bias is not None,
+            causal=causal,
+            local=local,
+            batch_heads=q.size(0) * q.size(1),
+            num_sms=_multiprocessor_count(),
+        )
+    else:
+        rule = Sm90Tile(*tile)
+    fn = get_fmha_sm90_fn(
+        dtype_str=dtype_str,
+        head_dim=D,
+        causal=causal,
+        local=local,
+        has_bias=attn_bias is not None,
+        paged=paged,
+        split=splits > 1,
+        tile=(rule.block_m, rule.block_n, rule.stages),
+    )
+    if splits > 1:
+        # Graph-safe workspace from torch's allocator, as for the Ampere lane.
+        B, H = q.size(0), q.size(1)
+        o_partial = torch.empty((splits, B, H, T_q, D), dtype=torch.float32, device=q.device)
+        lse_partial = torch.empty((splits, B, H, T_q), dtype=torch.float32, device=q.device)
+        fn(
+            out,
+            o_partial,
+            lse_partial,
+            q,
+            k,
+            v,
+            attn_bias,
+            cache_seqlens,
+            cache_seqstarts,
+            block_table,
+            int(splits),
+            float(softmax_scale),
+            int(window_left),
+            int(window_right),
+        )
+        return
+    fn(
+        out,
+        q,
+        k,
+        v,
+        attn_bias,
+        cache_seqlens,
+        cache_seqstarts,
+        block_table,
+        float(softmax_scale),
+        int(window_left),
+        int(window_right),
+    )
 
 
 def _call_cxx_varlen(
@@ -1860,6 +2286,134 @@ def _call_cxx_varlen(
     return out_target
 
 
+@functools.lru_cache(maxsize=None)
+def _hopper_kernel_takes(D: int, m_block: int, n_block: int, paged: bool, block_size: int) -> bool:
+    """``FmhaSm90.hopper_supports``, memoised: it is asked on every call."""
+    from oasr.kernels.cute.attention.fmha_sm90 import FmhaSm90
+
+    return FmhaSm90.hopper_supports(
+        head_dim=D,
+        m_block_size=m_block,
+        n_block_size=n_block,
+        paged=paged,
+        block_size=block_size,
+    )
+
+
+def _cute_hopper_runs(
+    *, D: int, paged: bool, block_size: int, m_block: int = 64, n_block: int = 64
+) -> bool:
+    """Does the CuTeDSL lane's warp-specialized kernel run this tile, else its
+    Ampere-class mainloop?  The question ``_compiled_fmha`` asks: sm_90 with
+    ``OASR_FMHA_SM90`` not ``0`` (``cute_hopper_enabled``), and a head dim, tile
+    and page size the kernel is built for.  At the default ``64 x 64`` it is
+    whether the lane takes the call at all, before a tile is chosen."""
+    from oasr.jit.attention import cute_hopper_enabled
+
+    return cute_hopper_enabled() and _hopper_kernel_takes(D, m_block, n_block, paged, block_size)
+
+
+@functools.lru_cache(maxsize=4096)
+def _cute_hopper_tile(
+    D: int,
+    T_q: int,
+    T_k: int,
+    batch_heads: int,
+    has_bias: bool,
+    causal: bool,
+    paged: bool,
+    block_size: int,
+    num_sms: int,
+) -> tuple:
+    """The CuTeDSL tile of an untuned call on sm_90.
+
+    ``sm90_tile_for`` -- the C++ Hopper kernel's rule, a pure function of the
+    shape and the SM count (rule 11) -- picks ``(block_m, block_n)``, with one
+    measured exception: an unbiased causal call longer than one 128-row tile
+    takes 128 x 64.  The rule's 64 x 64 there leans on the C++ kernel's
+    one-warpgroup efficiency, which this kernel does not match: over causal
+    sweeps on H100 (``T`` 256-4096, ``B * H`` 16-512) 128 x 64 was 1.05-1.45x
+    faster here at both head dims.  The K tile stays 64 wide, as the rule
+    keeps every masked one, so a causal mask and the same mask passed as an
+    ``-inf`` bias still walk the same K tiles and agree bit for bit (128 x 128
+    was a further 1.1-1.2x at head dim 128, and would break that).  A tile the
+    warp-specialized kernel is not built for falls to the lane's default.  The
+    thread count is the Ampere-class mainloop's and means nothing to the
+    Hopper kernel.
+    """
+    from oasr.jit.fmha import sm90_tile_for
+
+    if causal and not has_bias and T_q > 128 and D in (64, 128):
+        block_m, block_n = 128, 64
+    else:
+        rule = sm90_tile_for(
+            D,
+            T_q=T_q,
+            T_k=T_k,
+            has_bias=has_bias,
+            causal=causal,
+            local=False,
+            batch_heads=batch_heads,
+            num_sms=num_sms,
+        )
+        block_m, block_n = rule.block_m, rule.block_n
+    if _hopper_kernel_takes(D, block_m, block_n, paged, block_size):
+        return (block_m, block_n, _CUTE_DEFAULT_TILE[2])
+    return _CUTE_DEFAULT_TILE
+
+
+def _cute_tma_operand(t: torch.Tensor, *, paged: bool = False, output: bool = False):
+    """``t`` as the CuTeDSL Hopper kernel's TMA can address it -- a view when it can.
+
+    TMA wants the last dimension contiguous, a 16-byte aligned base, and every
+    other stride a whole 16 bytes (8 elements of a 16-bit type).  A head-split
+    view of a packed projection -- the Conformer's q, its fused 768-wide k / v,
+    the AED decoder's cross-attention memory -- passes untouched; the canonical
+    copy the Ampere-class kernel needs (``_ensure_canonical``) cost the U2++
+    rescoring forward 61 ms of device time a 400-utterance pass.
+
+    A length-1 axis may carry any stride (``torch`` leaves the pre-transpose one
+    there), which a descriptor would still have to encode: it is rewritten,
+    for free, as the next axis's extent.  A zero stride on a longer axis -- a
+    broadcast -- is copied: the descriptor is not asked to encode one.  A paged
+    pool must keep its pages' rows consecutive (``stride[0] == block_size *
+    stride[1]``), which the kernel's row view of it assumes.
+
+    ``output``: the buffer is written, never read, so a copy is a fresh
+    canonical tensor (the caller copies the result back), not a clone.
+    """
+    strides = list(t.stride())
+    ok = strides[-1] == 1 and t.data_ptr() % _VECTOR_BYTES == 0
+    if ok and paged and t.dim() == 4:
+        ok = strides[0] == t.size(1) * strides[1]
+    rewritten = False
+    for i in range(t.dim() - 2, -1, -1):
+        if not ok:
+            break
+        if t.size(i) == 1:
+            if strides[i] % _VECTOR_ELEMS:
+                strides[i] = strides[i + 1] * t.size(i + 1)
+                rewritten = True
+        elif strides[i] == 0 or strides[i] % _VECTOR_ELEMS:
+            ok = False
+    if not ok:
+        if output:
+            return torch.empty(t.shape, dtype=t.dtype, device=t.device)
+        return t.clone(memory_format=torch.contiguous_format)
+    return t.as_strided(t.shape, strides) if rewritten else t
+
+
+def _get_dummy_partial(device: torch.device) -> torch.Tensor:
+    """The cached zero-rank fp32 stand-in for split-KV's partials when a
+    CuTeDSL Hopper-class variant does not split (``cute_takes_partials``)."""
+    idx = device.index if device.index is not None else 0
+    t = _dummy_partial_cache.get(idx)
+    if t is None:
+        t = torch.empty((), dtype=torch.float32, device=device)
+        _dummy_partial_cache[idx] = t
+    return t
+
+
 def _call_cute_dsl(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1881,12 +2435,24 @@ def _call_cute_dsl(
     causal: bool = False,
     cache_seqstarts: Optional[torch.Tensor] = None,
     tile: Optional[tuple] = None,
+    splits: Optional[int] = None,
+    resolved_splits: Optional[int] = None,
 ) -> torch.Tensor:
     """Invoke the TVM-FFI compiled CuteDSL kernel with raw torch tensors.
 
     ``tile`` is a measured ``(m_block, n_block, num_threads)``
     (``oasr.jit.attention_select``); ``None`` is the kernel's default 64x64 on
     four warps.
+
+    ``splits`` is split-KV, which only the warp-specialized sm_90 kernel has,
+    with the C++ lane's contract: ``None`` or 0 takes the lane's rule, 1 never
+    splits, ``s`` splits up to ``s`` ways (fewer when the key range is too
+    short).  The rule *is* the C++ Hopper lane's -- ``sm90_single_query_splits``
+    for a single-query step, ``sm90_splits`` for an unmasked prefill, none under
+    a causal mask -- so at one tile and one split count the two lanes compute
+    the same partials and combine them the same way, bit for bit.  A pure
+    function of shape and SM count (rule 11).  ``resolved_splits`` is the count
+    a packed single-query step already derived, passed down as final.
 
     ``oasr/jit/attention.py`` builds the callable with
     ``cute.compile(..., options="--enable-tvm-ffi")`` and
@@ -1899,8 +2465,118 @@ def _call_cute_dsl(
     ownership was freed between replays, causing in-graph
     ``CUDA_ERROR_ILLEGAL_ADDRESS``).
     """
+    from oasr.jit.attention import cute_takes_partials, get_compiled_fmha_combine
+    from oasr.jit.fmha import Sm90Tile, sm90_clamp_splits, sm90_single_query_splits, sm90_splits
+
     dtype_str = "float16" if q.dtype is torch.float16 else "bfloat16"
     device = q.device
+    num_sms = _multiprocessor_count()
+
+    hopper = _cute_hopper_runs(D=D, paged=paged, block_size=block_size)
+    if (
+        hopper
+        and resolved_splits is None
+        and T_q == 1
+        and attn_bias is None
+        and not causal
+        and H % H_kv == 0
+    ):
+        # A single-query step on the CuTeDSL Hopper kernel, its query heads
+        # packed per KV head exactly as the C++ lane packs them
+        # (`_sm90_pack_single_query`): `(B, H, 1, D)` viewed as
+        # `(B, H_kv, H / H_kv, D)` is an unmasked prefill over the KV heads,
+        # which reads each K/V row once per group instead of once per query
+        # head, in one 64-row tile.  Nothing but the per-stream key window
+        # masks such a step, and every packed row sees the same keys.  Its
+        # keys are split by the C++ lane's single-query rule, which counts the
+        # machine in CTA slots: a decode batch's tail -- a few streams left --
+        # runs 6-60 CTAs over a 1500-frame Whisper memory otherwise (1.7-2.5x
+        # the C++ lane's device time there).  A named tile is the packed call's,
+        # as `sm90_tile` is for the C++ lane.
+        group = H // H_kv
+        packed = False
+        rows: Optional[Tuple[torch.Tensor, torch.Tensor]]
+        try:
+            rows = (q.view(B, H_kv, group, D), out.view(B, H_kv, group, D))
+        except RuntimeError:
+            rows = None
+        if rows is not None:
+            # One query head per KV head is already the packed layout: resolve
+            # the count here rather than re-enter for an identity view.
+            packed = group > 1
+            m_rows, n_cols, _ = (
+                tile
+                if tile is not None
+                else _cute_hopper_tile(
+                    D, group, T_k, B * H_kv, False, False, paged, block_size, num_sms
+                )
+            )
+            step_tile = Sm90Tile(int(m_rows), int(n_cols), 2)
+            if not splits:
+                n_splits = sm90_single_query_splits(
+                    cta_count=B * H_kv * -(-group // step_tile.block_m),
+                    T_k=T_k,
+                    head_dim=D,
+                    tile=step_tile,
+                    num_sms=num_sms,
+                )
+            else:
+                n_splits = sm90_clamp_splits(splits, T_k=T_k, tile=step_tile)
+            resolved_splits = n_splits
+        if rows is not None and packed:
+            _call_cute_dsl(
+                rows[0],
+                k,
+                v,
+                rows[1],
+                B=B,
+                H=H_kv,
+                T_q=group,
+                D=D,
+                H_kv=H_kv,
+                T_k=T_k,
+                paged=paged,
+                block_size=block_size,
+                softmax_scale=softmax_scale,
+                attn_bias=None,
+                cache_seqlens=cache_seqlens,
+                block_table=block_table,
+                causal=False,
+                cache_seqstarts=cache_seqstarts,
+                tile=tile,
+                resolved_splits=resolved_splits,
+            )
+            return out
+    if tile is None and hopper:
+        tile = _cute_hopper_tile(
+            D,
+            T_q,
+            T_k,
+            B * H,
+            attn_bias is not None,
+            causal,
+            paged,
+            block_size,
+            num_sms,
+        )
+
+    m_block, n_block, num_threads = tile if tile is not None else _CUTE_DEFAULT_TILE
+    hopper = hopper and _cute_hopper_runs(
+        D=D, paged=paged, block_size=block_size, m_block=int(m_block), n_block=int(n_block)
+    )
+
+    # Split-KV: the warp-specialized kernel's, by the C++ Hopper lane's rule.
+    n_splits = 1
+    if hopper and not causal:
+        hopper_tile = Sm90Tile(int(m_block), int(n_block), 2)
+        if resolved_splits is not None:
+            n_splits = int(resolved_splits)
+        elif not splits:
+            n_splits = sm90_splits(
+                batch_heads=B * H, T_q=T_q, T_k=T_k, tile=hopper_tile, num_sms=num_sms
+            )
+        elif splits > 1:
+            n_splits = sm90_clamp_splits(splits, T_k=T_k, tile=hopper_tile)
 
     # When bias is present, prefer the vectorized rmem-load path. The
     # ``bias_aligned`` flag tells the kernel that the bias trailing-axis
@@ -1908,8 +2584,21 @@ def _call_cute_dsl(
     # col-pair load is always safe. Falls back to a slower predicated path
     # for odd T_k (e.g. real-world ASR T_k = 33/249 audio frames).
     bias_aligned = attn_bias is not None and (attn_bias.size(-1) % 2 == 0)
+    bias_t = None
+    if attn_bias is not None and hopper and attn_bias.stride(-1) == 1:
+        # The warp-specialized kernel reads the bias through its own strides
+        # (`_compiled_fmha`): a broadcast or padded bias is handed on as it is,
+        # and `bias_aligned` says whether column pairs load as one word.  An
+        # odd-width one is *not* re-staged as for the C++ lane
+        # (`_sm90_bias_rows`): this kernel reads its interior tiles
+        # unpredicated, element by element, which measured faster than the
+        # copy (H100, U2++ offline B = 64, T = 249: 62 us against 75 with it).
+        # A pure function of the layout (rule 11).
+        bias_t = attn_bias
+        bias_aligned = bias_t.data_ptr() % 4 == 0 and all(
+            st % 2 == 0 for st in bias_t.stride()[:-1]
+        )
 
-    m_block, n_block, num_threads = tile if tile is not None else _CUTE_DEFAULT_TILE
     fn = get_compiled_fmha(
         head_dim=D,
         dtype_str=dtype_str,
@@ -1924,19 +2613,29 @@ def _call_cute_dsl(
         bias_aligned=bias_aligned,
         causal=causal,
         has_seqstart=(cache_seqstarts is not None),
+        split=n_splits > 1,
     )
 
-    # Q/K/V/O must have strictly canonical row-major strides; see
-    # ``_ensure_canonical`` for why ``.is_contiguous()`` alone is unsafe.
-    q_t = _ensure_canonical(q)
-    k_t = _ensure_canonical(k)
-    v_t = _ensure_canonical(v)
-    o_t = _ensure_canonical(out)
-
-    if attn_bias is not None:
-        bias_t = _ensure_canonical(attn_bias)
+    if hopper:
+        # Read through their own strides (`_cute_tma_operand`): a view is not copied.
+        q_t = _cute_tma_operand(q)
+        k_t = _cute_tma_operand(k, paged=paged)
+        v_t = _cute_tma_operand(v, paged=paged)
+        o_t = _cute_tma_operand(out, output=True)
     else:
-        bias_t = _get_dummy_bias(q.dtype, device)
+        # Q/K/V/O must have strictly canonical row-major strides; see
+        # ``_ensure_canonical`` for why ``.is_contiguous()`` alone is unsafe.
+        q_t = _ensure_canonical(q)
+        k_t = _ensure_canonical(k)
+        v_t = _ensure_canonical(v)
+        o_t = _ensure_canonical(out)
+
+    if bias_t is None:
+        bias_t = (
+            _ensure_canonical(attn_bias)
+            if attn_bias is not None
+            else _get_dummy_bias(q.dtype, device)
+        )
 
     # cache_seqlens: synthesize a (B,) tensor of T_k in offline mode;
     # otherwise use the caller's tensor.
@@ -1959,7 +2658,7 @@ def _call_cute_dsl(
 
     stream = _current_stream()
     # TVM-FFI compiled callable accepts torch tensors directly.
-    fn(
+    args = (
         q_t,
         k_t,
         v_t,
@@ -1971,12 +2670,24 @@ def _call_cute_dsl(
         _Float32(float(softmax_scale)),
         stream,
     )
-    # When ``out`` had non-canonical strides (e.g. caller passed a transpose
-    # view) ``_ensure_canonical`` allocated a fresh canonical buffer that the
-    # cute kernel writes to; copy the result back so the caller's reference
-    # observes the output. ``fmha``'s ``out is None`` path now allocates
-    # canonical-contiguous so this guard only fires when the caller hands in
-    # a non-canonical pre-allocated ``out``.
+    if n_splits > 1:
+        # Graph-safe workspace from torch's allocator, as for the C++ lane.
+        o_partial = torch.empty((n_splits, B, H, T_q, D), dtype=torch.float32, device=device)
+        lse_partial = torch.empty((n_splits, B, H, T_q), dtype=torch.float32, device=device)
+        fn(*args, o_partial, lse_partial)
+        get_compiled_fmha_combine(head_dim=D, dtype_str=dtype_str)(
+            o_t, o_partial, lse_partial, stream
+        )
+    elif cute_takes_partials():
+        dummy = _get_dummy_partial(device)
+        fn(*args, dummy, dummy)
+    else:
+        fn(*args)
+    # When ``out`` could not be written in place (a layout the kernel cannot
+    # address) the kernel wrote a fresh buffer: copy the result back so the
+    # caller's reference observes the output.  ``fmha``'s ``out is None`` path
+    # allocates canonical-contiguous, so this guard only fires when the caller
+    # hands in such a pre-allocated ``out``.
     if o_t.data_ptr() != out.data_ptr():
         out.copy_(o_t)
     return out
