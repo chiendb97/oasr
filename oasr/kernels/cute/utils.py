@@ -115,10 +115,31 @@ def softcap(x: cutlass.Float32, cap: cutlass.Float32) -> cutlass.Float32:
 def make_acc_mn_view(acc: cute.Tensor) -> cute.Tensor:
     """Re-layout an MMA-C accumulator into per-row indexing.
 
-    Input shape: ``((2, 2), MMA_M, MMA_N)``.
-    Output shape: ``((2, MMA_M), (2, MMA_N))`` i.e. ``(rows, cols)``.
+    Two accumulator shapes, told apart by the rank of the value mode:
+
+    * ``mma.sync`` (m16n8k16): ``((2, 2), MMA_M, MMA_N)`` -- a column pair and
+      a row pair (8 rows apart) per atom.  Output ``((2, MMA_M), (2, MMA_N))``.
+    * ``wgmma`` (m64nNk16, one warpgroup): ``((2, 2, N / 8), MMA_M, MMA_N)`` --
+      the same column pair and row pair, repeated across the atom's ``N / 8``
+      column groups.  Output ``((2, MMA_M), (2, N / 8, MMA_N))``.
+
+    Either way a row is owned by one 4-thread quad, which is what the row
+    reductions (:func:`quad_reduce_max` / :func:`quad_reduce_sum`) assume.
     """
     acc_layout = cute.make_layout(acc.layout.shape)
+    if cutlass.const_expr(cute.rank(acc_layout.shape[0]) == 3):
+        mn_layout = cute.make_layout(
+            (
+                (acc_layout.shape[0][1], acc_layout.shape[1]),
+                (acc_layout.shape[0][0], acc_layout.shape[0][2], acc_layout.shape[2]),
+            ),
+            stride=(
+                (acc_layout.stride[0][1], acc_layout.stride[1]),
+                (acc_layout.stride[0][0], acc_layout.stride[0][2], acc_layout.stride[2]),
+            ),
+        )
+        mn_layout = cute.composition(acc.layout, mn_layout)
+        return cute.make_tensor(acc.iterator, mn_layout)
     mn_layout = cute.make_layout(
         (
             (acc_layout.shape[0][1], acc_layout.shape[1]),

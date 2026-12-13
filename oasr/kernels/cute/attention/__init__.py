@@ -14,14 +14,29 @@ served by a class that names a different one is budgeted wrong (see
                          Thin shim with the 99 KB smem cap.
     FmhaSm89          -- Ada Lovelace (L4, L40S, RTX 4090). Thin shim with
                          the 99 KB smem cap.
+    FmhaSm90          -- Hopper (H100, H200, H20). A warp-specialized TMA +
+                         wgmma kernel; the SM80 mainloop (227 KB smem cap)
+                         for what that kernel does not take.
     FmhaSm120         -- consumer Blackwell (RTX 50xx). Thin shim with
                          the 99 KB smem cap.
+
+    FmhaCombine       -- the split-KV combine pass ``FmhaSm90`` splits into.
 """
 
 from .base import FmhaBase
+from .combine import FmhaCombine
 from .fmha_sm80 import FmhaSm80
 from .fmha_sm86 import FmhaSm86
 from .fmha_sm89 import FmhaSm89
+from .fmha_sm90 import FmhaSm90
 from .fmha_sm120 import FmhaSm120
 
-__all__ = ["FmhaBase", "FmhaSm80", "FmhaSm86", "FmhaSm89", "FmhaSm120"]
+__all__ = [
+    "FmhaBase",
+    "FmhaCombine",
+    "FmhaSm80",
+    "FmhaSm86",
+    "FmhaSm89",
+    "FmhaSm90",
+    "FmhaSm120",
+]

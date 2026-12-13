@@ -46,7 +46,7 @@ from __future__ import annotations
 import functools
 from collections import Counter
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from . import arch_facts, env
 from .core import GeneratedSource, JitSpec, _get_target_sm, gen_jit_spec
@@ -73,6 +73,24 @@ __all__ = [
     "gen_fmha_kv8_module",
     "gen_fmha_kv8_modules",
     "get_fmha_kv8_fn",
+    "SM90_HEAD_DIMS",
+    "Sm90Tile",
+    "sm90_tile",
+    "sm90_cell_supported",
+    "sm90_fit_bias",
+    "sm90_lane_enabled",
+    "sm90_tile_for",
+    "sm90_ctas_per_sm",
+    "sm90_clamp_splits",
+    "sm90_single_query_splits",
+    "sm90_splits",
+    "sm90_variant_symbol",
+    "gen_fmha_sm90_module",
+    "gen_fmha_sm90_modules",
+    "SM90_ROUTED_TILES",
+    "SM90_TUNED_TILES",
+    "sm90_shipped_tiles",
+    "get_fmha_sm90_fn",
 ]
 
 #: Architectures this lane compiles for.  sm_90 runs the same Ampere-class
@@ -566,6 +584,7 @@ def gen_fmha_module(sm: int, dtype_str: str, head_dim: int) -> JitSpec:
             is_local=(mask == "local"),
             has_bias=has_bias,
             paged_kv=paged,
+            hopper_ws=False,
         )
         sources.append(GeneratedSource(f"{func}.cu", rendered))
     for mask, has_bias, paged in _split_variants():
@@ -579,6 +598,7 @@ def gen_fmha_module(sm: int, dtype_str: str, head_dim: int) -> JitSpec:
             head_dim=d,
             has_bias=has_bias,
             paged_kv=paged,
+            hopper_ws=False,
         )
         sources.append(GeneratedSource(f"{func}.cu", rendered))
     if _decode_buildable(sm, dtype_str, head_dim):
@@ -757,6 +777,421 @@ def get_fmha_decode_fn(
     )
 
 
+# ---------------------------------------------------------------------------
+# The Hopper lane (sm_90a): TMA + wgmma, warp-specialised, persistent
+# ---------------------------------------------------------------------------
+#
+# A second cell beside the Ampere-class one on sm_90, not a replacement: it
+# serves what TMA can address (head dims 64 and 128, 16-byte aligned bases and
+# strides, pages of a multiple of 16 rows) and the Ampere-class cell keeps the
+# rest -- packed varlen, an fp8 KV cache, other head dims.  The variant axes are
+# the same 12 + 4 (split) as there; the decode kernel is not rendered here, it
+# stays in the Ampere-class cell.  ``include/oasr/attention/
+# fmha_launch_template_sm90.h`` holds the kernel side.
+
+#: Padded head dims the Hopper lane is built for.
+SM90_HEAD_DIMS: Tuple[int, ...] = (64, 128)
+#: Rows per TMA box of a paged load: a page must hold a whole number of them.
+SM90_PAGE_BOX_ROWS = 16
+
+
+@dataclass(frozen=True)
+class Sm90Tile:
+    """Mirror of ``oasr::attention::fmhaSm90Tile``."""
+
+    block_m: int
+    block_n: int
+    stages: int
+
+
+def sm90_tile(head_dim: int) -> Sm90Tile:
+    """The Hopper lane's tile for a head dim (padded)."""
+    d = padded_head_dim(head_dim)
+    return Sm90Tile(192, 128, 2) if d <= 64 else Sm90Tile(128, 128, 2)
+
+
+def sm90_fit_bias(tile: Sm90Tile, head_dim: int, has_bias: bool) -> Sm90Tile:
+    """Mirror of ``oasr::attention::fmhaSm90FitBias``: the tile a bias variant runs.
+
+    At most 128 rows (the bias tile in registers spills three consumer
+    warpgroups), and 64 key columns where the bias stages beside K would
+    overflow shared memory.
+    """
+    if not has_bias:
+        return tile
+    m = min(tile.block_m, 128)
+    d = padded_head_dim(head_dim)
+    smem = (2 * m * d + 2 * tile.stages * tile.block_n * d + tile.stages * m * tile.block_n) * 2
+    n = tile.block_n if smem + 2048 <= 227 * 1024 else 64
+    return Sm90Tile(m, n, tile.stages)
+
+
+def sm90_ctas_per_sm(head_dim: int, tile: Sm90Tile) -> int:
+    """Mirror of the Hopper kernel's resident CTAs an SM (``kCtasPerSm``).
+
+    Two for a one-warpgroup (64-row) tile at head dim 64
+    (``FmhaKernelSm90::MinBlocksPerMultiprocessor``); one otherwise.  The
+    persistent grid is this many CTAs an SM.
+    """
+    return 2 if tile.block_m == 64 and padded_head_dim(head_dim) <= 64 else 1
+
+
+def sm90_single_query_splits(
+    *, cta_count: int, T_k: int, head_dim: int, tile: Sm90Tile, num_sms: int
+) -> int:
+    """How many ways the Hopper lane cuts a single-query step's K range.
+
+    :func:`num_splits`, with the machine counted in the persistent grid's CTA
+    slots (``num_sms * sm90_ctas_per_sm``) rather than in SMs.  A head-dim-64
+    single-query step runs two 64-row CTAs an SM, so 80-96 unsplit CTAs fill
+    a third of the slots, not the 60-73 % of the SMs that made the SM-counted
+    rule leave them unsplit: measured on H100 (paged, 16-row pages, bf16; 339
+    shapes: 6, 8 and 20 heads at 64, 32 at 128, and 32/8, 28/4, 32/16
+    grouped, batch 1-64, ``T_k`` 128-8192) that cost up to 1.25x against the
+    CUDA-core decode kernel; counted in slots, the Hopper lane is 0.91x that
+    kernel's time in geometric mean over the MHA shapes (1.15x worst, a 7.6 us
+    step) and 0.49x over the grouped ones.
+
+    ``cta_count`` is ``batch * kv_heads * m_blocks`` -- a grouped call's query
+    heads are packed into the rows of one tile (``_call_cxx``).  A pure
+    function of shape and SM count (rule 11).
+    """
+    n_blocks = -(-T_k // tile.block_n)
+    return num_splits(cta_count, n_blocks, num_sms * sm90_ctas_per_sm(head_dim, tile))
+
+
+def sm90_tile_for(
+    head_dim: int,
+    *,
+    T_q: int,
+    T_k: int,
+    has_bias: bool,
+    causal: bool,
+    local: bool,
+    batch_heads: int,
+    num_sms: int,
+) -> Sm90Tile:
+    """The Hopper lane's tile for one call: a pure function of its shape.
+
+    ``batch_heads`` is ``B * H`` (the query heads, packed or not) and
+    ``num_sms`` the device's SM count: the rule counts the grid in waves.
+    Measured on H100 (``docs/kernels.md`` § The Hopper lane):
+
+    * 64 x 64 -- one consumer warpgroup, two CTAs an SM at head dim 64 -- for
+      a bias (streaming and offline U2++, Nemotron) and a short query (a
+      streaming chunk, a cross-attention, a packed decode step);
+    * 64 x 64 for an unmasked call whose 64-row grid fits one wave of CTA
+      slots and whose keys are no longer than 2048: under a wave, a bigger tile
+      leaves SMs idle, and only a longer K walk earns them back by splitting
+      (1.3-1.6x on few-head prefill at ``T_q`` 200-1500);
+    * 64 x 64 for a causal or windowed head dim 64 longer than one 128-row
+      tile (1.1-1.5x over 128 x 64: two CTAs an SM interleave their masked
+      tiles); 128 x 64 for one up to 128 rows;
+    * for a causal head dim 128, 64 x 64 while its equal-work tile pairs fit
+      one wave, else 128 x 64 (two consumer warpgroups; 1.2-1.3x once the
+      grid is full); a windowed one keeps 64 x 64;
+    * unmasked head dim 64: 192 x 128 (three consumer warpgroups) for a long
+      sequence -- split over its keys under one wave -- or, past one wave,
+      128 x 128 where that needs no more waves (the 192-row grid's last would
+      run part-empty); 128 x 64 below 257 rows;
+    * unmasked head dim 128: 128 x 128 for long keys, 128 x 64 below 513.
+
+    A causal or windowed call never takes a K tile wider than a bias call's
+    64 columns, so a mask passed as a parameter and the same mask passed as an
+    ``-inf`` bias walk the same K tiles and agree bit for bit
+    (``test_fmha_cpp.py::TestMaskedInteriorSplit``).
+
+    Never a function of anything but the shape and the SM count (rule 11):
+    eager and a replayed graph pick the same kernel.
+
+    It is also what an sm_90 ``fmha`` tuning file's ``auto`` stands for, and
+    this file is hashed into that file's ``impl_hash``
+    (``oasr.jit.attention_select.impl_hash``): change the rule and a table
+    measured against the old one reports stale.  A tuned region overrides it
+    per signature with a tile from :data:`SM90_TUNED_TILES`.
+    """
+    d = padded_head_dim(head_dim)
+    small = Sm90Tile(64, 64, 2)
+    if has_bias or T_q <= 64:
+        return small
+    sms = max(int(num_sms), 1)
+    bh = max(int(batch_heads), 1)
+    if causal or local:
+        if d <= 64:
+            return small if T_q > 128 else Sm90Tile(128, 64, 2)
+        if local:
+            return small
+        # Causal tiles are scheduled in equal-work pairs, one CTA a pair.
+        pairs = bh * _ceildiv(_ceildiv(T_q, 64), 2)
+        return small if pairs <= sms else Sm90Tile(128, 64, 2)
+    if T_k <= _SM90_ONE_WAVE_MAX_KEYS and bh * _ceildiv(T_q, 64) <= sms * sm90_ctas_per_sm(
+        head_dim, small
+    ):
+        return small
+    if d <= 64:
+        if T_q <= 256:
+            return Sm90Tile(128, 64, 2)
+        # Under one wave the keys are split to fill the machine (`sm90_splits`),
+        # which the bigger tile does at less cost; past it, take 128 rows where
+        # they need no more waves than 192 (whose last would run part-empty).
+        waves_192 = _ceildiv(bh * _ceildiv(T_q, 192), sms)
+        waves_128 = _ceildiv(bh * _ceildiv(T_q, 128), sms)
+        if waves_192 > 1 and waves_128 <= waves_192:
+            return Sm90Tile(128, 128, 2)
+        return Sm90Tile(192, 128, 2)
+    return Sm90Tile(128, 128, 2) if T_k > 512 else Sm90Tile(128, 64, 2)
+
+
+#: The longest key range for which an under-filled unmasked grid takes the
+#: 64 x 64 tile: past it, a bigger tile split over the keys
+#: (:func:`sm90_splits`) fills the machine at less cost.
+_SM90_ONE_WAVE_MAX_KEYS = 2048
+
+
+def sm90_splits(*, batch_heads: int, T_q: int, T_k: int, tile: Sm90Tile, num_sms: int) -> int:
+    """How many ways the Hopper lane cuts an unmasked prefill's keys (1: not at all).
+
+    :func:`num_splits` applied to the tile the Hopper kernel actually runs --
+    not the Ampere-class tile the C++ lane's own count assumes, whose 64-row
+    grid is up to three times the Hopper one's, so it left a 192-row grid at a
+    quarter of a wave unsplit (head dim 64, one head, 6000 frames: 70.5 us
+    there, 27.3 us split four ways).  Counted in SMs, as the rule was
+    calibrated: counting the two CTA slots of a 64-row head-dim-64 tile split
+    short key ranges that ran faster whole.
+    """
+    n_blocks = _ceildiv(T_k, tile.block_n)
+    if n_blocks < SM90_MIN_BLOCKS_FOR_SPLIT:
+        return 1
+    return num_splits(batch_heads * _ceildiv(T_q, tile.block_m), n_blocks, num_sms)
+
+
+#: The fewest K tiles a Hopper prefill splits (:func:`sm90_splits`): below it
+#: the split variant's fp32 partials and their merge cost more than the idle
+#: SMs they fill (a 384-key call at 64 x 64 ran 1.1-1.3x slower split three
+#: ways than whole).  Twice the C++ lane's :data:`MIN_BLOCKS_FOR_SPLIT`.
+SM90_MIN_BLOCKS_FOR_SPLIT = 12
+
+
+def sm90_clamp_splits(splits: int, *, T_k: int, tile: Sm90Tile) -> int:
+    """A measured split count cut to what the Hopper tile's K range can use."""
+    n_blocks = _ceildiv(T_k, tile.block_n)
+    return max(1, min(int(splits), MAX_SPLITS, n_blocks // MIN_BLOCKS_PER_SPLIT))
+
+
+@functools.lru_cache(maxsize=1)
+def sm90_lane_enabled() -> bool:
+    """``OASR_FMHA_SM90``: ``0`` keeps sm_90 on the Ampere-class collective.
+
+    Read once: like every ``OASR_*`` A/B switch it is set before the process
+    starts.  Clear with ``sm90_lane_enabled.cache_clear()`` in a test.
+    """
+    import os
+
+    value = os.environ.get("OASR_FMHA_SM90", "auto").strip().lower()
+    if value not in ("auto", "1", "0"):
+        raise ValueError(f"OASR_FMHA_SM90 must be auto, 1 or 0; got {value!r}")
+    return value != "0"
+
+
+def sm90_cell_supported(*, sm: int, dtype_str: str, head_dim: int) -> bool:
+    """Is there a Hopper-lane cell for this (sm, dtype, head dim)?"""
+    return sm == 90 and dtype_str in _DTYPES and padded_head_dim(head_dim) in SM90_HEAD_DIMS
+
+
+def sm90_variant_symbol(
+    dtype_str: str,
+    head_dim: int,
+    mask: str,
+    has_bias: bool,
+    paged: bool,
+    split: bool = False,
+) -> str:
+    """The exported name of one Hopper-lane variant."""
+    d = padded_head_dim(head_dim)
+    sym = (
+        f"fmha_ws_sm90_{dtype_str}_d{d}_{mask}"
+        f"_{'bias' if has_bias else 'nobias'}_{'paged' if paged else 'dense'}"
+    )
+    return f"{sym}_split" if split else sym
+
+
+def sm90_cell_name(dtype_str: str, head_dim: int) -> str:
+    return f"fmha_ws_sm90_{dtype_str}_d{padded_head_dim(head_dim)}"
+
+
+@functools.lru_cache(maxsize=None)
+def gen_fmha_sm90_module(
+    dtype_str: str,
+    head_dim: int,
+    tile: Optional[Tuple[int, int, int]] = None,
+    defines: Tuple[str, ...] = (),
+) -> JitSpec:
+    """Render and describe the Hopper lane's cell for one (dtype, head dim).
+
+    ``tile`` pins ``(block_m, block_n, stages)`` for a sweep; the cell name
+    carries it, so a pinned cell never shadows the shipped one.
+    """
+    if not sm90_cell_supported(sm=90, dtype_str=dtype_str, head_dim=head_dim):
+        raise ValueError(
+            f"fmha: no Hopper-lane cell for {dtype_str} / head_dim {head_dim} "
+            f"(padded head dims {SM90_HEAD_DIMS})"
+        )
+    d = padded_head_dim(head_dim)
+    sources: List = []
+    for mask, has_bias, paged in _variants():
+        func = sm90_variant_symbol(dtype_str, head_dim, mask, has_bias, paged)
+        rendered = render_template(
+            "fmha_template.cu.jinja",
+            func_name=func,
+            sm_version=90,
+            dtype=dtype_str,
+            cutlass_dtype=_DTYPES[dtype_str],
+            head_dim=d,
+            is_causal=(mask == "causal"),
+            is_local=(mask == "local"),
+            has_bias=has_bias,
+            paged_kv=paged,
+            hopper_ws=True,
+            sm90_tile=tile,
+        )
+        sources.append(GeneratedSource(f"{func}.cu", rendered))
+    for mask, has_bias, paged in _split_variants():
+        func = sm90_variant_symbol(dtype_str, head_dim, mask, has_bias, paged, split=True)
+        rendered = render_template(
+            "fmha_split_template.cu.jinja",
+            func_name=func,
+            sm_version=90,
+            dtype=dtype_str,
+            cutlass_dtype=_DTYPES[dtype_str],
+            head_dim=d,
+            has_bias=has_bias,
+            paged_kv=paged,
+            hopper_ws=True,
+            sm90_tile=tile,
+        )
+        sources.append(GeneratedSource(f"{func}.cu", rendered))
+    name = sm90_cell_name(dtype_str, head_dim)
+    if tile is not None:
+        name += "_m{}n{}s{}".format(*tile)
+    for define in defines:  # experiment switches: part of the name, so never shadowing
+        name += "_" + "".join(ch if ch.isalnum() else "_" for ch in define)
+    return gen_jit_spec(name, sources, extra_cuda_cflags=[f"-D{x}" for x in defines])
+
+
+#: Every tile ``sm90_tile_for`` can pick, per head dim: what an AOT build
+#: compiles, so no routed call JIT-compiles a cell on first use.
+SM90_ROUTED_TILES = {
+    64: ((64, 64, 2), (128, 64, 2), (192, 128, 2), (128, 128, 2)),
+    128: ((64, 64, 2), (128, 64, 2), (128, 128, 2)),
+}
+
+#: The tiles ``oasr tune build --family fmha`` measures for the Hopper lane, per
+#: head dim: one to three consumer warpgroups (64 / 128 / 192 rows) by 64 or 128
+#: key columns, two K/V stages -- the combinations that fit shared memory and
+#: whose unmasked variants keep their registers (ptxas, CUDA 13.0).  Left out:
+#: head dim 64 at 64 x 128, whose single warpgroup runs two CTAs an SM at 128
+#: registers and spills 240-296 bytes in every variant; and head dim 128 at
+#: three warpgroups, which would hold a 64 x 128 fp32 output accumulator each at
+#: the 160 registers a three-warpgroup split leaves.  Two kept tiles spill in
+#: their masked variants only -- head dim 128 at 64 x 128 (causal, window:
+#: 1008 bytes) and head dim 64 at 128 x 128 (window: ~890 bytes) -- and are
+#: measured like any other.  A superset of :data:`SM90_ROUTED_TILES`.
+SM90_TUNED_TILES: Dict[int, Tuple[Tuple[int, int, int], ...]] = {
+    64: ((64, 64, 2), (128, 64, 2), (128, 128, 2), (192, 64, 2), (192, 128, 2)),
+    128: ((64, 64, 2), (64, 128, 2), (128, 64, 2), (128, 128, 2)),
+}
+
+
+def sm90_shipped_tiles() -> Dict[int, set]:
+    """``{head dim: {tile}}`` the shipped sm_90 ``fmha`` tuning file names.
+
+    Read from the file, not hand-listed, so an AOT build compiles exactly the
+    cells a tuned dispatch can reach and a rebuilt table cannot leave one out.
+    """
+    import json
+
+    from oasr.tune import database
+
+    out: Dict[int, set] = {}
+    path = database.system_dir() / "sm90" / "fmha.json"
+    if not path.exists():
+        return out
+    data = json.loads(path.read_text())
+    configs = data.get("configs", {})
+    for key, entry in data.get("entries", {}).items():
+        _, fields = database.parse_sig_key(key)
+        d = padded_head_dim(int(fields.get("D", 0)))
+        for _, cid in entry.get("regions", []):
+            tile = configs.get(cid, {}).get("tile")
+            if tile and d in SM90_HEAD_DIMS and tuple(tile) in SM90_TUNED_TILES[d]:
+                out.setdefault(d, set()).add(tuple(tile))
+    return out
+
+
+def gen_fmha_sm90_modules(cells: Optional[List[Tuple[str, int]]] = None) -> List[JitSpec]:
+    """AOT specs for the Hopper lane: one cell per routed tile and per tile the
+    shipped tuning file names; empty unless the build targets sm_90."""
+    if _get_target_sm() != 90:
+        return []
+    if cells is None:
+        cells = [(dt, d) for dt in ("float16", "bfloat16") for d in SM90_HEAD_DIMS]
+    shipped = sm90_shipped_tiles()
+    specs = []
+    for dt, d in cells:
+        tiles = list(SM90_ROUTED_TILES[d])
+        tiles += sorted(t for t in shipped.get(d, ()) if t not in tiles)
+        specs += [gen_fmha_sm90_module(dt, d, tile) for tile in tiles]
+    return specs
+
+
+@functools.lru_cache(maxsize=None)
+def _sm90_cell_module(
+    dtype_str: str,
+    head_dim: int,
+    tile: Optional[Tuple[int, int, int]] = None,
+    defines: Tuple[str, ...] = (),
+):
+    return gen_fmha_sm90_module(
+        dtype_str, padded_head_dim(head_dim), tile, defines
+    ).build_and_load()
+
+
+@functools.lru_cache(maxsize=None)
+def sm90_cell_available(dtype_str: str, head_dim: int) -> bool:
+    """Did the Hopper cell build?  (Not memoised by the module getter: see
+    :func:`_cell_available`.)"""
+    try:
+        _sm90_cell_module(dtype_str, head_dim)
+        return True
+    except Exception:  # noqa: BLE001 -- the caller falls back to the Ampere-class cell
+        _REFUSED[f"cell {sm90_cell_name(dtype_str, head_dim)} failed to build"] += 1
+        return False
+
+
+def get_fmha_sm90_fn(
+    *,
+    dtype_str: str,
+    head_dim: int,
+    causal: bool = False,
+    local: bool = False,
+    has_bias: bool = False,
+    paged: bool = False,
+    split: bool = False,
+    tile: Optional[Tuple[int, int, int]] = None,
+    defines: Tuple[str, ...] = (),
+):
+    """The bound launcher of one Hopper-lane variant, building its cell on first use.
+
+    ``tile`` and ``defines`` pin an experiment cell (a tile sweep, an A/B
+    switch); the shipped routing never passes them.
+    """
+    if split and (causal or local):
+        raise ValueError("fmha: split-KV is rendered for unmasked attention only")
+    mask = _mask_mode(causal, local)
+    module = _sm90_cell_module(dtype_str, padded_head_dim(head_dim), tile, tuple(defines))
+    return getattr(module, sm90_variant_symbol(dtype_str, head_dim, mask, has_bias, paged, split))
+
+
 def fmha_coverage_report() -> List[str]:
     """What this lane declined, and why.
 
@@ -778,12 +1213,17 @@ def fmha_coverage_report() -> List[str]:
         lines.append("fused attention configs refused by the C++ lane:")
         for why, hits in sorted(_REFUSED.items()):
             lines.append(f"  {hits}x {why}")
-    return lines
+    from oasr.functionals.attention_external import refusal_report
+
+    return lines + refusal_report()
 
 
 def reset_coverage() -> None:
+    from oasr.functionals.attention_external import reset_refusals
+
     _ARCH_UNDERSERVED.clear()
     _REFUSED.clear()
+    reset_refusals()
 
 
 def clear_caches() -> None:
@@ -795,3 +1235,6 @@ def clear_caches() -> None:
     resolve_config_kv8.cache_clear()
     gen_fmha_kv8_module.cache_clear()
     _kv8_cell_module.cache_clear()
+    gen_fmha_sm90_module.cache_clear()
+    _sm90_cell_module.cache_clear()
+    sm90_cell_available.cache_clear()

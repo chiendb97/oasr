@@ -87,6 +87,7 @@ def set_backend_mode(mode: str) -> None:
     # Clear the per-config compile cache when switching modes so re-tests see the change.
     _compiled_fmha.cache_clear()
     _capability_probe.cache_clear()
+    cute_hopper_enabled.cache_clear()
     fmha_config_supported.cache_clear()
     fmha_backend_for.cache_clear()
     fmha_decode_backend.cache_clear()
@@ -146,11 +147,15 @@ def _check_cutedsl_version() -> None:
 
 
 #: The SMs the CuTeDSL attention kernel has an arch class for
-#: (``oasr.kernels.cute.attention.base.pick_arch_cls``).
-CUTE_SM: Tuple[int, ...] = (80, 86, 89, 120)
+#: (``oasr.kernels.cute.attention.base.pick_arch_cls``).  sm_90's runs a
+#: warp-specialized TMA/wgmma kernel (``FmhaSm90``); the others the Ampere-class
+#: ``mma.sync`` mainloop.
+CUTE_SM: Tuple[int, ...] = (80, 86, 89, 90, 120)
 
-#: Architectures with no CuTeDSL attention lane where ``auto`` makes the C++
-#: lane the process's fused lane (:func:`_capability_probe`).  A call it cannot
+#: Architectures where ``auto`` makes the C++ lane the process's fused lane
+#: (:func:`_capability_probe`) whether or not a CuTeDSL lane is built there --
+#: on sm_90 there is one, but the measurement below is the C++ lane's, so naming
+#: ``cute`` is how a process runs the CuTeDSL Hopper kernel.  A call it cannot
 #: serve still degrades to SDPA under ``auto`` (:func:`fmha_backend_for`), and
 #: the layers keep their policy of sending unmasked and causal-only attention to
 #: SDPA, so what this moves is masked, biased and length-bounded attention --
@@ -188,15 +193,16 @@ def _capability_probe() -> Tuple[Optional[Tuple[int, int]], Optional[str]]:
     ``"cute"`` / ``"cxx"`` / ``"sdpa"``.  The first element is ``None`` if no
     CUDA device is visible.
 
-    ``auto`` resolution order is ``cute``, then -- on an architecture in
-    :data:`CXX_PREFERRED_SM`, which has no CuTeDSL lane -- ``cxx``, then
-    ``sdpa``.  Elsewhere the C++ lane is not the process preference: ``auto``
-    reaches it per call -- from a measured ``fmha`` tuning entry, for a call the
-    CuTeDSL kernel cannot serve (:func:`fmha_backend_for`), and for a
-    single-query decode step on an architecture where a sweep showed it faster
-    (:func:`fmha_decode_backend`).  Flipping a default on an unmeasured kernel
-    is what this repo's own routing notes warn about, which is why
-    :data:`CXX_PREFERRED_SM` names its measurement.
+    ``auto`` resolution order is ``cxx`` on an architecture in
+    :data:`CXX_PREFERRED_SM` (sm_90, whose CuTeDSL Hopper kernel runs when
+    named), else ``cute``, then ``sdpa``.  Elsewhere the C++ lane is not the
+    process preference: ``auto`` reaches it per call -- from a measured
+    ``fmha`` tuning entry, for a call the CuTeDSL kernel cannot serve
+    (:func:`fmha_backend_for`), and for a single-query decode step on an
+    architecture where a sweep showed it faster (:func:`fmha_decode_backend`).
+    Flipping a default on an unmeasured kernel is what this repo's own routing
+    notes warn about, which is why :data:`CXX_PREFERRED_SM` names its
+    measurement.
     """
     try:
         import torch
@@ -223,6 +229,13 @@ def _capability_probe() -> Tuple[Optional[Tuple[int, int]], Optional[str]]:
             )
         return cap, "cxx"
 
+    if _BACKEND_MODE == "auto" and sm in CXX_PREFERRED_SM:
+        # The measured lane first, ahead of a CuTeDSL one built for the same SM.
+        from oasr.jit import fmha as _fmha_cxx
+
+        if sm in _fmha_cxx.SUPPORTED_SM:
+            return cap, "cxx"
+
     cute_supported = sm in CUTE_SM
     if cute_supported:
         # Try importing the per-arch backend; if CuteDSL isn't installed or
@@ -247,7 +260,7 @@ def _capability_probe() -> Tuple[Optional[Tuple[int, int]], Optional[str]]:
     if _BACKEND_MODE == "cute":
         raise NotImplementedError(
             f"OASR_ATTN_BACKEND=cute but no CuteDSL kernel exists for "
-            f"sm{cap[0]}{cap[1]} (supported: sm_80 / sm_86 / sm_89 / sm_120). "
+            f"sm{cap[0]}{cap[1]} (supported: sm_80 / sm_86 / sm_89 / sm_90 / sm_120). "
             f"Set OASR_ATTN_BACKEND=auto to fall back to SDPA."
         )
     if sm in CXX_PREFERRED_SM:
@@ -306,11 +319,25 @@ def _compiled_fmha(
     bias_aligned: bool = False,
     causal: bool = False,
     has_seqstart: bool = False,
+    hopper: bool = False,
+    split: bool = False,
 ):
     """Return a compiled CuteDSL callable for the given configuration.
 
     Cache space is small in practice (a handful of variants per process), so
     ``functools.cache`` is sufficient.
+
+    ``hopper`` lets an arch class with a warp-specialized kernel
+    (``FmhaSm90.hopper_supports``) run it for the tile; the class's Ampere-class
+    mainloop serves a tile it does not take.  A pure function of the key.
+
+    An arch class with that kernel (:func:`cute_takes_partials`) is compiled
+    with two more arguments, split-KV's fp32 partials and their LSE; ``split``
+    builds the variant that writes them (the split count is their extent, a run
+    time value), and every other variant takes zero-rank placeholders.  The
+    warp-specialized kernel reads q, k, v and the output through their own
+    strides -- only the caller's TMA rule binds them -- where every other
+    variant needs them row-major.
     """
     # Runs only on a cache miss: remember the signature this tile is for, so
     # :func:`precompile_fmha_variants` can compile its siblings ahead of traffic.
@@ -337,19 +364,40 @@ def _compiled_fmha(
     from oasr.kernels.cute.attention.base import pick_arch_cls
 
     cls = pick_arch_cls(*arch)
-    # Resolve the tile before validating/building: a head_dim whose requested
-    # 64-wide K tile cannot fit any ring depth gets a narrower one rather than
-    # being refused (``select_tile``).  The cache key keeps the *requested*
-    # n_block, which is fine — the resolution is a pure function of the key.
-    n_block_eff, num_stages_eff = cls.select_tile(
-        head_dim=head_dim,
-        m_block_size=m_block,
-        n_block_size=n_block,
-        paged=paged,
-        block_size=block_size,
-    )
-    if num_stages_eff:
-        n_block = n_block_eff
+    hopper_kw = {}
+    if hasattr(cls, "hopper_supports"):
+        hopper = bool(hopper) and cls.hopper_supports(
+            head_dim=head_dim,
+            m_block_size=m_block,
+            n_block_size=n_block,
+            paged=paged,
+            block_size=block_size,
+            dtype=cute_dtype,
+        )
+        hopper_kw = {"hopper": hopper, "split": bool(split) and hopper}
+    else:
+        hopper = False
+    if split and not hopper:
+        raise RuntimeError(
+            f"{cls.__name__}: split-KV is the warp-specialized kernel's alone "
+            f"(head_dim={head_dim}, {m_block}x{n_block}, paged={paged})"
+        )
+    num_stages_eff = 0
+    if not hopper:
+        # Resolve the tile before validating/building: a head_dim whose
+        # requested 64-wide K tile cannot fit any ring depth gets a narrower
+        # one rather than being refused (``select_tile``).  The cache key keeps
+        # the *requested* n_block, which is fine — the resolution is a pure
+        # function of the key.  The warp-specialized kernel sizes its own ring.
+        n_block_eff, num_stages_eff = cls.select_tile(
+            head_dim=head_dim,
+            m_block_size=m_block,
+            n_block_size=n_block,
+            paged=paged,
+            block_size=block_size,
+        )
+        if num_stages_eff:
+            n_block = n_block_eff
     if not cls.can_implement(
         dtype=cute_dtype,
         head_dim=head_dim,
@@ -362,6 +410,7 @@ def _compiled_fmha(
         bias_aligned=bias_aligned,
         causal=causal,
         has_seqstart=has_seqstart,
+        **{k: v for k, v in hopper_kw.items() if k == "hopper"},
     ):
         raise RuntimeError(
             f"{cls.__name__}.can_implement returned False for "
@@ -385,6 +434,7 @@ def _compiled_fmha(
         causal=causal,
         has_seqstart=has_seqstart,
         num_stages=num_stages_eff or None,
+        **hopper_kw,
     )
 
     # Build dummy descriptor tensors for cute.compile — shapes only matter for
@@ -426,11 +476,29 @@ def _compiled_fmha(
             )
         )
 
-    mQ = _wrap(q)
-    mK = _wrap(k)
-    mV = _wrap(v)
-    mO = _wrap(o)
-    if has_bias:
+    def _wrap_strided(t: torch.Tensor) -> "cute.Tensor":
+        # Strides read at run time, the last one 1: the kernel states what TMA
+        # needs of the rest (`_with_tma_strides`), and the caller checks it.
+        return from_dlpack(t, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(
+            leading_dim=t.dim() - 1
+        )
+
+    wrap_operand = _wrap_strided if hopper else _wrap
+    mQ = wrap_operand(q)
+    mK = wrap_operand(k)
+    mV = wrap_operand(v)
+    mO = wrap_operand(o)
+    if has_bias and hopper:
+        # The warp-specialized kernel reads the bias through its strides, not
+        # through strides derived from its shape: a broadcast (stride-0)
+        # dimension stays a broadcast, and padded rows keep their padding.
+        # `bias_aligned` is then about those strides (every one even, the base
+        # 4-byte aligned: column pairs load as one word).
+        bias = torch.empty(B, H, T_q, T_k_logical, dtype=torch_dtype, device=device)
+        mBias = from_dlpack(
+            bias, assumed_align=4 if bias_aligned else 2, enable_tvm_ffi=True
+        ).mark_layout_dynamic(leading_dim=3)
+    elif has_bias:
         bias = torch.empty(B, H, T_q, T_k_logical, dtype=torch_dtype, device=device)
         mBias = _wrap(bias)
     else:
@@ -481,6 +549,29 @@ def _compiled_fmha(
 
     stream = cuda_driver.CUstream(torch.cuda.current_stream().cuda_stream)
 
+    partials: tuple = ()
+    if _takes_partials(cls):
+        if split:
+            o_partial = torch.empty(2, B, H, T_q, head_dim, dtype=torch.float32, device=device)
+            lse_partial = torch.empty(2, B, H, T_q, dtype=torch.float32, device=device)
+            partials = (
+                from_dlpack(o_partial, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(
+                    leading_dim=4
+                ),
+                from_dlpack(lse_partial, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(
+                    leading_dim=3
+                ),
+            )
+        else:
+            partials = tuple(
+                from_dlpack(
+                    torch.empty((), dtype=torch.float32, device=device),
+                    assumed_align=4,
+                    enable_tvm_ffi=True,
+                )
+                for _ in range(2)
+            )
+
     softmax_scale = cutlass.Float32(1.0 / (head_dim**0.5))
     return cute.compile(
         inst,
@@ -493,6 +584,66 @@ def _compiled_fmha(
         mCacheSeqStarts,
         mBlockTable,
         softmax_scale,
+        stream,
+        *partials,
+        options="--enable-tvm-ffi",
+    )
+
+
+def _takes_partials(cls: Any) -> bool:
+    """Is *cls* compiled with split-KV's two partial arguments?  The arch
+    classes with a warp-specialized kernel (``FmhaSm90``) are, whether or not
+    the variant splits."""
+    return hasattr(cls, "hopper_supports")
+
+
+@functools.cache
+def cute_takes_partials() -> bool:
+    """Does this GPU's CuTeDSL arch class take split-KV's partial arguments?
+
+    What :func:`oasr.functionals.attention._call_cute_dsl` asks before calling
+    a compiled variant: such a class's every variant has them.
+    """
+    cap = _capability_probe()[0]
+    if cap is None:
+        return False
+    from oasr.kernels.cute.attention.base import pick_arch_cls
+
+    return _takes_partials(pick_arch_cls(*cap))
+
+
+@functools.cache
+def get_compiled_fmha_combine(*, head_dim: int, dtype_str: str):
+    """The CuTeDSL split-KV combine pass (:class:`FmhaCombine`), compiled once
+    per ``(head_dim, dtype)``: ``fn(out, o_partial, lse_partial, stream)``, the
+    output through its own strides."""
+    import cuda.bindings.driver as cuda_driver
+    import cutlass
+    import cutlass.cute as cute
+    import torch
+    from cutlass.cute.runtime import from_dlpack
+
+    from oasr.kernels.cute.attention.combine import FmhaCombine
+
+    names = {"float16": ("Float16", torch.float16), "bfloat16": ("BFloat16", torch.bfloat16)}
+    if dtype_str not in names:
+        raise ValueError(f"unsupported dtype {dtype_str!r} (need float16 or bfloat16)")
+    cute_name, torch_dtype = names[dtype_str]
+    cute_dtype = getattr(cutlass, cute_name)
+    device = "cuda"
+    out = torch.empty(1, 1, 1, head_dim, dtype=torch_dtype, device=device)
+    o_partial = torch.empty(2, 1, 1, 1, head_dim, dtype=torch.float32, device=device)
+    lse_partial = torch.empty(2, 1, 1, 1, dtype=torch.float32, device=device)
+    stream = cuda_driver.CUstream(torch.cuda.current_stream().cuda_stream)
+    return cute.compile(
+        FmhaCombine(head_dim=head_dim, dtype=cute_dtype),
+        from_dlpack(out, assumed_align=2, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=3),
+        from_dlpack(o_partial, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(
+            leading_dim=4
+        ),
+        from_dlpack(lse_partial, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(
+            leading_dim=3
+        ),
         stream,
         options="--enable-tvm-ffi",
     )
@@ -633,9 +784,10 @@ def fmha_backend_for(
     requiring it; this function is only consulted when nobody named one.
 
     On an architecture where ``auto`` resolved to the C++ lane
-    (:data:`CXX_PREFERRED_SM`) there is no second fused lane, so a shape it
-    cannot serve degrades straight to SDPA.  A process that *named* ``cxx``
-    keeps requiring it.
+    (:data:`CXX_PREFERRED_SM`) a shape it cannot serve degrades straight to
+    SDPA: sm_90's CuTeDSL lane runs where it is named, and ``auto`` does not
+    reach it until a measurement says it should.  A process that *named*
+    ``cxx`` keeps requiring it.
     """
     backend = select_backend()
     if backend == "sdpa":
@@ -905,8 +1057,12 @@ def get_compiled_fmha(
     bias_aligned: bool = False,
     causal: bool = False,
     has_seqstart: bool = False,
+    split: bool = False,
 ):
-    """Public accessor — returns a compiled CuteDSL callable, compiling on first call."""
+    """Public accessor — returns a compiled CuteDSL callable, compiling on first call.
+
+    ``split`` asks for the warp-specialized kernel's split-KV variant (sm_90).
+    """
     cap = _capability_probe()[0]
     if cap is None:
         raise RuntimeError("no CUDA device available")
@@ -925,7 +1081,26 @@ def get_compiled_fmha(
         bias_aligned,
         causal,
         has_seqstart,
+        cute_hopper_enabled(),
+        split,
     )
+
+
+@functools.cache
+def cute_hopper_enabled() -> bool:
+    """Does the CuTeDSL lane run its warp-specialized kernel on this GPU?
+
+    sm_90 only, and ``OASR_FMHA_SM90`` -- the switch the C++ lane's Hopper kernel
+    answers to -- not ``0``: one switch keeps both lanes on their Ampere-class
+    mainloops for an A/B.  Read once, like every ``OASR_*`` switch; tests that
+    flip it clear this cache and ``oasr.jit.fmha.sm90_lane_enabled``'s.
+    """
+    cap = _capability_probe()[0]
+    if cap is None or cap[0] * 10 + cap[1] != 90:
+        return False
+    from oasr.jit.fmha import sm90_lane_enabled
+
+    return sm90_lane_enabled()
 
 
 # ---------------------------------------------------------------------------

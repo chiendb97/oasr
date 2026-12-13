@@ -36,7 +36,7 @@ def gen_all_modules() -> List:
     from oasr.jit.ctc_decoder import gen_ctc_decoder_module
     from oasr.jit.features import gen_features_module
     from oasr.jit.fft import gen_fft_module
-    from oasr.jit.fmha import gen_fmha_kv8_modules, gen_fmha_modules
+    from oasr.jit.fmha import gen_fmha_kv8_modules, gen_fmha_modules, gen_fmha_sm90_modules
     from oasr.jit.gated_mlp import gen_gated_mlp_modules
     from oasr.jit.gemm import (
         gen_bmm_module,
@@ -91,6 +91,7 @@ def gen_all_modules() -> List:
     modules += gen_scaled_conv_modules()
     modules += gen_fmha_modules()
     modules += gen_fmha_kv8_modules()
+    modules += gen_fmha_sm90_modules()
     modules += gen_gated_mlp_modules()
     modules += gen_recurrent_step_modules()
     return modules

@@ -9,10 +9,15 @@ configuration that can serve the shape --
 * the CuTeDSL kernel at each tile of
   :data:`~oasr.jit.attention_select.CUTE_TILES`,
 * the C++ kernel at each split-KV setting of
-  :data:`~oasr.jit.attention_select.CXX_SPLITS`,
-* torch SDPA -- measured always, *selectable* only with ``allow_external``
-  (``--allow-external``): an external runner winning a region is a decision
-  that has to be asked for, and it is then a policy hit at every dispatch --
+  :data:`~oasr.jit.attention_select.CXX_SPLITS` and, on sm_90, at each
+  Hopper-kernel tile of :func:`~oasr.jit.attention_select.cxx_tiles` (a tile a
+  bias variant would fit to another is the same kernel, and measured once),
+* the external lanes (:data:`~oasr.jit.attention_select.EXTERNAL_LANES`: torch
+  SDPA, cuDNN, FlashAttention-3, FlashInfer) wherever they import and can serve
+  the shape -- measured always, *selectable* only with ``allow_external``
+  (``--allow-external [LANES]``): an external runner winning a region is a
+  decision that has to be asked for, and it is then a policy hit at every
+  dispatch --
 
 plus an ``"auto"`` pseudo-arm whose measurement is that of the arm today's
 routing takes there (forced through every halving stage, so it is measured
@@ -44,7 +49,7 @@ import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -62,7 +67,34 @@ from oasr.tune.build import (
 
 logger = logging.getLogger("oasr.tune")
 
-__all__ = ["AttnCaseResult", "build_fmha", "candidates", "measure_case", "plan_points"]
+__all__ = [
+    "AttnCaseResult",
+    "allowed_external",
+    "build_fmha",
+    "candidates",
+    "measure_case",
+    "plan_points",
+]
+
+#: ``allow_external``: ``True`` (every external lane), ``False`` / ``None`` (none),
+#: or the lanes by name.
+AllowExternal = Union[bool, None, Collection[str]]
+
+
+def allowed_external(allow: AllowExternal) -> FrozenSet[str]:
+    """The external lanes a build may select, from ``allow_external``."""
+    if allow is True:
+        return frozenset(S.EXTERNAL_LANES)
+    if not allow:
+        return frozenset()
+    lanes = frozenset(str(x) for x in allow)  # type: ignore[union-attr]
+    unknown = lanes - set(S.EXTERNAL_LANES)
+    if unknown:
+        raise ValueError(
+            f"--allow-external: {sorted(unknown)} not external lanes {S.EXTERNAL_LANES}"
+        )
+    return lanes
+
 
 #: Batch rows checked against the fp32 reference: rows are independent.
 _REFERENCE_ROWS = 4
@@ -81,7 +113,7 @@ class AttnCaseResult:
     errors: Dict[str, float] = field(default_factory=dict)
     rejected: Dict[str, str] = field(default_factory=dict)
     l2_copies: int = 1
-    #: Measured but not selectable (SDPA without ``allow_external``).
+    #: Measured but not selectable (an external lane ``allow_external`` left out).
     reference: Dict[str, bench.Measurement] = field(default_factory=dict)
 
     @property
@@ -98,9 +130,12 @@ def _prefer(m: bench.Measurement) -> Tuple:
         return (0, 0)
     c = m.payload
     if isinstance(c, S.AttnChoice):
-        lane = {"cute": 1, "cxx": 1, "sdpa": 2}[c.lane]
-        size = c.m_block * c.n_block if c.lane == "cute" else c.splits
-        return (lane, size)
+        if c.external:
+            return (2, S.EXTERNAL_LANES.index(c.lane))
+        if c.lane == "cute":
+            return (1, c.m_block * c.n_block)
+        # The lane's own tile first, then the smaller split and tile.
+        return (1, c.splits * 1_000_000 + (c.tile[0] * c.tile[1] if c.tile else 0))
     return (3, 0)
 
 
@@ -113,8 +148,24 @@ def candidates(shape: S.AttnShape) -> Dict[str, S.AttnChoice]:
     for s in S.CXX_SPLITS:
         c = S.AttnChoice("cxx", splits=s)
         out[S.config_id(c)] = c
-    out["sdpa"] = S.AttnChoice("sdpa")
+    fitted = set()
+    for tile in S.cxx_tiles(shape.head_dim):
+        if _fit(tile, shape) in fitted:
+            continue  # a bias variant runs it as a tile already measured
+        fitted.add(_fit(tile, shape))
+        c = S.AttnChoice("cxx", tile=tile)
+        out[S.config_id(c)] = c
+    for lane in S.EXTERNAL_LANES:
+        out[lane] = S.AttnChoice(lane)
     return {cid: c for cid, c in out.items() if S.unusable_reason(c, shape) is None}
+
+
+def _fit(tile: Tuple[int, ...], shape: S.AttnShape) -> Tuple[int, int, int]:
+    """The tile the Hopper kernel actually runs for *shape* (a bias narrows it)."""
+    from oasr.jit.fmha import Sm90Tile, sm90_fit_bias
+
+    t = sm90_fit_bias(Sm90Tile(*tile), shape.head_dim, shape.bias)
+    return (t.block_m, t.block_n, t.stages)
 
 
 def _routed_id(shape: S.AttnShape, cands: Dict[str, S.AttnChoice]) -> Optional[str]:
@@ -159,7 +210,17 @@ def _operands(pt: AttnPoint, shape: S.AttnShape, g: torch.Generator) -> Dict[str
     if shape.bias:
         # The bias spans the logical key axis, whose parity the signature keys:
         # a paged table is whole tiles, so an unaligned bias there is one short.
-        tb = Tk - 1 if shape.paged and not shape.bias_aligned else Tk
+        # A dense one is as wide as `oasr.layers` passes it -- the key axis
+        # rounded up to 16-byte rows (`_BIAS_ROW_ALIGN`), which is what makes
+        # it aligned at an odd key length -- or, unaligned, an odd width.  Built
+        # `T_k` wide instead, an aligned signature at an odd `T_k` measured the
+        # unaligned bias's fallback load: 68 us where served calls take 23.
+        if shape.paged:
+            tb = Tk if shape.bias_aligned else Tk - 1
+        elif shape.bias_aligned:
+            tb = -(-Tk // 8) * 8
+        else:
+            tb = Tk if Tk % 2 else Tk + 1
         bias = (torch.randn(B, H, Tq, tb, device=dev, generator=g) * 2).to(dt)
         if lens is None:
             # Key padding folded into the bias, as WeNet does offline.
@@ -262,7 +323,7 @@ def measure_case(
     pt: AttnPoint,
     *,
     policy: bench.BenchPolicy = bench.BenchPolicy(),
-    allow_external: bool = False,
+    allow_external: AllowExternal = False,
 ) -> AttnCaseResult:
     """Measure every candidate at one point, plus the ``"auto"`` pseudo-arm."""
     shape = pt.shape
@@ -316,8 +377,10 @@ def measure_case(
     ]
     results, cond = bench.measure(arms, policy, copies=copies)
     reference: Dict[str, bench.Measurement] = {}
-    if not allow_external and "sdpa" in results:
-        reference["sdpa"] = results.pop("sdpa")
+    allowed = allowed_external(allow_external)
+    for lane in S.EXTERNAL_LANES:
+        if lane in results and lane not in allowed:
+            reference[lane] = results.pop(lane)
     if routed is not None:
         twin = (results if routed in results else reference).get(routed)
         if twin is not None:
@@ -439,7 +502,7 @@ def _log_rows(pr: PointResult, key: str, sm: int, sku, impl: str) -> List[Dict[s
     return rows
 
 
-def _digest(pts: Sequence[AttnPoint], opts: BuildOptions, allow_external: bool) -> str:
+def _digest(pts: Sequence[AttnPoint], opts: BuildOptions, allow_external: AllowExternal) -> str:
     import hashlib
 
     h = hashlib.sha256()
@@ -449,7 +512,8 @@ def _digest(pts: Sequence[AttnPoint], opts: BuildOptions, allow_external: bool) 
     )
     h.update(json.dumps(rows).encode())
     knobs = [opts.max_points_per_sig, opts.fill, opts.min_speedup, opts.tie, opts.cover_eps]
-    knobs += [opts.partition, bench.PROTOCOL_VERSION, allow_external, S.CUTE_TILES, S.CXX_SPLITS]
+    knobs += [opts.partition, bench.PROTOCOL_VERSION, sorted(allowed_external(allow_external))]
+    knobs += [S.CUTE_TILES, S.CXX_SPLITS, {d: S.cxx_tiles(d) for d in (64, 128)}]
     h.update(json.dumps(knobs).encode())
     return h.hexdigest()[:16]
 
@@ -468,7 +532,7 @@ def build_fmha(
     sm: Optional[int] = None,
     opts: Optional[BuildOptions] = None,
     base: Optional[database.TuningFile] = None,
-    allow_external: bool = False,
+    allow_external: AllowExternal = False,
 ) -> database.TuningFile:
     """Tune every signature of an attention census; the ``fmha`` tuning file.
 
@@ -498,7 +562,7 @@ def build_fmha(
         ckpt_f = open(opts.checkpoint_path, "a")
     contended = False
     resumed = 0
-    headroom: Dict[str, float] = {"auto": 0.0, "tuned": 0.0, "with_sdpa": 0.0}
+    headroom: Dict[str, float] = {"auto": 0.0, "tuned": 0.0, "with_sdpa": 0.0, "with_external": 0.0}
     gc.freeze()
     try:
         for i, (key, pts) in enumerate(sigs.items(), 1):
@@ -520,8 +584,12 @@ def build_fmha(
                 res = measure_case(p, policy=opts.policy, allow_external=allow_external)
                 choice, sp, note = decide_point(res, S.AUTO_ID, 0.0, opts)  # type: ignore[arg-type]
                 if res.reference:
-                    r = res.reference["sdpa"]
-                    note += f" [sdpa {r.median_ms * 1e3:.1f} us, reference only]"
+                    refs = sorted(res.reference.items(), key=lambda kv: kv[1].median_ms)
+                    note += (
+                        " ["
+                        + ", ".join(f"{n} {m.median_ms * 1e3:.1f} us" for n, m in refs)
+                        + ", reference only]"
+                    )
                 results.append(
                     PointResult(p.t_k, False, 0.0, res, choice, sp, note, max(p.weight, 1e-12))  # type: ignore[arg-type]
                 )
@@ -595,13 +663,15 @@ def build_fmha(
             "contended": contended,
             "elapsed_s": round(time.time() - t0, 1),
             "fallback": (
-                "auto: OASR_ATTN_BACKEND=auto routing (CuTeDSL 64x64x128 where built; "
-                f"the C++ lane for a decode step; routing revision {S.ROUTING_REVISION})"
+                "auto: OASR_ATTN_BACKEND=auto routing (CuTeDSL 64x64x128 where built, else "
+                "the C++ lane -- on sm_90 its Hopper kernel at sm90_tile_for's tile; the C++ "
+                f"lane for a decode step; routing revision {S.ROUTING_REVISION})"
             ),
             "candidates": {
                 "cute_tiles": [list(t) for t in S.CUTE_TILES],
                 "cxx_splits": list(S.CXX_SPLITS),
-                "sdpa": "selectable" if allow_external else "measured as a reference only",
+                "cxx_tiles": {str(d): [list(t) for t in S.cxx_tiles(d)] for d in (64, 128)},
+                **_external_status(allow_external),
             },
             "weighted_ms": {k: round(v, 6) for k, v in headroom.items()},
         }
@@ -609,18 +679,38 @@ def build_fmha(
     return tf
 
 
+def _external_status(allow_external: AllowExternal) -> Dict[str, str]:
+    """``{lane: what the build did with it}`` for every external lane."""
+    from oasr.tune.runners import get_runner
+
+    allowed = allowed_external(allow_external)
+    out = {}
+    for lane in S.EXTERNAL_LANES:
+        runner = get_runner(S.FAMILY, S.runner_name_for_lane(lane))
+        why = runner.unavailable() if runner is not None else "no runner"
+        if why is not None:
+            out[lane] = f"unavailable: {why}"
+        else:
+            out[lane] = "selectable" if lane in allowed else "measured as a reference only"
+    return out
+
+
 def _headroom(acc: Dict[str, float], res: AttnCaseResult, calls: float) -> None:
     """Accumulate census-weighted time (calls x measured median, in ms per unit of traffic).
 
-    Today's routing, the best selectable arm, and the best with SDPA too.  Fill
-    points carry no calls and add nothing.
+    Today's routing, the best selectable arm, the best with SDPA too, and the
+    best with every external lane measured.  Fill points carry no calls and add
+    nothing.
     """
     auto = res.results.get(S.AUTO_ID)
     if auto is None or not math.isfinite(auto.median_ms) or calls <= 0:
         return
     ok = [m.median_ms for m in res.results.values() if m.status == "ok"]
     best = min(ok, default=auto.median_ms)
-    ext = min([best] + [m.median_ms for m in res.reference.values() if m.status == "ok"])
+    refs = {n: m.median_ms for n, m in res.reference.items() if m.status == "ok"}
+    sdpa = min([best] + [t for n, t in refs.items() if n == "sdpa"])
+    ext = min([best] + list(refs.values()))
     acc["auto"] += calls * auto.median_ms
     acc["tuned"] += calls * best
-    acc["with_sdpa"] += calls * ext
+    acc["with_sdpa"] += calls * sdpa
+    acc["with_external"] += calls * ext

@@ -340,9 +340,9 @@ class TestArbitraryStrides:
         Without this the previous test passes on a broken measurement, which is
         how it was written the first time.
 
-        On an SM the C++ lane serves and the CuTeDSL lane does not (sm_90), the
-        witness is SDPA, which always allocates its result: the instrument still
-        has to be seen to count something there, or the zero above means nothing.
+        On an SM the C++ lane serves and the CuTeDSL lane does not, the witness
+        is SDPA, which always allocates its result: the instrument still has to
+        be seen to count something there, or the zero above means nothing.
         """
         from oasr.functionals.attention import fmha
         from oasr.jit.attention import CUTE_SM

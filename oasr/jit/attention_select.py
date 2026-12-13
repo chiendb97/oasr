@@ -30,6 +30,14 @@ What is consulted, and what is not
 * With no ``fmha`` tuning file for this architecture the lookup is one global
   read and changes nothing.
 
+The lanes are OASR's own two -- the CuTeDSL kernel at a tile, the C++ one at a
+split count and, on sm_90, a Hopper-kernel tile -- and four external libraries
+(:data:`EXTERNAL_LANES`): torch SDPA as it picks, cuDNN through SDPA,
+FlashAttention-3 and FlashInfer (:mod:`oasr.functionals.attention_external`).
+An external lane is opt-in twice over: it can win a region only in a file built
+with ``--allow-external``, and a region naming one is served only where the
+library imports; anywhere else it falls through to the next tier.
+
 The signature is everything that decides which kernel can run and how it
 behaves -- dtype class, head dim, heads, KV heads, mask kind, bias and whether
 its rows are 4-byte aligned, dense or paged (and the page size), left padding,
@@ -53,10 +61,12 @@ __all__ = [
     "OP",
     "AUTO_ID",
     "LANES",
+    "EXTERNAL_LANES",
     "AttnChoice",
     "AttnShape",
     "CUTE_TILES",
     "CXX_SPLITS",
+    "cxx_tiles",
     "config_id",
     "choice_to_params",
     "choice_from_params",
@@ -69,6 +79,7 @@ __all__ = [
     "tuned_choice",
     "covering_tier",
     "runner_name_for_lane",
+    "cxx_tile_refusal",
 ]
 
 #: The tuning-DB kernel family, and its one operation.
@@ -78,8 +89,14 @@ OP = "fmha"
 #: The config id (and ``{"kind": ...}``) of "measured; today's routing is best here".
 AUTO_ID = "auto"
 
-#: The lanes a choice may name.  ``sdpa`` is torch's, an external runner.
-LANES = ("cute", "cxx", "sdpa")
+#: The lanes a choice may name: OASR's two, then the external runners.
+LANES = ("cute", "cxx", "sdpa", "cudnn", "fa3", "flashinfer")
+
+#: Lanes whose kernels are not OASR's: selectable only from a file built with
+#: ``--allow-external``, and a policy hit at every dispatch they serve.  ``sdpa``
+#: is torch's own pick; ``cudnn`` forces SDPA's cuDNN backend; ``fa3`` and
+#: ``flashinfer`` are the libraries (:mod:`oasr.functionals.attention_external`).
+EXTERNAL_LANES = ("sdpa", "cudnn", "fa3", "flashinfer")
 
 #: The CuTeDSL tiles ``(m_block, n_block, num_threads)`` the build measures.
 #: The kernel's own default is the first.  ``can_implement`` requires
@@ -99,6 +116,15 @@ CUTE_TILES: Tuple[Tuple[int, int, int], ...] = (
 #: rule (``oasr.jit.fmha.num_splits``), 1 never splits, ``s`` splits ``s`` ways.
 CXX_SPLITS: Tuple[int, ...] = (0, 1, 2, 4, 8)
 
+
+def cxx_tiles(head_dim: int) -> Tuple[Tuple[int, int, int], ...]:
+    """The Hopper-kernel tiles ``(block_m, block_n, stages)`` the build measures for
+    a head dim (``oasr.jit.fmha.SM90_TUNED_TILES``); empty where there is none."""
+    from oasr.jit.fmha import SM90_TUNED_TILES, padded_head_dim
+
+    return SM90_TUNED_TILES.get(padded_head_dim(int(head_dim)), ())
+
+
 #: The query-length classes a signature keys: a decode step, the row counts
 #: one 16- / 32- / 64-row M tile covers, and everything longer.
 _Q_EDGES = (1, 16, 32, 64)
@@ -113,14 +139,28 @@ class AttnChoice:
     m_block: int = 64
     n_block: int = 64
     threads: int = 128
-    #: C++ split-KV: 0 = the lane's own rule, 1 = never, ``s`` = ``s`` ways.
+    #: Split-KV: 0 = the lane's own rule, 1 = never, ``s`` = ``s`` ways.  The C++
+    #: lane's, and the CuTeDSL lane's warp-specialized sm_90 kernel's (the same
+    #: rule); the CuTeDSL Ampere-class kernel has none and runs unsplit.
     splits: int = 0
+    #: C++ lane on sm_90: the Hopper kernel's ``(block_m, block_n, stages)``;
+    #: empty = the lane's own rule (``oasr.jit.fmha.sm90_tile_for``).
+    tile: Tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if self.lane not in LANES:
             raise ValueError(f"unknown attention lane {self.lane!r}; expected one of {LANES}")
         if self.splits < 0:
             raise ValueError(f"splits must be >= 0, got {self.splits}")
+        if self.tile:
+            if self.lane != "cxx":
+                raise ValueError(f"a Hopper tile configures the cxx lane, not {self.lane!r}")
+            if len(self.tile) != 3 or min(self.tile) <= 0:
+                raise ValueError(f"tile must be (block_m, block_n, stages); got {self.tile}")
+
+    @property
+    def external(self) -> bool:
+        return self.lane in EXTERNAL_LANES
 
 
 @dataclass(frozen=True)
@@ -157,7 +197,12 @@ class AttnShape:
 
 
 def config_id(choice: Any) -> str:
-    """The stable id a choice is stored under: ``cute_m64n32t128``, ``cxx_s4``, ``sdpa``."""
+    """The stable id a choice is stored under.
+
+    ``cute_m64n32t128``; ``cxx`` / ``cxx_s4`` (the lane's own tile) and
+    ``cxx_t128x64x2`` / ``cxx_t128x64x2_s4`` (a Hopper tile); an external lane's
+    own name (``sdpa``, ``fa3``, ...).
+    """
     if choice == AUTO_ID:
         return AUTO_ID
     if not isinstance(choice, AttnChoice):
@@ -165,8 +210,11 @@ def config_id(choice: Any) -> str:
     if choice.lane == "cute":
         return f"cute_m{choice.m_block}n{choice.n_block}t{choice.threads}"
     if choice.lane == "cxx":
-        return "cxx" if choice.splits == 0 else f"cxx_s{choice.splits}"
-    return "sdpa"
+        cid = "cxx" + ("_t{}x{}x{}".format(*choice.tile) if choice.tile else "")
+        if choice.splits:
+            cid += f"_s{choice.splits}"
+        return cid
+    return choice.lane
 
 
 def choice_to_params(choice: Any) -> Dict[str, Any]:
@@ -183,8 +231,11 @@ def choice_to_params(choice: Any) -> Dict[str, Any]:
             "threads": choice.threads,
         }
     if choice.lane == "cxx":
-        return {"kind": "cxx", "splits": choice.splits}
-    return {"kind": "sdpa"}
+        params: Dict[str, Any] = {"kind": "cxx", "splits": choice.splits}
+        if choice.tile:
+            params["tile"] = list(choice.tile)
+        return params
+    return {"kind": choice.lane}
 
 
 def choice_from_params(params: Dict[str, Any]) -> Any:
@@ -200,9 +251,10 @@ def choice_from_params(params: Dict[str, Any]) -> Any:
             threads=int(params["threads"]),
         )
     if kind == "cxx":
-        return AttnChoice("cxx", splits=int(params.get("splits", 0)))
-    if kind == "sdpa":
-        return AttnChoice("sdpa")
+        tile = tuple(int(x) for x in params.get("tile") or ())
+        return AttnChoice("cxx", splits=int(params.get("splits", 0)), tile=tile)
+    if kind in EXTERNAL_LANES:
+        return AttnChoice(str(kind))
     raise ValueError(f"unknown fmha config kind {kind!r}")
 
 
@@ -255,26 +307,35 @@ def sig_key(shape: AttnShape) -> str:
 #: :func:`impl_hash`.  A region naming :data:`AUTO_ID` means "today's routing was
 #: best here", so a file measured under another routing is stale even when no
 #: kernel changed.  2: single-query decode steps prefer the C++ lane on the
-#: architectures in ``oasr.jit.attention.DECODE_PREFERS_CXX_SM``.
-ROUTING_REVISION = 2
+#: architectures in ``oasr.jit.attention.DECODE_PREFERS_CXX_SM``.  3: on sm_90
+#: the C++ lane runs a single-query step on its Hopper kernel (a grouped call's
+#: query heads packed into one tile's rows) wherever TMA can address it, and
+#: the decode kernel only elsewhere; and splits a prefill's keys by the grid of
+#: the Hopper tile it runs (``oasr.jit.fmha.sm90_splits``), not the
+#: Ampere-class one.
+ROUTING_REVISION = 3
 
 
 def impl_hash() -> str:
     """Identity of the attention kernels a tuning result measured.
 
-    Both lanes' sources: the C++ lane's templates and headers, and the CuTeDSL
-    kernel's Python, plus :data:`ROUTING_REVISION` (what ``auto`` stands for).
-    A soft validator: a change marks the file stale.
+    Both lanes' sources: the C++ lane's templates and headers and its Python
+    half (``oasr/jit/fmha.py``: the tile, split and Hopper-tile rules an
+    untuned call runs), the CuTeDSL kernel's Python, and the adapters that
+    call the external libraries, plus :data:`ROUTING_REVISION` (what ``auto``
+    stands for).  A soft validator: a change marks the file stale.  The
+    external libraries' own versions are the runners' soft validators.
     """
     from pathlib import Path
 
     from oasr.jit import env
     from oasr.tune.database import hash_paths
 
+    root = Path(__file__).resolve().parent.parent
     paths = sorted(env.OASR_TEMPLATE_DIR.glob("fmha*_template.cu.jinja"))
     paths += sorted((env.OASR_INCLUDE_DIR / "oasr" / "attention").rglob("*.h*"))
-    kernels = Path(__file__).resolve().parent.parent / "kernels" / "cute" / "attention"
-    paths += sorted(kernels.glob("*.py"))
+    paths += sorted((root / "kernels" / "cute" / "attention").glob("*.py"))
+    paths += [root / "jit" / "fmha.py", root / "functionals" / "attention_external.py"]
     if ROUTING_REVISION == 1:  # the revision the hash did not name yet
         return hash_paths(paths)
     return hashlib.sha256(f"{hash_paths(paths)}|routing:{ROUTING_REVISION}".encode()).hexdigest()[
@@ -293,7 +354,45 @@ def _soft_validators() -> Dict[str, Any]:
 
 def runner_name_for_lane(lane: str) -> str:
     """The registered runner (``oasr.tune.runners``) a lane's calls are counted under."""
-    return {"cute": "oasr_cute", "cxx": "oasr_cxx"}.get(lane, "sdpa")
+    return {"cute": "oasr_cute", "cxx": "oasr_cxx"}.get(lane, lane)
+
+
+def cxx_tile_refusal(choice: AttnChoice, shape: AttnShape) -> Optional[str]:
+    """Why a Hopper tile cannot configure *shape*'s call here, or ``None``.
+
+    The tile is the Hopper kernel's, so it needs that kernel to be the one the
+    C++ lane runs: sm_90 with the lane on, a head dim and dtype it is built
+    for, pages of whole 16-row TMA boxes, and not a single-query decode step
+    (the decode kernel has no tile, and on sm_90 the Hopper kernel runs one as a
+    single 64-row tile of its packed query heads, by rule, untuned).
+    Whether a call's
+    *strides* are TMA-addressable is per call; one that is not runs the
+    Ampere-class collective as an untuned call would.
+    """
+    from oasr.jit.fmha import (
+        SM90_PAGE_BOX_ROWS,
+        decode_supported,
+        sm90_cell_supported,
+        sm90_lane_enabled,
+    )
+
+    sm = _sm()
+    if not sm90_cell_supported(sm=sm, dtype_str=shape.dtype, head_dim=shape.head_dim):
+        return f"a Hopper tile needs the sm_90 kernel at head dim 64 / 128 (sm{sm}, D={shape.head_dim})"
+    if not sm90_lane_enabled():
+        return "OASR_FMHA_SM90=0 keeps the C++ lane on the Ampere-class collective"
+    if choice.tile not in cxx_tiles(shape.head_dim):
+        return f"tile {choice.tile} is not one the Hopper kernel is built for at D={shape.head_dim}"
+    if shape.paged and shape.block_size % SM90_PAGE_BOX_ROWS:
+        return f"a {shape.block_size}-row page is not a whole number of TMA boxes"
+    if (
+        shape.t_q == 1
+        and not shape.bias
+        and shape.mask == "none"
+        and decode_supported(sm=sm, dtype_str=shape.dtype, head_dim=shape.head_dim)
+    ):
+        return "a single-query step is not tuned by tile (one 64-row tile serves it)"
+    return None
 
 
 def _cxx_n_blocks(shape: AttnShape) -> int:
@@ -360,8 +459,12 @@ def unusable_reason(choice: Any, shape: AttnShape) -> Optional[str]:
 
         if choice.splits > MAX_SPLITS:
             return f"{choice.splits} splits exceeds the lane's {MAX_SPLITS}"
-        return None
-    return None  # sdpa serves every shape
+        return cxx_tile_refusal(choice, shape) if choice.tile else None
+    if choice.lane == "sdpa":
+        return None  # serves every shape
+    from oasr.functionals.attention_external import static_refusal
+
+    return static_refusal(choice.lane, shape)
 
 
 # =============================================================================

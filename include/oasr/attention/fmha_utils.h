@@ -28,12 +28,56 @@ namespace attention {
 using namespace cute;
 
 // ---------------------------------------------------------------------------
+// The accumulator as (row, col), for either MMA
+// ---------------------------------------------------------------------------
+
+/*! \brief Re-view a score or output accumulator as `(row, col)`.
+ *
+ * The one entry point the softmax, the mask and the epilogues index through,
+ * so both lanes share them.  Two fragments reach it:
+ *
+ *  * m16n8k16 (`mma.sync`): `((2, 2), MMA_M, MMA_N)` -- the Ampere-class
+ *    toolkit's own re-view.
+ *  * wgmma m64nNk16: `((2, 2, N / 8), MMA_M, MMA_N)` -- the same per-thread 2x2
+ *    block, repeated every 8 columns along the instruction's N.  The row axis is
+ *    `(2, MMA_M)` again; the column axis gains the `N / 8` repeat.
+ *
+ * Both put each row on a quad of four lanes in the same lane order, which is
+ * what lets `quad_allreduce_` -- and the whole online-softmax contract in
+ * `fmha_softmax.h` -- carry over to the Hopper lane unchanged.
+ */
+template <class Layout>
+CUTLASS_DEVICE auto acc_rowcol(Layout acc_layout) {
+    static_assert(decltype(rank(acc_layout))::value == 3);
+    if constexpr (decltype(rank<0>(acc_layout))::value == 3) {
+        static_assert(decltype(size<0, 0>(acc_layout))::value == 2);
+        static_assert(decltype(size<0, 1>(acc_layout))::value == 2);
+        return make_layout(
+            make_layout(get<0, 1>(acc_layout), get<1>(acc_layout)),
+            make_layout(get<0, 0>(acc_layout), get<0, 2>(acc_layout), get<2>(acc_layout)));
+    } else {
+        return cute_sm80::convert_layout_acc_rowcol(acc_layout);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Reductions across the 4-thread row quad
 // ---------------------------------------------------------------------------
 
+/*! \brief `max`, as one `FMNMX`.
+ *
+ * `fmaxf` rather than `a > b ? a : b`: the ternary has different NaN semantics,
+ * so ptxas cannot use `FMNMX` for it and emits an `FSETP` + `FSEL` pair per
+ * element -- twice the issue slots on the softmax's hottest reduction (64 per
+ * thread per K tile on the Hopper lane).  The two agree bit for bit on every
+ * input without a NaN (the max is exact, and a +-0 max is subtracted from the
+ * scores before anything else sees its sign), and a row holding a NaN score
+ * still comes out NaN: the NaN reaches `P` through the `exp2`, whichever max
+ * the reduction kept.
+ */
 template <typename T>
 struct MaxOp {
-    CUTLASS_DEVICE T operator()(T const& a, T const& b) const { return a > b ? a : b; }
+    CUTLASS_DEVICE T operator()(T const& a, T const& b) const { return ::fmaxf(a, b); }
 };
 template <typename T>
 struct SumOp {
@@ -83,6 +127,65 @@ CUTLASS_DEVICE void thread_reduce_(Tensor<Engine0, Layout0> const& tensor,
     }
 }
 
+/*! \brief Fold `v[0..N)` onto `v[0]`: the top half onto the bottom, recursively.
+ *
+ * A template recursion rather than a halving loop, so every index is a
+ * compile-time constant and `v` stays in registers (the loop form is not
+ * fully unrolled by nvcc and puts `v` on the stack).  An odd middle element
+ * carries over to the next level.
+ */
+template <int N>
+struct TreeFold {
+    template <typename T, typename Op>
+    static CUTLASS_DEVICE void run(T* v, Op& op) {
+        constexpr int kHalf = N / 2;
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < kHalf; ++i) {
+            v[i] = op(v[i], v[i + (N - kHalf)]);
+        }
+        TreeFold<(N + 1) / 2>::run(v, op);
+    }
+};
+template <>
+struct TreeFold<1> {
+    template <typename T, typename Op>
+    static CUTLASS_DEVICE void run(T*, Op&) {}
+};
+
+/*! \brief Per-thread reduction along a row, as a pairwise tree.
+ *
+ * Same result shape as `thread_reduce_`, dependency depth `ceil(log2 N)`
+ * instead of `N`: the row's columns are combined in halves, then quarters, and
+ * so on.  A sequential chain of 32-88 dependent `FMNMX`/`FADD`s per row is a
+ * latency wall each warp of the softmax stands behind once per K tile; the
+ * tree exposes the same work as independent instructions.
+ *
+ * Used for the row max only, where the two are bit-identical (max is exact,
+ * and `fmaxf` drops a NaN whatever the order); whether it is *faster* depends
+ * on the kernel around it (`Softmax`'s `kTreeMax`).  Not for the sum: fp32
+ * addition is not associative (contract 7), and a sum tree measured slower.
+ */
+template <bool zero_init = true, typename Engine0, typename Layout0, typename Engine1,
+          typename Layout1, typename Operator>
+CUTLASS_DEVICE void thread_reduce_tree_(Tensor<Engine0, Layout0> const& tensor,
+                                        Tensor<Engine1, Layout1>& summary, Operator& op) {
+    static_assert(Layout0::rank == 2, "only 2D (row, col) views reduce");
+    static_assert(Layout1::rank == 1, "summary is per row");
+    CUTE_STATIC_ASSERT_V(size<0>(summary) == size<0>(tensor));
+    constexpr int N = decltype(size<1>(tensor))::value;
+    using T = typename Engine1::value_type;
+    CUTLASS_PRAGMA_UNROLL
+    for (int mi = 0; mi < size<0>(tensor); ++mi) {
+        T v[N];
+        CUTLASS_PRAGMA_UNROLL
+        for (int ni = 0; ni < N; ++ni) {
+            v[ni] = tensor(mi, ni);
+        }
+        TreeFold<N>::run(v, op);
+        summary(mi) = zero_init ? v[0] : op(summary(mi), v[0]);
+    }
+}
+
 template <typename Engine0, typename Layout0, typename Engine1, typename Layout1,
           typename Operator>
 CUTLASS_DEVICE void quad_allreduce_(Tensor<Engine0, Layout0>& dst,
@@ -94,12 +197,16 @@ CUTLASS_DEVICE void quad_allreduce_(Tensor<Engine0, Layout0>& dst,
     }
 }
 
-template <bool zero_init = true, typename Engine0, typename Layout0, typename Engine1,
-          typename Layout1>
+template <bool zero_init = true, bool kTree = false, typename Engine0, typename Layout0,
+          typename Engine1, typename Layout1>
 CUTLASS_DEVICE void reduce_max(Tensor<Engine0, Layout0> const& tensor,
                                Tensor<Engine1, Layout1>& max) {
     MaxOp<float> max_op;
-    thread_reduce_<zero_init>(tensor, max, max_op);
+    if constexpr (kTree) {
+        thread_reduce_tree_<zero_init>(tensor, max, max_op);
+    } else {
+        thread_reduce_<zero_init>(tensor, max, max_op);
+    }
     quad_allreduce_(max, max, max_op);
 }
 

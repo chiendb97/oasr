@@ -255,12 +255,19 @@ def mma_oracle(monkeypatch):
     """The served-dtype oracle on the MMA mainloop the fp8 variants share.
 
     On an architecture with the CUDA-core decode kernel (``oasr.jit.fmha.
-    DECODE_KERNEL_SM``) a served-dtype ``T_q == 1`` call takes that kernel -- a
-    different summation order -- so the bit-exact comparison names the MMA path.
+    DECODE_KERNEL_SM``) a served-dtype ``T_q == 1`` call takes that kernel, and
+    on sm_90 the Hopper kernel (``OASR_FMHA_SM90``) takes the rest -- each a
+    different summation order and split rule -- so the bit-exact comparison
+    names the Ampere-class MMA path.
     """
     from oasr.jit import fmha as jf
 
     monkeypatch.setattr(jf, "DECODE_KERNEL_SM", ())
+    monkeypatch.setenv("OASR_FMHA_SM90", "0")
+    jf.sm90_lane_enabled.cache_clear()
+    yield
+    monkeypatch.delenv("OASR_FMHA_SM90")
+    jf.sm90_lane_enabled.cache_clear()
 
 
 @pytest.mark.cuda

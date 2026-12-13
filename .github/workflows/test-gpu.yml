@@ -26,11 +26,14 @@ permissions:
   contents: read
 
 env:
-  # Only non-checkpoint parity assets are allowed to be absent.
+  # Only non-checkpoint parity assets, and the optional libraries the opt-in
+  # attention lanes call (the runner installs neither), are allowed to be absent.
   STRICT: >-
     --strict-assets
     --allow-missing-asset WENET_REF_DIR
     --allow-missing-asset LANG_DIR
+    --allow-missing-asset FLASH_ATTN_3
+    --allow-missing-asset FLASHINFER
 
 jobs:
   # The family split lives in ci/gpu_suites.py so the self-hosted matrix and the

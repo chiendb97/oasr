@@ -713,11 +713,22 @@ whether the preferred lane can serve *this* shape rather than only which lane
 the process prefers. A single-query decode step (no bias, no mask but the key
 window: lengths, and left padding) asks `fmha_decode_backend(...)` instead, which takes the
 `cxx` lane on the architectures where a sweep showed it faster: there the step is
-short of CTAs at small batch, and only `cxx` splits the keys (on sm120 the CuTeDSL
-default tile measured 1.22x the faster lane in geometric mean, up to 4.6x).
+short of CTAs at small batch, and outside sm_90 only `cxx` splits the keys (on sm120
+the CuTeDSL default tile measured 1.22x the faster lane in geometric mean, up to 4.6x).
 Before either, under `OASR_ATTN_BACKEND=auto`, it consults the
 `fmha` tuning file, which names a lane and its tile or split-KV setting per shape
+-- on sm_90, a Hopper tile in place of `sm90_tile_for`'s
 ([autotuning.md](autotuning.md#attention-lanes-and-tiles-fmha)).
+
+Three more backends are libraries, opt-in and never dependencies: `cudnn`
+(SDPA's cuDNN backend, forced), `fa3` (FlashAttention-3, sm_90) and `flashinfer`
+(`oasr/functionals/attention_external.py`). Each serves only the calls on which
+it computes `fmha`'s semantics exactly. Neither FlashAttention-3 nor FlashInfer
+takes a bias, and both align a causal diagonal bottom-right. Named, a backend
+raises on a call it cannot serve. Chosen by a tuning file built with
+`--allow-external`, that call runs as untuned, and the refusal is counted in
+`fmha_coverage_report()`
+([autotuning.md](autotuning.md#external-attention-lanes)).
 
 Two capabilities exist on the `cxx` lane only:
 
@@ -736,7 +747,11 @@ which branches on `cudaStreamIsCapturing`.
 A single-query decode step (`T_q == 1`, no bias, no mask but the key window) is
 served by a separate CUDA-core kernel on the architectures where it was measured
 (sm_120; `oasr.jit.fmha.DECODE_KERNEL_SM`): see
-[the decode kernel](#the-single-query-decode-kernel-fmha_decodeh) below.
+[the decode kernel](#the-single-query-decode-kernel-fmha_decodeh) below. On
+sm_90 the Hopper kernel serves it instead wherever TMA can address it, a grouped
+call's query heads packed into one tile's rows (see
+[the Hopper lane](#the-hopper-lane-fmha__sm90h)); the decode kernel keeps the
+rest.
 
 The kernel moves q, k, v and the output in 128-bit vectors along the head
 dimension:
@@ -825,9 +840,12 @@ The headers are structured the way CUTLASS 3.x structures a collective:
 `CollectiveFmhaMainloopSm80` + `CollectiveFmhaEpilogue` + `SingleTileScheduler`,
 composed by `FmhaKernel` — a shell that names no architecture and
 touches no layout. `fmha_launch_template.h` is the **one** file that names
-one, so a Hopper or Blackwell lane is a second `FmhaArch<SM>`, a second
+one, so a new Ampere-class tuning is a second `FmhaArch<SM>`, a second
 collective and one more `conditional_t` arm; the arguments, the FFI signature
-and the whole Python side do not move.
+and the whole Python side do not move. The Hopper lane below is the exception
+that proves the shape: warp specialization changes the *shell* (a producer
+warpgroup, a persistent scheduler), so it is a second kernel behind the same
+arguments and FFI signature.
 
 Two rules in that header are load-bearing rather than stylistic:
 
@@ -888,6 +906,12 @@ else:
   dims up to 256 (`tests/kernels/test_fmha_decode.py`, including graph replay
   bit-equal to eager). Its summation order differs from the MMA path's, so the
   two agree to rounding, not bit for bit.
+- **On sm_90 it is the fallback.** Each CTA reads its own query head's K and
+  V, so grouped heads read them once each: on H100, 32 query heads over 8 KV
+  heads at batch 16 and 16384 keys ran 909 us, bound by L2 bandwidth. The
+  Hopper lane reads them once per group by `wgmma` (345 us) and takes every
+  step TMA can address; this kernel keeps pages that are not whole 16-row TMA
+  boxes.
 
 Measured on an RTX 5090 through `oasr.fmha`, graph-replayed, L2 rotated (the
 served, DRAM-bound case), against the MMA path it replaces: Whisper-tiny
@@ -899,6 +923,354 @@ set) it is 1.24-3.2x. The one loss is the shortest range: 64 keys at B8, 0.94x
 (0.2 us), which the shipped `fmha` table sends to a CuTeDSL tile anyway. Against
 cuDNN SDPA on a dense copy it is 3-10 % behind on cross-attention with L2
 rotated, and ahead on every masked step and on Qwen2-Audio.
+
+#### The Hopper lane (`fmha_*_sm90.h`)
+
+On sm_90 the C++ lane is a second kernel, not a second tuning of the first:
+warp-specialized, persistent, TMA for every load, `wgmma` for both gemms. Same
+arguments, same FFI signature, same numerics contract (`fmha_softmax.h`), and
+`oasr.fmha` reaches it through the same `cxx` lane -- `_call_cxx` hands it every
+call TMA can address (`_sm90_lane_serves`: 16-byte aligned q/k/v/out bases and
+strides, head dim 64 or 128, pages of a multiple of 16 rows), and the rest keeps
+the Ampere-class collective. Varlen packing and the fp8-KV variants stay where
+they were. `OASR_FMHA_SM90=0` is the A/B switch, for this kernel and for the
+CuTeDSL lane's own Hopper kernel
+([below](#the-cutedsl-hopper-kernel-oasrkernelscuteattentionfmha_sm90py)).
+
+| Header | Role |
+|---|---|
+| `fmha_pipeline_sm90.h` | The K and V stage rings (`FmhaTmaPipeline`: transaction barriers in, one release arrival per consumer warpgroup -- or per warp, see the bias), and the named-barrier ids |
+| `fmha_mainloop_sm90.h` | The producer's loads and the consumers' gemms and softmax |
+| `fmha_epilogue_sm90.h` | `stmatrix` to shared memory, then one TMA store per consumer warpgroup |
+| `fmha_kernel_sm90.h` | The warp-specialized shell and the static persistent tile scheduler (causal Q tiles handed out in equal-work pairs) |
+| `fmha_launch_template_sm90.h` | The tile, the bias fit, the addressability refusal, the launch |
+
+What it takes from FlashAttention-3, and keeps as FA3 does it:
+
+- **One producer warp, `setmaxnreg`-rebalanced consumer warpgroups.** The
+  producer warpgroup gives its registers back (24-56) and the consumers take
+  them (160-256), FA3's split per consumer count.
+- **Intra-warpgroup overlap.** Each step issues tile `n`'s `Q K^T` and tile
+  `n+1`'s `P V` back to back, and runs `n`'s softmax while they execute; V is
+  therefore loaded one step behind K.
+- **Inter-warpgroup ping-pong.** With two or three consumer warpgroups, named
+  barriers hand the tensor cores round-robin from one warpgroup's gemms to the
+  next one's, so one warpgroup's softmax runs under another's gemm. Only the
+  warpgroup at the head of the order polls a stage's barrier (worth ~2 %).
+
+What it does differently, because OASR's shapes and contract differ:
+
+- **Paged K/V at any page size that is a multiple of 16, through TMA.** FA3
+  takes TMA only when one page holds a whole K tile and otherwise falls back to
+  `cp.async` from a full producer warpgroup; OASR's pools use 16-row pages. Here
+  a K or V tile is `block_n / 16` 16-row boxes, one per producer lane, each lane
+  resolving its own page -- the producer stays one warp. A paged call is
+  bit-identical to the same keys read densely.
+- **The additive bias rides K's TMA stage.** FA3 has no bias. A bias whose rows
+  are 16-byte aligned is loaded by the producer into a K-major swizzled tile per
+  K stage, its bytes added to that stage's transaction count, and read by the
+  consumers with `ldmatrix` straight into the score accumulator's layout -- the
+  epilogue's `stmatrix` run backwards. Because ordinary loads now read a stage
+  that only `wgmma` read before, the K ring releases per warp rather than per
+  warpgroup. An unaligned bias is read thread by thread from global memory
+  instead (the same values in the same order: the two paths are bit-identical,
+  `test_bias_tma_and_global_paths_agree_exactly`).
+- **The bias rows are made aligned at the source.** The offline rel-pos
+  attention (`RelPositionMultiHeadedAttention._forward_offline`) builds its
+  bias 8 columns at a time, so every row starts on a 16-byte boundary. An odd
+  `T` -- half of all offline lengths -- otherwise made every lane read the bias
+  element by element (3.2x slower at `T = 249`, on the Ampere-class collective
+  as well).
+- **A caller's odd-width bias is re-staged.** A bias whose rows start on odd
+  2-byte boundaries is copied once into 16-byte rows (`_sm90_bias_rows`, a
+  pure function of its strides; broadcast dimensions stay broadcast) rather
+  than read element by element: 1.7x at `B = 64, T = 249`. Rows that are
+  4-byte aligned already load in pairs, and there the copy measured slower.
+- **Small tiles keep two CTAs per SM.** A 64-row tile (one consumer
+  warpgroup) at head dim 64 runs under `__launch_bounds__(256, 2)` without
+  `setmaxnreg`, and the persistent grid is sized to two CTAs an SM: a
+  streaming chunk's tile is a few K blocks long, so one CTA's prologue and
+  epilogue are most of its life, and only a second resident CTA hides them. At
+  head dim 128 the 128-register cap spills, so those keep one CTA.
+- **Causal Q tiles are handed out in equal-work pairs.** Top-left causal tile
+  `m` of `N` walks `m + 1` K tiles, so the static scheduler gives one CTA the
+  pair `(N - 1 - m, m)` -- `N + 1` K tiles whatever `m` -- and strides the grid
+  over pairs. Handing out single tiles longest first left the slowest CTA
+  1.1-1.75x the mean (a simulation of the schedule against the measured
+  times). It is a fixed function of the grid, so the output bits do not
+  change: on H100, head dim 128, 16 heads of 4096 frames ran 249 us at 64 x 64
+  before, 161 us after; at the 128 x 64 tile the rule now picks there, 124 us
+  (FlashAttention-3: 104 us).
+- **The key range is split by the Hopper tile's grid.** Split-KV follows
+  `num_splits` counted on `B * H * ceil(T_q / block_m)` of the tile the
+  Hopper kernel runs (`sm90_splits`), not the Ampere-class collective's
+  64-row grid, which is up to three times larger: one head of 6000 frames at
+  head dim 64 is 32 CTAs of 192 rows, which the old count left unsplit at
+  70.5 us; split four ways it runs 27.3 us. A range of fewer than 12 K tiles
+  is not split (`SM90_MIN_BLOCKS_FOR_SPLIT`): the partials and their merge
+  cost more than the idle SMs they fill.
+- **A single-query step is a prefill of its packed heads.** `_call_cxx` views
+  a decode step's `(B, H, 1, D)` query as `(B, H_kv, H / H_kv, D)`: each KV
+  head's query heads become the rows of one unmasked 64-row tile, which is the
+  same computation because every row of a decode step sees the same keys. Each
+  K/V row is then read once per group, by `wgmma`, where the decode kernel reads
+  it once per query head on CUDA cores. Splits follow `num_splits` with the
+  machine counted in persistent CTA slots (`sm90_single_query_splits`: two an
+  SM for a head-dim-64 64-row tile), not SMs. Measured on H100 (paged, 16-row
+  pages, bf16; 339 shapes: 6, 8 and 20 heads at 64, 32 at 128, and 32/8, 28/4
+  and 32/16 grouped heads at 128; batch 1-64, `T_k` 128-8192), against the
+  decode kernel at its own rule: 0.49x its time in geometric mean over the
+  grouped shapes (never slower), 0.91x over the ungrouped ones (the worst a
+  1.15x on a 7.6 us step). Grouped, that is within 1-3 % of cuDNN reading an
+  unpaged copy of the cache, and ahead of FlashAttention-3 and FlashInfer on the
+  same pages. A page TMA cannot address keeps the decode kernel.
+- **The output store is asynchronous and per warpgroup.** Each consumer
+  warpgroup `stmatrix`-stages its own 64 rows, syncs only its own 128 threads,
+  and one thread issues a TMA store and moves on; the slab is reused once that
+  store has *read* it. No barrier spans the warpgroups (their ping-pong keeps
+  them a softmax apart). The store clips to the tensor, so a head-split view's
+  padding is never written. A synchronous store cost 7-9 % of a long
+  head-dim-64 call (measured by compiling it out); this recovers about half.
+- **The tile is chosen per call, from the shape and the SM count**
+  (`sm90_tile_for`; rule 11: nothing else). It counts the grid in waves:
+  - 64 x 64 for a bias and a short query (a streaming chunk, a
+    cross-attention, a packed decode step);
+  - 64 x 64 for an unmasked call whose 64-row grid fits one wave of CTA slots
+    and whose keys are at most 2048 long. Under a wave a bigger tile leaves SMs
+    idle; past 2048 keys, splitting the bigger tile fills them for less. Few
+    heads at 200-1500 frames ran 1.3-1.6x faster;
+  - 64 x 64 for a causal or windowed head dim 64 longer than one 128-row tile
+    (1.1-1.5x over 128 x 64, two CTAs an SM interleaving their masked tiles);
+  - for a causal head dim 128, 64 x 64 while its equal-work pairs fit one wave,
+    else 128 x 64 (1.2-1.3x once the grid is full). A windowed one keeps
+    64 x 64;
+  - otherwise 192 x 128 (three consumer warpgroups) for a long head-dim-64
+    sequence. Past one wave it takes 128 x 128 where that needs no more waves:
+    Whisper's 20 heads of 1500 frames at batch 1 are two part-empty waves of
+    192 rows, 32.0 us at 128 rows against 40.7 us. 128 x 128 for a long
+    head-dim-128 one, and 128 x 64 between.
+
+  Measured on H100 over 84 under-filled unmasked prefills (head dim 64 and
+  128, 1-40 heads x batch, 200-6000 frames), the rule and split together run
+  0.82x the previous rule's time in geometric mean and within 1 % of the best
+  tile-and-split pair. The worst case is 1.13x, a 0.9 us miss. A causal or
+  windowed call never takes a K tile wider than a bias call's 64 columns, so a
+  mask passed as a parameter equals the same mask passed as an `-inf` bias bit
+  for bit (the summation order follows the K tiling). A bias
+  variant runs at most 128 rows (the bias tile in registers spills three
+  consumer warpgroups) and narrows to 64 key columns where its stages would
+  overflow shared memory (`fmhaSm90FitBias`, mirrored by `sm90_fit_bias`).
+  Every tile the rule can pick is compiled by an AOT build
+  (`SM90_ROUTED_TILES`).
+
+Measured on an H100 80GB HBM3 (bf16, `oasr.fmha` as routed, each arm a CUDA
+graph of 20 calls, arms interleaved, median of 21; microseconds), against the
+Ampere-class collective it replaces on sm_90, FlashAttention-3 and cuDNN (through
+SDPA, the bias as an additive mask):
+
+| Workload (B, heads x head dim, T_q / T_k) | Hopper lane | Ampere-class | FA3 | cuDNN |
+|---|---|---|---|---|
+| U2++ offline, rel-pos bias, 64, 4x64, 249 | **23.3** | 39.0 | 29.1* | 60.0 |
+| U2++ offline, rel-pos bias, 8, 4x64, 249 | **5.6** | 8.2 | 10.4* | 15.0 |
+| U2++ offline, rel-pos bias, 64, 4x64, 148 | **15.3** | 18.2 | 12.1* | 28.4 |
+| U2++ offline, rel-pos bias, 2, 4x64, 1499 | **25.5** | 48.1 | 21.9* | 59.7 |
+| U2++ streaming, paged 16, bias, 1, 4x64, 16 / 80 | **4.6** | 6.3 | 8.5* | 7.4 |
+| U2++ streaming, paged 16, bias, 64, 4x64, 16 / 272 | **8.5** | 13.2 | 18.2* | 19.2 |
+| Nemotron streaming, paged 16, bias, 16, 8x128, 16 / 80 | **6.2** | 7.9 | 8.7* | 9.7 |
+| Paraformer self-attention, 64, 4x128, 166 | **20.5** | 24.1 | 25.9 | 40.1 |
+| Paraformer self-attention, 64, 4x128, 100 | **10.1** | 11.7 | 16.9 | 15.8 |
+| Paraformer cross-attention, 64, 4x128, 52 / 166 | 8.6 | **8.4** | 16.1 | 21.1 |
+| Qwen2-Audio tower, 16, 20x64, 1500 | **361.0** | 601.3 | 371.1 | 811.4 |
+| Whisper encoder, 16, 6x64, 1500 | 123.5 | 213.3 | **118.3** | 150.7 |
+| Speech-LLM prefill, causal, paged 16, 16, 32x128, 285 | **73.1** | 92.6 | 80.8 | 129.5 |
+| Speech-LLM prefill, causal, paged 16, 2, 32x128, 794 / 1242 | **43.8** | 60.0 | 60.0 | 132.3 |
+| Generic, 8, 16x64, 2048 | **291.6** | 519.2 | 294.5 | 302.6 |
+| Generic, 4, 16x128, 2048 | 226.2 | 466.4 | **207.1** | 222.5 |
+
+\* FlashAttention-3 has no additive bias: run without it, a lower bound rather
+than a like-for-like. The U2++ offline rows are the bias as the layer now
+builds it (rows padded to 8 columns). Where the lane is behind: Whisper's
+encoder by 4 % and a long head-dim-128 non-causal call by 9 % against FA3 --
+FA3 runs 128 x 176 there, which needs the output buffer to overlay V -- and
+Paraformer's cross-attention by 2 % against the Ampere-class collective.
+
+Measured and *not* shipped -- each was built, A/B'd with interleaved arms and
+paired ratios, and lost:
+
+- **The exponent as one FFMA** (`exp2(s * c - m * c)`, FA3's form) behind a
+  warp vote that falls back to subtract-first where `|m * c|` is large enough
+  for the FFMA's rounding to matter (OASR's `-1e10` mask floor): 3-4 %
+  *slower*. The vote and the branch restructure the schedule more than the
+  saved FADD buys.
+- **The row sum as a pairwise tree**: slower, because the chain consumes each
+  `exp2` as the MUFU produces it while the tree waits for all of them -- and it
+  is not bit-equal to the contract's sequential sum.
+- **The row max as a pairwise tree** is bit-identical (max is exact) and *is*
+  shipped, but only for three consumer warpgroups: there it wins 1.5-2 %; with
+  two, ptxas schedules the softmax worse and it loses 4-11 % (`Softmax`'s
+  `kTreeMax`).
+- **Pinning the softmax ahead of the `P V` wait** with an operand fence: ptxas
+  sinks the max and exponent past `wgmma.wait_group` regardless (as it does in
+  FA3's own SASS); the empty asm vanishes at the PTX level.
+
+Shared with the Ampere-class lanes, and changed for both: `MaxOp` is `fmaxf`
+rather than a ternary, one `FMNMX` instead of an `FSETP` + `FSEL` pair per
+element; bit-identical on every input without a NaN, and a row holding a NaN
+score still comes out NaN (`fmha_utils.h`). That alone was 6-8 % on the Hopper
+lane's long shapes.
+
+Limitations: head dims 64 and 128 only (others keep the Ampere-class
+collective); no packed varlen; no fp8 KV; the 128 x 176 head-dim-128 tile FA3
+uses does not fit beside this lane's separate output buffer (it would need the
+output to overlay V, with a barrier to order them); clocks could not be locked
+and Nsight Compute could not be run on the measuring machine, so every number
+here is a paired-ratio wall-clock A/B, not a counter.
+
+#### The CuTeDSL Hopper kernel (`oasr/kernels/cute/attention/fmha_sm90.py`)
+
+The same design written a second time, in CuTe DSL, as the CuTeDSL lane's sm_90
+kernel: `pick_arch_cls(9, 0)` is `FmhaSm90`, a subclass of `FmhaSm80` that
+compiles a warp-specialized kernel where it is built for the call -- head dim
+64 or 128, fp16 / bf16, tiles of 64, 128 or 192 rows by 64 or 128 key columns,
+dense K/V or pages of a multiple of 16 rows -- and the inherited Ampere-class
+mainloop everywhere else (head dims 96 and 256, packed varlen, a page of 8).
+`backend="cute"` and `OASR_ATTN_BACKEND=cute` reach it; `auto` on sm_90 stays on
+the C++ lane, and a tuning build does not measure the CuTeDSL lane there, so
+the shipped `sm90/fmha.json` is unchanged. `OASR_FMHA_SM90=0` returns it to the
+Ampere-class mainloop along with the C++ kernel.
+
+| Piece | C++ (`fmha_*_sm90.h`) | CuTeDSL (`FmhaSm90`) |
+|---|---|---|
+| K / V rings | `FmhaTmaPipeline` | `PipelineTmaAsync`, 2 stages, one release per consumer warpgroup |
+| Q | its own barrier, released through `QueryEmpty` | one `mbarrier` waited at phase `work_idx % 2`, the same `QueryEmpty` named barrier |
+| Overlap | QK of tile `n` in flight with PV of tile `n + 1`, rescale of `O` deferred | the same: `Softmax.online_softmax(row_scale=...)` stores the factor, `rescale_o` applies it after the PV wait |
+| Warpgroups | ping-pong named barriers for two and three | the same ids, the same order |
+| Registers | `setmaxnreg` 56 / 256, 24 / 240, 32 / 160; two CTAs an SM for one warpgroup at head dim 64 | the same (`min_blocks_per_mp=2` there) |
+| Schedule | static persistent, causal Q tiles in equal-work pairs | the same order: m-block fastest, then head, then batch |
+| Epilogue | `stmatrix` to a per-warpgroup slab, one TMA store each | the same |
+| Bias | a TMA stage beside K, or element-wise from global | registers, from global memory, loaded one K tile ahead |
+| Operands | q / k / v / o through their strides (TMA) | the same: bound layout-dynamic, every stride assumed a multiple of 8 elements |
+| Paged K / V | one TMA box per 16 rows, a lane resolving each box's page once per K tile, V reusing K's | the same (`_page_boxes`, handed to the warp by shuffle) |
+| Split-KV | `fmhaSplitRange`, fp32 partials + base-2 LSE, `fmha_combine.h` | the same ranges, partials and LSE; `FmhaCombine` (`combine.py`), operation for operation |
+
+The bias is where the two differ. The CuTeDSL kernel loads each tile's bias
+into the registers the previous tile's add has just freed, so the loads have a
+softmax and two gemms to land in. It reads the bias through its own strides --
+a broadcast (stride-0) head or batch, padded rows, a 2-byte-aligned base --
+in 32-bit column pairs where every stride is even and element by element
+otherwise, unpredicated on an interior tile. An odd-width bias is not
+re-staged as for the C++ lane (`_sm90_bias_rows`): the unpredicated element
+loads measured faster than the copy (U2++ offline, `B` 64, `T` 249: 62 us
+against 75). With no shared-memory stage it needs no `sm90_fit_bias`. And with every bias
+read predicated and every page box resolved against the stream's length, a
+paged call skips `_pad_paged_inputs`, which is what lets it serve pages larger
+than a K tile (128, 256) that the Ampere-class CuTeDSL kernel cannot.
+
+Its untuned tile is `sm90_tile_for`'s, except that an unbiased causal call
+longer than one 128-row tile takes 128 x 64: the rule's 64 x 64 there leans on
+the C++ kernel's one-warpgroup efficiency, which this kernel does not match.
+The K tile stays 64 wide under any mask, as the rule keeps it, so a causal call
+and the same mask passed as an `-inf` bias agree bit for bit.
+
+**Split-KV** is the C++ lane's, rule and arithmetic. A single-query step packs
+its query heads per KV head into one tile's rows, as the C++ lane does -- MHA
+included, where a group is one head -- and splits its keys by
+`sm90_single_query_splits`; an unmasked prefill by `sm90_splits`; a causal or
+local call never. The split index is the fastest coordinate of the persistent
+schedule's batch, each split takes a `fmhaSplitRange` chunk of the K tiles, and
+stores its rows as fp32 partials with a base-2 LSE; an empty split -- a short
+stream's trailing ones -- stores zeros and `-inf` without loading Q, K or V.
+`FmhaCombine` then merges them one warp per row exactly as `fmha_combine.h`
+does: the lanes hold the splits' LSEs, the weights sum in ascending split
+order, and the partials are accumulated four splits at a time with fused
+multiply-adds. That is what a Whisper decode tail needs: a few streams over a
+1500-frame memory are 6-60 CTAs unsplit, and they ran 1.7-2.5x the C++ lane's
+device time before the split, 1.12-1.15x after it (H100, 16-row pages, 1 and 10
+streams; at 64 streams, unsplit, the two are level).
+
+**Operands are read through their strides.** TMA takes any stride that is a
+whole 16 bytes, so q, k, v and the output are bound layout-dynamic and the
+kernel assumes `divby=8` of each stride; the host (`_cute_tma_operand`) checks
+it, rewrites a length-1 axis's stride for free, and copies only what TMA cannot
+address -- a stride that is not a whole 16 bytes, a misaligned base, a pool
+whose pages are not consecutive rows. A head-split view of a packed projection
+-- the Conformer's q and its fused k / v, the AED decoder's cross-attention
+memory -- is not copied. The Ampere-class mainloop still needs canonical
+operands (`_ensure_canonical`), and the copy that implied cost the U2++
+rescoring forward 61 ms of device time over a 400-utterance pass.
+
+**Numerics.** At one tile, with the keys unsplit, the two Hopper kernels are
+bit-identical -- every mask, lengths, left padding, GQA, the bias in every
+layout, paged or dense -- and so they are at one tile and one split count, empty
+splits included, so the C++ kernel is the oracle
+(`tests/kernels/test_fmha_cute_sm90.py`). Routed, they pick tiles that differ
+at most in rows, never in key columns, and split by the same rule, so a decode
+step lands on the C++ lane's bits.
+
+**What the DSL made hard**, for the next kernel written in it:
+
+- A Python object (an `AttentionMask`, a `Softmax`) cannot be carried through a
+  run-time branch or loop. Build it inside the branch, or move the loop body
+  into a `@cute.jit` method that takes it as an argument.
+- `TiledMma.set(Field.ACCUMULATE, ...)` inside a loop rebinds an SSA value, and
+  a use of that MMA after the loop is an internal compiler error ("operand does
+  not dominate"). Set every field once, before any loop -- hence two QK MMAs,
+  one that overwrites (the first k-block) and one that accumulates.
+- Pipeline producers and consumers are loop-carried only when a helper returns
+  them and the caller reassigns.
+- A TMA descriptor over a layout-dynamic tensor needs every stride but the
+  unit one known to be a whole 16 bytes. `cute.assume(stride, divby=8)` on each
+  (`_with_tma_strides`) is what lets it accept a strided view; binding the
+  operands compact (`mark_compact_shape_dynamic`) instead forces the host to
+  copy every view.
+- A per-element predicated loop over a whole shared-memory stage is far slower
+  than its arithmetic suggests: the V-tail clear written that way cost a paged
+  decode step 3 us. Clear only the rows past the limit, a 16-byte chunk per
+  store, as the C++ kernel does.
+- The DSL reads a kernel's source from disk when it compiles, against the line
+  numbers of the module it imported. Editing the file under a running process
+  breaks that process's next compile with an "internal error" such as
+  `range_constexpr should be preprocessed by preprocessor`. That is not a
+  kernel bug: rerun in a fresh process.
+
+**Measured** on H100 SXM (132 SMs), fp16, GPU time per call from CUPTI over 20
+launches -- every kernel the call runs, so the C++ lane's bias re-stage and
+the CuTeDSL lane's 1 us length fill are in it -- each lane at its own untuned
+tile (and, for the C++ lane, split). The last column is what `backend="cute"`
+ran on sm_90 before this kernel: its Ampere-class mainloop
+(`OASR_FMHA_SM90=0`).
+
+| Workload (B, heads x head dim, T_q / T_k) | CuTeDSL Hopper (us) | C++ Hopper (us) | ratio | CuTeDSL Ampere-class (us) |
+|---|---|---|---|---|
+| Prefill, 1, 16x64, 4096 | 154.4 | 149.2 | 1.03 | 284.5 |
+| Prefill, 1, 16x128, 4096 | 206.9 | 208.0 | 0.99 | 488.4 |
+| Causal, 1, 16x64, 4096 | 105.0 | 92.4 | 1.14 | 211.8 |
+| Causal, 1, 16x128, 4096 | 140.1 | 125.4 | 1.12 | 320.9 |
+| Causal, 4, 8x64, 2048 | 57.7 | 50.0 | 1.15 | 108.4 |
+| Causal, 16, 8x64, 512 | 23.1 | 19.2 | 1.20 | 34.5 |
+| Causal, 16, 16x128, 256 | 28.5 | 29.0 | 0.98 | 36.0 |
+| GQA causal, 2, 32 (8 KV) x128, 2048 | 148.7 | 134.2 | 1.11 | 294.9 |
+| U2++ offline, rel-pos bias, 64, 4x64, 249 | **60.0** | 68.7 | 0.87 | 55.6 |
+| U2++ offline, rel-pos bias, 64, 4x64, 256 | 29.4 | 23.0 | 1.28 | 38.7 |
+| Head-broadcast bias, 64, 4x64, 249 | 31.8 | 23.7 | 1.34 | 80.8 |
+| Conformer, 16, 8x64, 1000 | 88.4 | 86.5 | 1.02 | 148.1 |
+| Whisper encoder, 8, 20x64, 1500 | 203.8 | 198.2 | 1.03 | 395.0 |
+| Streaming chunk, 32, 4x64, 16 / 320 | 6.4 | 5.0 | 1.26 | 7.0 |
+| Streaming chunk with a bias, 32, 4x64, 16 / 320 | 7.3 | 6.4 | 1.13 | 17.3 |
+| Decode step, GQA, 32, 32 (8 KV) x128, 1 / 2048 | 88.6 | 87.8 | 1.01 | 244.7 |
+
+The ratio is CuTeDSL over C++ time (above 1: the C++ kernel is faster). The
+CuTeDSL kernel matches the C++ one on unmasked prefill and on decode. It is
+1.1-2.8x faster than its own Ampere-class mainloop (1.7-2.4x on long
+prefill) everywhere but an odd-width bias, where it still beats the C++
+lane's re-stage. It trails by 10-20 % on causal calls,
+an aligned bias and short chunks. It does not spill (118 registers at 64 x
+64), and its occupancy is as designed, so the difference is in the
+instruction schedule. It has not been traced to one cause, because Nsight
+Compute could not run on the measuring machine. Two candidates: the C++
+kernel's TMA-staged bias, and its tree row-max for three warpgroups, which
+this kernel does not have yet. Until a measurement says otherwise, `auto`
+keeps the C++ kernel.
 
 #### FP8 KV variants (`fmha_kv8.h`)
 
@@ -1060,6 +1432,11 @@ Ninja pipeline.
 - `kernels/cute/attention/fmha_sm80.py` — `FmhaSm80`, the mainloop (sm_80: A100, A30)
 - `kernels/cute/attention/fmha_sm{86,89,120}.py` — thin subclasses for Ampere
   consumer, Ada and consumer Blackwell.
+- `kernels/cute/attention/fmha_sm90.py` — `FmhaSm90`, a warp-specialized
+  TMA + `wgmma` kernel for H100, with `FmhaSm80`'s mainloop for what it is not
+  built for ([the CuTeDSL Hopper kernel](#the-cutedsl-hopper-kernel-oasrkernelscuteattentionfmha_sm90py))
+- `kernels/cute/attention/combine.py` — `FmhaCombine`, `FmhaSm90`'s split-KV
+  combine pass, written operation for operation like `fmha_combine.h`
 - `kernels/cute/recurrent/step.py` — `RecurrentStepCute`, one fused LSTM/RNN
   timestep as a tensor-core GEMM with the state transition in the epilogue
 - `kernels/cute/mlp/gated.py` — `GatedMlpCute`, a **dual-B** GEMM: one A tile in
@@ -1103,7 +1480,8 @@ of the same thing.
 `auto` resolves to `cxx` for the MLP — 1.00x-1.11x of the CuTeDSL lane over
 four interleaved, graph-replayed sweeps with no row regressing, plus a strictly
 wider shape contract — and to `cute` for attention, where the C++ lane's paged
-mode still reads 0.85-0.94x.
+mode still reads 0.85-0.94x, except on sm_90 (`CXX_PREFERRED_SM`), where it is
+the C++ lane's Hopper kernel.
 
 ### Which routing decisions travel, and which are extrapolations
 

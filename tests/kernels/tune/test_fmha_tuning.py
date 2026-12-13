@@ -3,7 +3,8 @@
 The codec, signatures, point planning and the runner registry are pure Python.
 Dispatch, the census recorder and the build run small attention calls on CUDA,
 fp16, against the lanes this GPU has (the CuTeDSL and C++ kernels on sm80 /
-sm86 / sm89 / sm120).
+sm86 / sm89 / sm120; the C++ lane's Hopper kernel and its measured tiles on
+sm_90).  The external lanes themselves are ``tests/kernels/test_fmha_external.py``.
 """
 
 import dataclasses
@@ -42,6 +43,10 @@ def _sm():
 _LANES_HERE = _CUDA and _sm() in (80, 86, 89, 120) and ja.select_backend() == "cute"
 needs_lanes = pytest.mark.skipif(not _LANES_HERE, reason="needs the CuTeDSL and C++ lanes")
 
+#: The C++ lane runs its Hopper kernel here, so a measured tile has a kernel to configure.
+_HOPPER_HERE = _CUDA and _sm() == 90
+needs_hopper = pytest.mark.skipif(not _HOPPER_HERE, reason="needs the sm_90 Hopper kernel")
+
 
 # =============================================================================
 # Codec and signatures (no device)
@@ -56,7 +61,12 @@ class TestCodec:
             (S.AttnChoice("cute"), "cute_m64n64t128"),
             (S.AttnChoice("cxx"), "cxx"),
             (S.AttnChoice("cxx", splits=4), "cxx_s4"),
+            (S.AttnChoice("cxx", tile=(128, 64, 2)), "cxx_t128x64x2"),
+            (S.AttnChoice("cxx", splits=4, tile=(64, 64, 2)), "cxx_t64x64x2_s4"),
             (S.AttnChoice("sdpa"), "sdpa"),
+            (S.AttnChoice("cudnn"), "cudnn"),
+            (S.AttnChoice("fa3"), "fa3"),
+            (S.AttnChoice("flashinfer"), "flashinfer"),
             (S.AUTO_ID, "auto"),
         ],
     )
@@ -68,11 +78,23 @@ class TestCodec:
 
     def test_unknown_kind_raises(self):
         with pytest.raises(ValueError, match="unknown fmha config kind"):
-            S.choice_from_params({"kind": "flashinfer"})
+            S.choice_from_params({"kind": "triton"})
 
     def test_bad_lane_refused(self):
         with pytest.raises(ValueError):
             S.AttnChoice("triton")
+
+    @pytest.mark.parametrize(
+        "lane, tile", [("cute", (64, 64, 2)), ("fa3", (64, 64, 2)), ("cxx", (64, 64))]
+    )
+    def test_a_tile_is_a_cxx_triple(self, lane, tile):
+        with pytest.raises(ValueError, match="tile"):
+            S.AttnChoice(lane, tile=tile)
+
+    def test_external_lanes(self):
+        assert S.EXTERNAL_LANES == ("sdpa", "cudnn", "fa3", "flashinfer")
+        assert all(S.AttnChoice(lane).external for lane in S.EXTERNAL_LANES)
+        assert not S.AttnChoice("cxx", tile=(64, 64, 2)).external
 
     @pytest.mark.parametrize(
         "t_q, cls", [(1, "1"), (2, "16"), (16, "16"), (17, "32"), (64, "64"), (65, "L")]
@@ -101,22 +123,73 @@ class TestCodec:
 
 class TestRunners:
     def test_every_kind_has_an_owner(self):
-        owners = {k: rn.runner_for_kind("fmha", k) for k in ("cute", "auto", "cxx", "sdpa")}
+        kinds = ("cute", "auto", "cxx", "sdpa", "cudnn", "fa3", "flashinfer")
+        owners = {k: rn.runner_for_kind("fmha", k) for k in kinds}
         assert {k: r.name for k, r in owners.items()} == {
             "cute": "oasr_cute",
             "auto": "oasr_cute",
             "cxx": "oasr_cxx",
             "sdpa": "sdpa",
+            "cudnn": "cudnn",
+            "fa3": "fa3",
+            "flashinfer": "flashinfer",
         }
+        for lane in S.LANES:
+            assert rn.runner_for_kind("fmha", lane).name == S.runner_name_for_lane(lane)
 
     def test_traits(self):
-        assert rn.get_runner("fmha", "sdpa").traits.external
+        for name in ("sdpa", "cudnn", "fa3", "flashinfer"):
+            runner = rn.get_runner("fmha", name)
+            assert runner.traits.external and runner.traits.capturable, name
         assert not rn.get_runner("fmha", "oasr_cute").traits.external
         assert rn.get_runner("fmha", "oasr_cute").traits.compiled
         assert rn.get_runner("fmha", "oasr_cxx").traits.compiled
 
     def test_family_is_a_tuning_family(self):
         assert "fmha" in db.KERNEL_FAMILIES
+
+    def test_an_absent_library_says_why_and_never_raises(self, monkeypatch):
+        """``unavailable`` is a reason string; ``versions`` of an absent one is not asked."""
+        import oasr.functionals.attention_external as ext
+
+        for lane in ext.LANES:
+            why = rn.get_runner("fmha", lane).unavailable()
+            assert why is None or isinstance(why, str)
+        assert ext.unavailable("triton") is not None
+
+
+class TestAllowExternal:
+    """``--allow-external [LANES]``: which external lanes a build may select."""
+
+    def test_all_none_and_a_list(self):
+        from oasr.tune.build_fmha import allowed_external
+
+        assert allowed_external(True) == frozenset(S.EXTERNAL_LANES)
+        assert allowed_external(None) == frozenset()
+        assert allowed_external(False) == frozenset()
+        assert allowed_external(["fa3", "cudnn"]) == {"fa3", "cudnn"}
+
+    def test_an_unknown_lane_is_refused(self):
+        from oasr.tune.build_fmha import allowed_external
+
+        with pytest.raises(ValueError, match="cxx"):
+            allowed_external(["fa3", "cxx"])
+
+    @pytest.mark.parametrize(
+        "flag, expected",
+        [(None, None), ("all", True), ("fa3", ["fa3"]), ("fa3,cudnn", ["fa3", "cudnn"])],
+    )
+    def test_cli_flag(self, flag, expected):
+        """Bare ``--allow-external`` means every lane, a comma list names some."""
+        from oasr.tune import cli
+
+        argv = ["build", "--family", "fmha", "--census", "census.json", "--out", "x.json"]
+        if flag == "all":
+            argv.append("--allow-external")
+        elif flag is not None:
+            argv += ["--allow-external", flag]
+        args = cli.build_parser().parse_args(argv)
+        assert cli._allow_external_arg(args.allow_external) == expected
 
 
 class TestPlanPoints:
@@ -431,7 +504,7 @@ class TestDispatch:
         ops, shape = _dense(T_k=300)
         other, other_shape = _dense(T_k=300, B=4, seed=2)
         tf = db.new_file("fmha", _sm(), "attention")
-        tf.configs["mystery"] = {"kind": "flashinfer"}
+        tf.configs["mystery"] = {"kind": "triton"}
         tf.configs["cxx_s2"] = S.choice_to_params(S.AttnChoice("cxx", splits=2))
         tf.entries[S.sig_key(shape)] = db.Entry(regions=[(None, "mystery")])
         tf.entries[S.sig_key(other_shape)] = db.Entry(regions=[(None, "cxx_s2")])
@@ -624,6 +697,224 @@ class TestShippedFile:
             for b in (1, 2, 4, 8, 16, 32, 64)
         }
         assert not held & set(tf.entries)
+
+    @pytest.mark.parametrize("path", sorted(db.system_dir().glob("sm*/fmha.json")), ids=str)
+    def test_a_shipped_table_names_only_oasr_lanes(self, path):
+        """A shipped region must be servable by every install of the package.
+
+        An external lane is an optional library: a region naming one falls
+        through on a box without it, so the table would measure one process and
+        describe another.  ``--allow-external`` tables are for a user tier.
+        """
+        tf = db.load_file(path, "fmha", int(path.parent.name[2:]))
+        lanes = {S.choice_from_params(p) for p in tf.configs.values()}
+        assert not {c.lane for c in lanes if c != S.AUTO_ID} & set(S.EXTERNAL_LANES)
+
+    def test_sm90_tiles_are_built_by_the_aot_list(self):
+        """Every Hopper tile the sm_90 table names is a cell AOT compiles for its head dim."""
+        from oasr.jit.fmha import SM90_TUNED_TILES, padded_head_dim, sm90_shipped_tiles
+
+        path = db.system_dir() / "sm90" / "fmha.json"
+        if not path.exists():
+            pytest.skip("no shipped sm90 fmha table")
+        tf = db.load_file(path, "fmha", 90)
+        named = {}
+        for key, entry in tf.entries.items():
+            d = padded_head_dim(int(db.parse_sig_key(key)[1]["D"]))
+            for _, cid in entry.regions:
+                tile = S.choice_from_params(tf.configs[cid])
+                if tile != S.AUTO_ID and tile.tile:
+                    assert tile.tile in SM90_TUNED_TILES[d], (key, cid)
+                    named.setdefault(d, set()).add(tile.tile)
+        assert named == sm90_shipped_tiles()
+
+
+def _hopper_shape(**kw):
+    """A Paraformer-like signature: 4 x 128 dense self-attention with row lengths."""
+    base = {
+        "dtype": "float16",
+        "head_dim": 128,
+        "num_heads": 4,
+        "num_kv_heads": 4,
+        "mask": "none",
+        "bias": False,
+        "block_size": 0,
+        "seqstart": False,
+        "batch": 8,
+        "t_q": 167,
+        "t_k": 167,
+    }
+    base.update(kw)
+    return S.AttnShape(**base)
+
+
+class _HopperSpy:
+    """Record the Hopper tile each ``fmha`` call compiled for."""
+
+    def __init__(self, monkeypatch):
+        import oasr.jit.fmha as jf
+
+        self.tiles = []
+        real = jf.get_fmha_sm90_fn
+
+        def spy(**kw):
+            self.tiles.append(kw["tile"])
+            return real(**kw)
+
+        monkeypatch.setattr(jf, "get_fmha_sm90_fn", spy)
+
+
+@needs_hopper
+class TestHopperTiles:
+    """The tuned Hopper tile: refused where the kernel cannot take it, run where it can."""
+
+    def test_a_built_tile_is_accepted(self):
+        assert S.cxx_tile_refusal(S.AttnChoice("cxx", tile=(64, 64, 2)), _hopper_shape()) is None
+
+    @pytest.mark.parametrize(
+        "tile, kw, why",
+        [
+            ((32, 64, 2), {}, "not one the Hopper kernel is built for"),
+            ((192, 64, 2), {}, "not one the Hopper kernel is built for"),  # a D=64 tile
+            ((64, 64, 2), {"block_size": 8, "t_q": 16, "t_k": 320}, "TMA boxes"),
+            ((64, 64, 2), {"block_size": 16, "t_q": 1, "t_k": 320}, "single-query step"),
+            ((64, 64, 2), {"head_dim": 80}, "head dim 64 / 128"),
+        ],
+    )
+    def test_refusals(self, tile, kw, why):
+        reason = S.cxx_tile_refusal(S.AttnChoice("cxx", tile=tile), _hopper_shape(**kw))
+        assert reason is not None and why in reason
+        assert S.unusable_reason(S.AttnChoice("cxx", tile=tile), _hopper_shape(**kw)) == reason
+
+    def test_the_ab_switch_refuses_every_tile(self, monkeypatch):
+        import oasr.jit.fmha as jf
+
+        monkeypatch.setenv("OASR_FMHA_SM90", "0")
+        jf.sm90_lane_enabled.cache_clear()
+        try:
+            reason = S.cxx_tile_refusal(S.AttnChoice("cxx", tile=(64, 64, 2)), _hopper_shape())
+            assert reason is not None and "OASR_FMHA_SM90=0" in reason
+        finally:
+            monkeypatch.undo()
+            jf.sm90_lane_enabled.cache_clear()
+
+    def test_candidates_measure_each_fitted_tile_once(self):
+        """A bias variant narrows the tile, so two tiles that fit alike are one arm."""
+        from oasr.jit.fmha import Sm90Tile, sm90_fit_bias
+        from oasr.tune.build_fmha import candidates
+
+        for shape in (_hopper_shape(), _hopper_shape(head_dim=64, bias=True, bias_aligned=True)):
+            arms = [c.tile for c in candidates(shape).values() if c.lane == "cxx" and c.tile]
+            fitted = [sm90_fit_bias(Sm90Tile(*t), shape.head_dim, shape.bias) for t in arms]
+            assert arms and len(set(fitted)) == len(fitted)
+        step = _hopper_shape(head_dim=64, block_size=16, t_q=1, t_k=320, batch=8)
+        assert not [c for c in candidates(step).values() if c.tile]
+
+    def test_a_tuned_tile_runs_that_cell(self, monkeypatch, user_db):
+        """The region's tile reaches the launcher, bit-exact with naming it."""
+        from oasr.jit.fmha import sm90_tile_for
+
+        rule = sm90_tile_for(
+            128,
+            T_q=167,
+            T_k=167,
+            has_bias=False,
+            causal=False,
+            local=False,
+            batch_heads=8 * 4,
+            num_sms=torch.cuda.get_device_properties(0).multi_processor_count,
+        )
+        assert (rule.block_m, rule.block_n) != (128, 64)  # else this proves nothing
+        ops, _ = _dense(B=8, H=4, T_q=167, T_k=167, D=128, bias=False)
+        choice = S.AttnChoice("cxx", tile=(128, 64, 2))
+        _write_table(user_db, {_hopper_shape(): [(None, choice)]})
+        spy = _HopperSpy(monkeypatch)
+        tuned = _run(ops)
+        named = _run(ops, backend=choice)
+        assert spy.tiles == [(128, 64, 2), (128, 64, 2)]
+        assert torch.equal(tuned, named)
+        assert _close(tuned, _run(ops, backend="sdpa"))
+
+    def test_untuned_keeps_the_rule(self, monkeypatch, user_db):
+        from oasr.jit.fmha import sm90_tile_for
+
+        ops, _ = _dense(B=8, H=4, T_q=167, T_k=167, D=128, bias=False)
+        spy = _HopperSpy(monkeypatch)
+        _run(ops)
+        rule = sm90_tile_for(
+            128,
+            T_q=167,
+            T_k=167,
+            has_bias=False,
+            causal=False,
+            local=False,
+            batch_heads=8 * 4,
+            num_sms=torch.cuda.get_device_properties(0).multi_processor_count,
+        )
+        assert spy.tiles == [(rule.block_m, rule.block_n, rule.stages)]
+
+    def test_a_tile_named_for_a_decode_step_falls_through(self, monkeypatch, user_db, caplog):
+        """Warned once; the step runs as untuned: the rule's one 64-row tile."""
+        ops, shape = _paged_step(B=8, H=6, D=64, T=320)
+        _write_table(user_db, {shape: [(None, S.AttnChoice("cxx", tile=(128, 64, 2)))]})
+        spy = _HopperSpy(monkeypatch)
+        with caplog.at_level(logging.WARNING, logger="oasr.jit.attention"):
+            out = _run(ops)
+            _run(ops)
+        assert spy.tiles == [(64, 64, 2), (64, 64, 2)]
+        assert sum("falling through" in r.message for r in caplog.records) == 1
+        assert _close(out, _run(ops, backend="sdpa"))
+
+    def test_a_tuned_tile_replays_in_a_graph(self, user_db):
+        from helpers.kernels import assert_graph_replay
+
+        ops, _ = _dense(B=8, H=4, T_q=167, T_k=167, D=128, bias=False)
+        _write_table(user_db, {_hopper_shape(): [(None, S.AttnChoice("cxx", tile=(64, 64, 2)))]})
+        out = torch.empty_like(ops["q"])
+
+        def mutate():
+            ops["q"].copy_(torch.randn_like(ops["q"]))
+            ops["k"].copy_(torch.randn_like(ops["k"]))
+
+        assert_graph_replay(
+            lambda: _run(ops, out=out),
+            out=out,
+            mutate=mutate,
+            expected=lambda: _run(ops, backend=S.AttnChoice("cxx", tile=(64, 64, 2))),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_build_measures_tiles_and_external_references(self, monkeypatch, user_db):
+        """Tiles are arms; external lanes are references unless allowed by name."""
+        from oasr.tune import bench
+        from oasr.tune.build import BuildOptions
+        from oasr.tune.build_fmha import build_fmha
+
+        pts = [
+            AttnPoint(
+                "float16", 128, 4, 4, "none", False, 0, False, 8, t, t, False, calls=1, weight=1
+            )
+            for t in (128, 167)
+        ]
+        opts = BuildOptions(
+            max_points_per_sig=2,
+            fill=False,
+            log_path=str(user_db / "log.jsonl"),
+            policy=bench.BenchPolicy(stage_rounds=(2, 2, 3), solo=False),
+        )
+        tf = build_fmha(AttnShapeSet(pts, {}), sm=90, opts=opts, allow_external=["cudnn"])
+        rows = [json.loads(r) for r in (user_db / "log.fmha.jsonl").read_text().splitlines()]
+        by_config = {r["config"]: r["selectable"] for r in rows}
+        assert any(c.startswith("cxx_t") and by_config[c] for c in by_config)
+        assert by_config["sdpa"] is False and by_config["cudnn"] is True
+        status = tf.provenance["candidates"]
+        assert status["sdpa"] == "measured as a reference only"
+        assert status["cudnn"] == "selectable"
+        assert status["cxx_tiles"]
+        for cid in tf.configs:
+            assert cid != "sdpa"
+            S.choice_from_params(tf.configs[cid])
 
 
 @needs_lanes

@@ -23,6 +23,7 @@ import math
 from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from oasr.cache.paged_kv import PagedKVCache
@@ -30,6 +31,10 @@ from oasr.layers.linear import ColumnParallelLinear, RowParallelLinear
 
 if TYPE_CHECKING:
     from oasr.models.conformer.packing import PackedLayout
+
+#: Columns the offline rel-pos bias is built in multiples of: 16 bytes of a
+#: 16-bit dtype, so every row starts on a vector boundary (`_forward_offline`).
+_BIAS_ROW_ALIGN = 8
 
 
 # ---------------------------------------------------------------------------
@@ -297,9 +302,22 @@ class RelPositionMultiHeadedAttention(nn.Module):
         q_with_bias_u = q + self.pos_bias_u.unsqueeze(1)  # (B, H, T_q, d_k)
         q_with_bias_v = q + self.pos_bias_v.unsqueeze(1)
 
+        # The bias is built `_BIAS_ROW_ALIGN` columns wide at a time: a row of
+        # an odd width starts on an odd 2-byte boundary every other row, and
+        # the fused kernels then read it element by element instead of in
+        # pairs -- measured 3.2x slower on H100 at T = 249 than at T = 248, for
+        # what is half of all offline lengths.  The padded columns hold
+        # `p`'s zero rows, past every key the kernel attends to, and `fmha`
+        # accepts a bias wider than `T_k`.
+        T_bias = -(-T_pos // _BIAS_ROW_ALIGN) * _BIAS_ROW_ALIGN
+        if T_bias != T_pos:
+            p = F.pad(p, (0, 0, 0, 0, 0, T_bias - T_pos))
+
         scale = 1.0 / math.sqrt(self.d_k)
-        matrix_bd = torch.matmul(q_with_bias_v, p.permute(0, 2, 3, 1))  # (B, H, T_q, T_pos)
+        matrix_bd = torch.matmul(q_with_bias_v, p.permute(0, 2, 3, 1))  # (B, H, T_q, T_bias)
         if mask.numel() > 0:
+            if T_bias != T_pos and mask.size(-1) == T_pos:
+                mask = F.pad(mask, (0, T_bias - T_pos))
             combined_bias = (matrix_bd + mask.unsqueeze(1)) * scale
         else:
             combined_bias = matrix_bd * scale

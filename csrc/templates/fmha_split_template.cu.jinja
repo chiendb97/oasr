@@ -14,6 +14,9 @@
 // units per cell instead of twelve.
 
 #include <oasr/attention/fmha_launch_template.h>
+{% if hopper_ws %}
+#include <oasr/attention/fmha_launch_template_sm90.h>
+{% endif %}
 
 #include "fmha_launcher.h"
 #include "tvm_ffi_utils.h"
@@ -135,9 +138,19 @@ void {{ func_name }}(TensorView output, TensorView o_partial, TensorView lse_par
     args.num_splits = int(num_splits);
 
     auto params = to_underlying_arguments(args);
+{% if hopper_ws %}
+    cudaError_t status =
+        run_fmha_sm90<kHeadDim, Element, /*Is_causal=*/false, /*Is_local=*/false, kHasBias,
+                      kPagedKV, /*Split=*/true
+                      {%- if sm90_tile %}, {{ sm90_tile | join(', ') }}{% endif %}>(params, stream);
+    TVM_FFI_ICHECK(status != cudaErrorNotSupported)
+        << "{{ func_name }}: the Hopper lane needs 16-byte aligned bases and strides "
+        << "and pages of a multiple of 16 rows";
+{% else %}
     cudaError_t status =
         run_fmha<kSm, kHeadDim, kHeadDim, Element, /*Is_causal=*/false, /*Is_local=*/false,
                      kHasBias, kPagedKV, /*Split=*/true>(params, stream);
+{% endif %}
     TVM_FFI_ICHECK(status == cudaSuccess)
         << "{{ func_name }} failed: " << cudaGetErrorString(status);
     // `{{ cutlass_dtype }}` spelled out rather than the `Element` alias, and

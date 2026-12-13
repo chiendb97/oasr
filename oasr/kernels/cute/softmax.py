@@ -50,6 +50,8 @@ those magnitudes -- an additive ``attn_bias`` does.
 # PEP 563 (deferred annotations) breaks CuteDSL Constexpr detection;
 # do not enable.
 
+from typing import Optional
+
 import cutlass
 import cutlass.cute as cute
 
@@ -120,8 +122,14 @@ class Softmax:
         acc_S: cute.Tensor,
         acc_O: cute.Tensor,
         is_first: cutlass.Constexpr,
+        row_scale: Optional[cute.Tensor] = None,
     ):
         """Apply one K-tile's worth of softmax updates.
+
+        ``row_scale`` defers the ``acc_O`` rescale: each row's factor is stored
+        there instead, for :meth:`rescale_o` to apply once a ``P V`` gemm still
+        accumulating into ``acc_O`` has landed (the Hopper kernel's overlap).
+        The multiply is the same one, so either way gives the same bits.
 
         On ``is_first=True`` (the first n-block this Q-tile sees) we skip
         the ``acc_O`` rescale -- it's all zero anyway -- which lets the
@@ -199,12 +207,50 @@ class Softmax:
                     )
                 )
                 row_sum_cur = row_sum_cur + self.row_sum[r] * delta_exp
-                acc_O_mn[r, None] = acc_O_mn[r, None].load() * delta_exp
+                if cutlass.const_expr(row_scale is None):
+                    acc_O_mn[r, None] = acc_O_mn[r, None].load() * delta_exp
+                else:
+                    row_scale[r] = delta_exp
 
             self.row_sum[r] = row_sum_cur
             acc_S_mn[r, None] = row_p
 
+    @cute.jit
+    def rescale_o(self, acc_O: cute.Tensor, row_scale: cute.Tensor):
+        """Apply the factors a deferred :meth:`online_softmax` stored."""
+        acc_O_mn = make_acc_mn_view(acc_O)
+        for r in cutlass.range_constexpr(cute.size(self.row_max)):
+            acc_O_mn[r, None] = acc_O_mn[r, None].load() * row_scale[r]
+
     # --- Epilogue ------------------------------------------------------------
+
+    @cute.jit
+    def log_sum_exp(self, lse: cute.Tensor):
+        """Each row's log-sum-exp, **base 2**, into ``lse`` -- for split-KV.
+
+        Call after :meth:`finalize`, which reduces ``row_sum`` across the quad.
+        The C++ lane's ``Softmax::log_sum_exp`` (``fmha_softmax.h``), operation
+        for operation: ``row_max * softmax_scale_log2 + log2(row_sum)`` as one
+        fused multiply-add on ``lg2.approx``, which is what nvcc's
+        ``--use_fast_math`` makes of that line, so a split's partials -- and
+        the combine over them -- carry the same bits on both lanes.  A row with
+        no live key is ``-inf``, not the NaN ``-inf * scale + log2(0)`` would
+        give: the combine weights each split by ``exp2(lse - lse_max)``, so
+        ``-inf`` makes an empty split contribute exactly nothing.
+        """
+        for r in cutlass.range_constexpr(cute.size(self.row_sum)):
+            s = self.row_sum[r]
+            empty = self.row_max[r] == -cutlass.Float32.inf or s <= 0.0 or s != s
+            lse[r] = (
+                -cutlass.Float32.inf
+                if empty
+                else cute.math.fma(
+                    self.row_max[r],
+                    self.softmax_scale_log2,
+                    cute.math.log2(s, approx=True, ftz=True),
+                    ftz=True,
+                )
+            )
 
     @cute.jit
     def finalize(self, acc_O: cute.Tensor):

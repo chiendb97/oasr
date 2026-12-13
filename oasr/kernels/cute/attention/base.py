@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Abstract base for OASR fused attention forward kernels (CuteDSL).
 
-Each per-arch backend (SM80, SM90, SM100, SM120) subclasses this and fills in:
+Each per-arch backend (SM80, SM86, SM89, SM90, SM120) subclasses this and fills in:
 * CTA tile sizes (``M_BLOCK``, ``N_BLOCK``)
 * Smem layout / swizzle choice
 * MMA atom selection
@@ -185,9 +185,11 @@ def pick_arch_cls(major: int, minor: int) -> Type[FmhaBase]:
       * sm_86 (Ampere consumer) / sm_89 (Ada) / sm_120 (consumer Blackwell)
         -> :class:`FmhaSm86` / :class:`FmhaSm89` / :class:`FmhaSm120`, thin
         subclasses over :class:`FmhaSm80` that differ only in ``arch``.
-      * Anything else (sm_70 / sm_75 / sm_90 / sm_100 / ...) raises --
-        the caller in ``oasr.jit.attention`` falls back to PyTorch SDPA
-        in ``auto`` mode.
+      * sm_90 (Hopper) -> :class:`FmhaSm90`, a warp-specialized TMA/wgmma
+        kernel that inherits the :class:`FmhaSm80` mainloop for what it does
+        not take (and the sm_90 shared-memory budget with it).
+      * Anything else (sm_70 / sm_75 / sm_100 / ...) raises -- the caller in
+        ``oasr.jit.attention`` falls back to PyTorch SDPA in ``auto`` mode.
 
     **Every supported SM needs its own class, even when the kernel body is
     shared**, because the class is also what answers the shared-memory budget
@@ -203,6 +205,10 @@ def pick_arch_cls(major: int, minor: int) -> Type[FmhaBase]:
         from .fmha_sm120 import FmhaSm120
 
         return FmhaSm120
+    if sm == 90:
+        from .fmha_sm90 import FmhaSm90
+
+        return FmhaSm90
     if sm == 89:
         from .fmha_sm89 import FmhaSm89
 
@@ -217,6 +223,6 @@ def pick_arch_cls(major: int, minor: int) -> Type[FmhaBase]:
         return FmhaSm80
     raise NotImplementedError(
         f"oasr CuteDSL attention has no kernel for sm{sm} yet "
-        f"(supported: sm_80 / sm_86 / sm_89 / sm_120). "
+        f"(supported: sm_80 / sm_86 / sm_89 / sm_90 / sm_120). "
         f"Set OASR_ATTN_BACKEND=auto to fall back to SDPA."
     )

@@ -123,6 +123,13 @@ using namespace cute;
  *
  * \tparam kNRows rows of the MMA-C accumulator this thread owns
  *   (`2 * (2 * kBlockM / NumThreads)` for m16n8k16).
+ * \tparam kTreeMax reduce each tile's row max as a pairwise tree rather than a
+ *   chain.  Bit-identical either way (max is exact); it is a scheduling choice,
+ *   and a measured one: on the Hopper lane the tree wins with three consumer
+ *   warpgroups (1.5-2%) and loses with two (4-11%: ptxas then schedules the
+ *   softmax worse), so the lane picks it per tile.  The row *sum* stays a
+ *   chain everywhere -- a tree there is slower too (it waits for every exp
+ *   instead of consuming them at the MUFU's rate) and would break contract 7.
  *
  * Use:
  * \code
@@ -143,7 +150,7 @@ using namespace cute;
  * numerical one, and `row_max_ref` is what keeps the two halves agreeing on the
  * reference point.
  */
-template <int kNRows>
+template <int kNRows, bool kTreeMax = false>
 struct Softmax {
     using TensorT = decltype(make_tensor<float>(Shape<Int<kNRows>>{}));
 
@@ -167,11 +174,11 @@ struct Softmax {
      */
     template <bool Is_first, bool Check_inf = true, typename Tensor0>
     CUTLASS_DEVICE TensorT max_get_scale(Tensor0& acc_s) {
-        Tensor scores = make_tensor(acc_s.data(), cute_sm80::convert_layout_acc_rowcol(acc_s.layout()));
+        Tensor scores = make_tensor(acc_s.data(), acc_rowcol(acc_s.layout()));
         static_assert(decltype(size<0>(scores))::value == kNRows);
         TensorT scores_scale;
         if constexpr (Is_first) {
-            reduce_max</*zero_init=*/true>(scores, row_max);
+            reduce_max</*zero_init=*/true, kTreeMax>(scores, row_max);
             CUTLASS_PRAGMA_UNROLL
             for (int mi = 0; mi < size(row_max); ++mi) {
                 // Contract 2: clamp for the exponent reference only; `row_max`
@@ -183,7 +190,7 @@ struct Softmax {
         } else {
             TensorT row_max_prev;
             cute::copy(row_max, row_max_prev);
-            reduce_max</*zero_init=*/false>(scores, row_max);
+            reduce_max</*zero_init=*/false, kTreeMax>(scores, row_max);
             CUTLASS_PRAGMA_UNROLL
             for (int mi = 0; mi < size(row_max); ++mi) {
                 row_max_ref(mi) =
@@ -206,7 +213,7 @@ struct Softmax {
      */
     template <bool Is_first, typename Tensor0>
     CUTLASS_DEVICE void online_softmax(Tensor0& acc_s, TensorT const& scores_scale) {
-        Tensor scores = make_tensor(acc_s.data(), cute_sm80::convert_layout_acc_rowcol(acc_s.layout()));
+        Tensor scores = make_tensor(acc_s.data(), acc_rowcol(acc_s.layout()));
         static_assert(decltype(size<0>(scores))::value == kNRows);
         CUTLASS_PRAGMA_UNROLL
         for (int mi = 0; mi < size<0>(scores); ++mi) {
@@ -277,7 +284,7 @@ struct Softmax {
     template <typename Tensor1>
     CUTLASS_DEVICE void rescale_o(Tensor1& acc_o, TensorT const& scores_scale) {
         Tensor acc_o_rowcol =
-            make_tensor(acc_o.data(), cute_sm80::convert_layout_acc_rowcol(acc_o.layout()));
+            make_tensor(acc_o.data(), acc_rowcol(acc_o.layout()));
         static_assert(decltype(size<0>(acc_o_rowcol))::value == kNRows);
         CUTLASS_PRAGMA_UNROLL
         for (int mi = 0; mi < size<0>(acc_o_rowcol); ++mi) {
