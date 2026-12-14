@@ -242,6 +242,129 @@ bool launchDepthwiseConv2dTiled(const T* input, const T* filter, const T* bias, 
     return true;
 }
 
+// Dense (groups == 1) convolution with a handful of input taps: the first
+// layer of a subsampling stem, where a single input channel fans out to 256.
+// Its output is the largest activation in the encoder (U2++ at 64 x 10 s:
+// 653 MB, Nemotron's 1.07 GB) and its arithmetic is negligible (nine
+// multiply-adds per output), so the kernel is bound by writing that output once.
+// cuDNN's implicit GEMM ran it at 15 % of HBM bandwidth on H100 (1.28 ms over
+// a 0.22 ms write), and CUTLASS's needs 8-aligned channels.
+//
+// A thread owns 8 adjacent output channels -- one 16-byte store -- and keeps
+// their taps in registers (`kMaxTaps` x 8 floats), so the loop over pixels
+// reads nothing per output but the input window, which the threads sharing a
+// pixel read at the same addresses.  Consecutive threads cover consecutive
+// channel groups and then consecutive pixels, so a warp's stores are one
+// contiguous run of the NHWC output.
+//
+// Bit-identical to groupedConv2dKernel at groups == 1: every output starts
+// from its bias and accumulates the in-bounds taps in the same (r, s, c)
+// row-major fmaf order, skipping the out-of-bounds ones.
+struct SmallChannelConv2d {
+    static constexpr int kMaxTaps = 9;  // IC * R * S: a 3x3 over one channel
+    static constexpr int kVec = 8;      // output channels per thread (16 bytes)
+    static constexpr int kThreads = 256;
+    static constexpr int kMaxBlocks = 4096;  // grid-stride beyond: taps load once per thread
+};
+
+template <typename T, typename Activation>
+__global__ void smallChannelConv2dKernel(const T* __restrict__ input, const T* __restrict__ filter,
+                                         const T* __restrict__ bias, T* __restrict__ output,
+                                         int H, int W, int IC, int K, int R, int S, int P, int Q,
+                                         int pad_h, int pad_w, int stride_h, int stride_w,
+                                         int dilation_h, int dilation_w, uint32_t num_pixels) {
+    using Cfg = SmallChannelConv2d;
+    constexpr int kTaps = Cfg::kMaxTaps;
+    constexpr int kVec = Cfg::kVec;
+    const int taps = IC * R * S;
+    const int c0 = threadIdx.x * kVec;
+
+    // The thread's taps and their window offsets, once.
+    float wt[kTaps][kVec];
+    int tap_dh[kTaps], tap_dw[kTaps], tap_c[kTaps];
+#pragma unroll
+    for (int t = 0; t < kTaps; ++t) {
+        const int c = t < taps ? t % IC : 0;
+        const int rs = t < taps ? t / IC : 0;
+        tap_c[t] = c;
+        tap_dh[t] = (rs / S) * dilation_h;
+        tap_dw[t] = (rs % S) * dilation_w;
+#pragma unroll
+        for (int v = 0; v < kVec; ++v) {
+            wt[t][v] = t < taps ? static_cast<float>(filter[(c0 + v) * taps + t]) : 0.0f;
+        }
+    }
+    float b[kVec];
+#pragma unroll
+    for (int v = 0; v < kVec; ++v) {
+        b[v] = bias == nullptr ? 0.0f : static_cast<float>(bias[c0 + v]);
+    }
+
+    const uint32_t step = gridDim.x * blockDim.y;
+    for (uint32_t pix = blockIdx.x * blockDim.y + threadIdx.y; pix < num_pixels; pix += step) {
+        const uint32_t q = pix % Q;
+        const uint32_t np = pix / Q;
+        const uint32_t p = np % P;
+        const uint32_t n = np / P;
+        const T* input_n = input + static_cast<int64_t>(n) * H * W * IC;
+        const int h0 = static_cast<int>(p) * stride_h - pad_h;
+        const int w0 = static_cast<int>(q) * stride_w - pad_w;
+
+        float acc[kVec];
+#pragma unroll
+        for (int v = 0; v < kVec; ++v) acc[v] = b[v];
+#pragma unroll
+        for (int t = 0; t < kTaps; ++t) {
+            const int h = h0 + tap_dh[t];
+            const int w = w0 + tap_dw[t];
+            if (t < taps && h >= 0 && h < H && w >= 0 && w < W) {
+                const float x = static_cast<float>(input_n[(h * W + w) * IC + tap_c[t]]);
+#pragma unroll
+                for (int v = 0; v < kVec; ++v) acc[v] = fmaf(x, wt[t][v], acc[v]);
+            }
+        }
+
+        alignas(16) T vals[kVec];
+#pragma unroll
+        for (int v = 0; v < kVec; ++v) {
+            vals[v] = static_cast<T>(groupedConv2dActivate<Activation>(acc[v]));
+        }
+        *reinterpret_cast<uint4*>(output + static_cast<int64_t>(pix) * K + c0) =
+            *reinterpret_cast<const uint4*>(vals);
+    }
+}
+
+// Whether smallChannelConv2dKernel serves this problem.  The Python dispatch
+// asks the same question (`oasr.functionals.conv._small_channel_eligible`).
+template <typename T>
+inline bool smallChannelConv2dServes(const T* output, int N, int IC, int K, int R, int S, int P,
+                                     int Q, int groups) {
+    using Cfg = SmallChannelConv2d;
+    static_assert(sizeof(T) * Cfg::kVec == 16, "one 16-byte store per thread");
+    const int64_t pixels = static_cast<int64_t>(N) * P * Q;
+    return groups == 1 && IC * R * S <= Cfg::kMaxTaps && K % Cfg::kVec == 0 &&
+           K / Cfg::kVec <= Cfg::kThreads && reinterpret_cast<uintptr_t>(output) % 16 == 0 &&
+           pixels > 0 && pixels <= 0x7fffffff;
+}
+
+template <typename T, typename Activation>
+cudaError_t launchSmallChannelConv2d(const T* input, const T* filter, const T* bias, T* output,
+                                     int N, int H, int W, int IC, int K, int R, int S, int P,
+                                     int Q, int pad_h, int pad_w, int stride_h, int stride_w,
+                                     int dilation_h, int dilation_w, cudaStream_t stream) {
+    using Cfg = SmallChannelConv2d;
+    const int groups_per_pixel = K / Cfg::kVec;
+    const int pixels_per_block = Cfg::kThreads / groups_per_pixel;
+    const uint32_t pixels = static_cast<uint32_t>(static_cast<int64_t>(N) * P * Q);
+    const int64_t blocks = (static_cast<int64_t>(pixels) + pixels_per_block - 1) / pixels_per_block;
+    dim3 block(groups_per_pixel, pixels_per_block);
+    dim3 grid(static_cast<unsigned>(blocks < Cfg::kMaxBlocks ? blocks : Cfg::kMaxBlocks));
+    smallChannelConv2dKernel<T, Activation><<<grid, block, 0, stream>>>(
+        input, filter, bias, output, H, W, IC, K, R, S, P, Q, pad_h, pad_w, stride_h, stride_w,
+        dilation_h, dilation_w, pixels);
+    return cudaGetLastError();
+}
+
 // General grouped convolution.  Each output element belongs to one output
 // channel, whose group selects the contiguous input-channel slice it reduces.
 // This is primarily the correctness/general-coverage path; true depthwise
@@ -305,6 +428,11 @@ cudaError_t launchGroupedConv2d(const T* input, const T* filter, const T* bias, 
     int P = (H + 2 * pad_h - dilation_h * (R - 1) - 1) / stride_h + 1;
     int Q = (W + 2 * pad_w - dilation_w * (S - 1) - 1) / stride_w + 1;
 
+    if (smallChannelConv2dServes(output, N, IC, K, R, S, P, Q, groups)) {
+        return launchSmallChannelConv2d<T, Activation>(input, filter, bias, output, N, H, W, IC, K,
+                                                       R, S, P, Q, pad_h, pad_w, stride_h,
+                                                       stride_w, dilation_h, dilation_w, stream);
+    }
     if constexpr (KernelH == 7 && KernelW == 7) {
         if (groups == IC && K == IC &&
             launchDepthwiseConv2dTiled<T, Activation, 7, 7>(input, filter, bias, output, N, H, W,

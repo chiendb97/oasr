@@ -65,6 +65,18 @@ GEMM_ALIGNMENT = 8
 #: this performance policy; dispatch must remain independent of capture state.
 GEMM_MIN_ROWS = 128
 
+#: SM families whose dense (``groups == 1``), non-pointwise Conv2d with at least
+#: ``CONV2D_CUDNN_MIN_IN_CHANNELS`` input channels runs through cuDNN
+#: (``F.conv2d`` on channels-last views of the NHWC tensors: no copy) instead
+#: of the CUTLASS implicit GEMM.  Measured on H100, cuDNN won every such shape
+#: the served architectures run -- U2++'s 256 -> 256 stride-2 layer at batch
+#: 1/16/64 and 20 s (1.33-1.41x) and Zipformer's 8 -> 32 and 32 -> 128 embed
+#: layers (6.2x and 2.1x).  Pointwise ones are GEMMs and stay tuned there; the
+#: narrow stems (fewer input channels) have their own routing in
+#: ``oasr.functionals.conv``.  Another family joins when it has been measured.
+CONV2D_CUDNN_SMS = frozenset({90})
+CONV2D_CUDNN_MIN_IN_CHANNELS = 8
+
 #: Work floor for fused causal-plus-window attention. Below it, fixed launch
 #: overhead outweighs avoiding the library path's materialized mask.
 FMHA_CAUSAL_WINDOW_MIN_MACS = 1 << 30
@@ -578,6 +590,33 @@ def use_bmm_kernel(x: torch.Tensor) -> bool:
     return True
 
 
+def use_conv2d_kernel(
+    x: torch.Tensor, in_channels: int, groups: int, kernel_size: tuple[int, int]
+) -> bool:
+    """Should this Conv2d go through ``oasr.conv2d``?
+
+    :func:`use_conv_kernel`'s scope gate, then the measured cuDNN policy
+    (:data:`CONV2D_CUDNN_SMS`).  A pure function of the shape and the device
+    (rule 11).
+    """
+    if not use_conv_kernel(x):
+        return False
+    if (
+        groups == 1
+        and in_channels >= CONV2D_CUDNN_MIN_IN_CHANNELS
+        and tuple(kernel_size) != (1, 1)
+        and _sm_family() in CONV2D_CUDNN_SMS
+    ):
+        return take_policy("conv2d-cudnn-faster")
+    return True
+
+
+def _sm_family() -> int:
+    from oasr.jit.core import _get_target_sm
+
+    return _get_target_sm()
+
+
 def use_conv_kernel(x: torch.Tensor) -> bool:
     """Should this convolution / activation go through an OASR kernel?
 
@@ -702,6 +741,7 @@ __all__ = [
     "out_of_scope",
     "take_gap",
     "take_policy",
+    "use_conv2d_kernel",
     "use_conv_kernel",
     "use_fmha_kernel",
     "use_gated_mlp_kernel",

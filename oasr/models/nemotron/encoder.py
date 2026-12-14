@@ -56,6 +56,7 @@ from oasr.layers import (
     PointwiseConv1d,
     RowParallelLinear,
 )
+from oasr.layers.matmul import bmm
 from oasr.layers.norm import LayerNormActivation
 
 from ..base import BaseEncoder
@@ -164,6 +165,38 @@ def rel_shift(scores: torch.Tensor) -> torch.Tensor:
     padded = F.pad(scores, (1, 0))
     shifted: torch.Tensor = padded.view(b, h, -1, t_q)[:, :, 1:].view(b, h, t_q, p)
     return shifted
+
+
+def _shared_table_bd(
+    q: torch.Tensor, bias_v: torch.Tensor, rel_k: torch.Tensor, key_len: int
+) -> torch.Tensor:
+    """``rel_shift((q + bias_v) @ rel_k^T)[..., :key_len]`` for one table shared by the batch.
+
+    ``q (B, H, T_q, D)``, ``rel_k (P, H, D)``.  The same values, from less traffic:
+
+    * ``q @ rel_k^T`` with a batch-one table makes torch expand the table over
+      ``B`` and materialise the copy before its batched GEMM -- ``(B, H, D, P)``,
+      the largest tensor of the layer after the bias itself (190-210 us per layer
+      at 64 x 4 s on H100).  A per-head GEMM over all ``B * T_q`` query rows reads
+      the table as it is; the sum is the dot product it always was.
+    * :func:`rel_shift` pads a column and reinterprets, which copies the whole
+      ``(B, H, T_q, P)`` score block.  Inside the ``[..., :key_len]`` window it
+      reads element ``T_q - 1 - i + j`` of row ``i`` -- an affine index, so the
+      shift is a strided *view* of the GEMM's output, and the scaling that
+      follows reads it in place.
+    """
+    b, h, t_q, d = q.shape
+    n_pos = rel_k.size(0)
+    qv = torch.empty((h, b, t_q, d), dtype=q.dtype, device=q.device)
+    torch.add(q, bias_v.unsqueeze(1), out=qv.permute(1, 0, 2, 3))
+    # ``bmm`` takes B as ``[..., N, K]``: the table as ``(H, P, D)``, a view.
+    bd = bmm(qv.view(h, b * t_q, d), rel_k.permute(1, 0, 2))  # (H, B * T_q, P)
+    # shifted[b, h, i, j] = bd[h, b * T_q + i, T_q - 1 - i + j]
+    return bd.as_strided(
+        (b, h, t_q, key_len),
+        (t_q * n_pos, b * t_q * n_pos, n_pos - 1, 1),
+        bd.storage_offset() + t_q - 1,
+    )
 
 
 def relative_position_embedding(
@@ -295,9 +328,10 @@ class NemotronConvolutionModule(nn.Module):
         """``x (B, T, C)``; ``silent (B, T, 1)`` bool marks frames to zero."""
         x = self.glu(self.pointwise_conv1(x))
         if silent is not None:
-            x = x.masked_fill(silent, 0.0)
-        x = F.pad(x, (0, 0, self.lorder, 0))
-        return self._tail(x)
+            x = x.masked_fill_(silent, 0.0)  # the GLU's output: this call's own
+        # The causal left context as the convolution's own padding rather than
+        # an ``F.pad`` copy of the whole activation; a tap in it reads zero.
+        return self._tail(x, padding=(self.lorder, 0))
 
     def forward_chunk(
         self, x: torch.Tensor, cache: torch.Tensor
@@ -318,9 +352,9 @@ class NemotronConvolutionModule(nn.Module):
         padded = torch.cat([cache.to(dtype=x.dtype), x], dim=1)
         return self._tail(padded), padded[:, -self.lorder :]
 
-    def _tail(self, x: torch.Tensor) -> torch.Tensor:
+    def _tail(self, x: torch.Tensor, padding: Optional[Tuple[int, int]] = None) -> torch.Tensor:
         """Everything after the left context is in place: conv → LN+SiLU → pointwise."""
-        x = self.depthwise_conv(x)
+        x = self.depthwise_conv(x, padding=padding)
         x = self.norm(x)
         out: torch.Tensor = self.pointwise_conv2(x)
         return out
@@ -467,7 +501,7 @@ class NemotronRelPositionAttention(nn.Module):
             # Force zero so the two backends agree *and* so one padding row cannot
             # poison real rows in the next layer (a masked key still contributes
             # ``0 * NaN``).
-            out = out.masked_fill(silent, 0.0)
+            out = out.masked_fill_(silent, 0.0)  # a fresh reshape of fmha's output
         projected: torch.Tensor = self.o_proj(out)
         return projected
 
@@ -498,11 +532,17 @@ class NemotronRelPositionAttention(nn.Module):
         """
         rel_k = self.relative_k_proj(pos_emb)  # (1, 2L-1, C)
         rel_k = rel_k.view(rel_k.size(0), -1, self.num_heads, self.head_dim)
-        matrix_bd = (q + self.bias_v.unsqueeze(1)) @ rel_k.permute(0, 2, 3, 1)
-        matrix_bd = rel_shift(matrix_bd)[..., :key_len] * self.scaling
+        if rel_k.size(0) == 1:
+            shifted = _shared_table_bd(q, self.bias_v, rel_k[0], key_len)
+        else:
+            matrix_bd = (q + self.bias_v.unsqueeze(1)) @ rel_k.permute(0, 2, 3, 1)
+            shifted = rel_shift(matrix_bd)[..., :key_len]
         # A large *finite* floor rather than upstream's ``-inf``: the same mask
-        # for every row with a live key.  See :data:`MASK_FLOOR`.
-        bias: torch.Tensor = matrix_bd.masked_fill(attn_mask.logical_not(), MASK_FLOOR)
+        # for every row with a live key.  See :data:`MASK_FLOOR`.  In place: the
+        # product is this call's own temporary.
+        bias: torch.Tensor = (shifted * self.scaling).masked_fill_(
+            attn_mask.logical_not(), MASK_FLOOR
+        )
         return bias
 
     def forward_chunk(

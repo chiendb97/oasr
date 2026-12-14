@@ -604,7 +604,12 @@ a standing argument for kernel work, not a silent bypass.
 named by `Runner.config_id`, and those flow through measurement, the numerics
 gate, partition and the file unchanged. They are never pruned by the cost model
 and never dropped by the compile budget. An arm whose issue time was not
-measured borrows the median of its `issue_class` (all OASR launchers share one).
+measured borrows the median of its `issue_class` (all OASR launchers share one)
+at that point, else over the signature's other points -- issue time is a host
+cost and barely moves with M. (It used to borrow zero when no arm of its class
+reached the last halving stage at a point, which priced cuBLAS at its GPU time
+alone beside launchers charged their issue time: an H100 build handed cuBLAS
+the large-M regions it had lost and kept it out of the small-M ones it won.)
 
 ## The cost model
 
@@ -720,6 +725,19 @@ axis by DP, and keep the fallback in any region whose config does not win by the
 gate (`--min-speedup`, 1.05). On the Conformer census this took 58 s and scored
 3.0% geomean regret against the measured oracle (the converted SM120 table: 8.8%;
 the default: 124%); end to end, offline Conformer ran +2.3% over the shipped table.
+
+Several censuses are merged into one point per `(signature, M)`. A census's
+weights are its own traffic model's expected time per unit of traffic, so their
+totals are not comparable -- measured, about 1 for a streaming census against
+100-11 000 for offline ones -- and `--census-weighting equal` (the default)
+scales each census to one total first, so each deployment counts once. Summed
+raw (`--census-weighting raw`), a streaming census's points weighed nothing
+beside an offline one's on a shared signature and could not buy a region of
+their own. Under `--dtype-class half` (the default) an fp16 and a bf16
+signature of one `(op, N, K)` are one entry served to both: the build
+partitions it over both signatures' points (`partition.merge_matrices`) rather
+than letting the one measured second replace -- or, when it kept the fallback
+everywhere, delete -- the first's entry.
 
 Census points are always measured unless `--thin` is given. With it,
 `--max-points` caps them too (`build.thin_census`): the smallest and largest M

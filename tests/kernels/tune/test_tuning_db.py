@@ -427,6 +427,21 @@ class TestModelTier:
         self._with_model(user_db)
         assert jg.select_default_config("gemm", 64, 256, 2048, torch.bfloat16, 120) == "torch"
 
+    def test_a_default_the_model_cannot_price_is_kept(self, user_db):
+        """sm_90 / sm_100 serve uncovered shapes from a native CUTLASS 3.x default
+        the cost model (a CUTLASS 2.x model) prices at infinity; no finite
+        prediction may claim to beat it."""
+        import oasr.jit.gemm as jg
+
+        for sm, lane in ((90, "sm90_wgmma"), (100, "sm100_tcgen05")):
+            tf = db.new_file("gemm", sm, lane)
+            tf.model = _model_section()
+            db.save_file(tf, user_db / f"sm{sm}" / "gemm.json")
+            db.reload()
+            assert jg.select_default_config("gemm", 1024, 4096, 1024, torch.float16, sm) is (
+                jg.GEMM_DEFAULT
+            ), f"sm_{sm}: an unpriced default was replaced"
+
     def test_the_pick_is_a_pure_function_of_the_shape(self, user_db):
         import oasr.jit.gemm as jg
 
@@ -533,6 +548,44 @@ class TestBuildEndToEnd:
         # Different census points are a different question: never served from the record.
         with pytest.raises(AssertionError, match="measured again"):
             B.build_gemm(shapes(weight=2.0), sm=sm, opts=opts())
+
+    def test_both_dtypes_of_a_half_key_are_partitioned_together(self, user_db, monkeypatch):
+        """fp16 and bf16 of one ``(op, N, K)`` are one ``dt=half`` entry.  The
+        signature measured second used to replace the first's entry, and to
+        delete it when its own points all kept the fallback (seven keys in one
+        H100 build) -- here bf16 alone would keep ``default``, fp16 alone takes
+        cuBLAS, and the entry serving both must survive."""
+        import oasr.jit.gemm as jg
+        from oasr.tune import bench, build as B, gemm_tune
+        from oasr.tune.census import ShapePoint, ShapeSet
+
+        def measured(sig, points, *_a, **_k):
+            op, N, K, dtype, batch = sig
+            torch_ms = 0.5 if dtype == "float16" else 1.2
+            out = []
+            for p in points:
+                res = {
+                    "default": bench.Measurement("default", median_ms=1.0, n=8, payload="default"),
+                    "torch": bench.Measurement("torch", median_ms=torch_ms, n=8, payload="torch"),
+                }
+                case = gemm_tune.CaseResult(
+                    gemm_tune.GemmCase(op, p.M, N, K, dtype, batch), res, bench.Conditions()
+                )
+                choice = "torch" if torch_ms < 1.0 else "default"
+                out.append(B.PointResult(p.M, True, 0.0, case, choice, 1.0, "synthetic", p.weight))
+            return out
+
+        monkeypatch.setattr(B, "measure_signature", measured)
+        pts = [
+            ShapePoint("gemm", 256, 256, "float16", 1, 4096, 1.0, 2.0, True),
+            ShapePoint("gemm", 256, 256, "bfloat16", 1, 4096, 1.0, 1.0, True),
+        ]
+        sm = jg._get_target_sm()
+        tf = B.build_gemm(ShapeSet(pts, 256 * 256 * 2), sm=sm, opts=B.BuildOptions(fill=False))
+        entry = tf.entries.get(jg.gemm_sig_key("gemm", 256, 256))
+        assert entry is not None, "the bf16 signature deleted the key's entry"
+        assert entry.regions == [(None, "torch")]
+        assert any("other dtype" in n for n in entry.notes)
 
 
 class TestConv1dRegions:

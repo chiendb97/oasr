@@ -625,6 +625,103 @@ class TestGroupedConv2D:
             oasr.conv2d(x, weight, groups=3)
 
 
+class TestSmallChannelConv2D:
+    """The direct kernel for a dense convolution of at most nine input taps.
+
+    Reached through the grouped launcher at ``groups=1`` -- what the dispatch
+    calls on an SM in ``_SMALL_CHANNEL_SMS`` -- so it is checked on every
+    architecture, gate or not.
+    """
+
+    CASES = [
+        # N, H, W, IC, K, R, S, pad_h, pad_w, stride_h, stride_w
+        (2, 41, 80, 1, 256, 3, 3, 0, 0, 2, 2),  # U2++ / WeNet Conv2dSubsampling, first layer
+        (2, 37, 128, 1, 256, 3, 3, 1, 1, 2, 2),  # Nemotron's dw_striding stem, first layer
+        (3, 29, 80, 1, 8, 3, 3, 0, 1, 1, 1),  # Zipformer's Conv2dSubsampling, first layer
+        (1, 17, 23, 1, 64, 1, 9, 0, 4, 1, 1),  # a 1x9 window
+        (2, 15, 21, 3, 32, 1, 3, 0, 1, 1, 2),  # three channels: taps walk (r, s, c)
+        (1, 9, 7, 1, 2048, 3, 3, 1, 1, 1, 1),  # the widest output it serves
+    ]
+
+    @staticmethod
+    def _run(x, weight, bias, act, pad_h, pad_w, stride_h, stride_w, out):
+        from oasr.functionals.conv import _get_grouped_conv2d_module
+
+        _get_grouped_conv2d_module().grouped_conv2d_activation(
+            out, x, weight, bias, act, pad_h, pad_w, stride_h, stride_w, 1, 1, 1
+        )
+        return out
+
+    @staticmethod
+    def _out_shape(x, weight, pad_h, pad_w, stride_h, stride_w):
+        N, H, W, _ = x.shape
+        K, R, S, _ = weight.shape
+        return (N, (H + 2 * pad_h - R) // stride_h + 1, (W + 2 * pad_w - S) // stride_w + 1, K)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("case", CASES)
+    @pytest.mark.parametrize(
+        "act,fn",
+        [(0, F.relu), (2, F.silu), (3, lambda t: t)],
+        ids=["relu", "swish", "identity"],
+    )
+    def test_matches_fp32_reference(self, dtype, case, act, fn):
+        N, H, W, IC, K, R, S, ph, pw, sh, sw = case
+        torch.manual_seed(0)
+        x = torch.randn(N, H, W, IC, device="cuda", dtype=dtype)
+        weight = torch.randn(K, R, S, IC, device="cuda", dtype=dtype)
+        bias = torch.randn(K, device="cuda", dtype=dtype)
+        out = torch.empty(self._out_shape(x, weight, ph, pw, sh, sw), device="cuda", dtype=dtype)
+        got = self._run(x, weight, bias, act, ph, pw, sh, sw, out)
+        ref = fn(
+            F.conv2d(
+                x.permute(0, 3, 1, 2).float(),
+                weight.permute(0, 3, 1, 2).float(),
+                bias.float(),
+                padding=(ph, pw),
+                stride=(sh, sw),
+            )
+        ).permute(0, 2, 3, 1)
+        tol = 1e-2 if dtype is torch.float16 else 4e-2
+        torch.testing.assert_close(got.float(), ref, rtol=tol, atol=tol)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("case", CASES)
+    def test_bit_identical_to_the_generic_kernel(self, dtype, case):
+        """An output 2 bytes off a 16-byte boundary falls back to groupedConv2dKernel;
+        the two must agree exactly (same taps, same fmaf order, from the bias)."""
+        N, H, W, IC, K, R, S, ph, pw, sh, sw = case
+        torch.manual_seed(1)
+        x = torch.randn(N, H, W, IC, device="cuda", dtype=dtype)
+        weight = torch.randn(K, R, S, IC, device="cuda", dtype=dtype)
+        bias = torch.randn(K, device="cuda", dtype=dtype)
+        shape = self._out_shape(x, weight, ph, pw, sh, sw)
+        fast = self._run(
+            x, weight, bias, 0, ph, pw, sh, sw, torch.empty(shape, device="cuda", dtype=dtype)
+        )
+        backing = torch.empty(fast.numel() + 1, device="cuda", dtype=dtype)
+        generic = self._run(x, weight, bias, 0, ph, pw, sh, sw, backing[1:].view(shape))
+        assert torch.equal(fast, generic)
+
+    def test_dispatch_takes_it_only_where_measured(self, monkeypatch):
+        """Zipformer's 1 -> 8 stem on a measured SM; not the 1 -> 256 stems (no
+        consistent win), not 18 taps, not another SM family."""
+        import oasr.functionals.conv as fc
+
+        def half(*shape):
+            return torch.randn(*shape, device="cuda", dtype=torch.float16)
+
+        x = half(2, 41, 80, 1)
+        k8, out8 = half(8, 3, 3, 1), half(2, 39, 78, 8)
+        monkeypatch.setattr(fc, "_SMALL_CHANNEL_SMS", frozenset({_get_target_sm()}))
+        assert fc._small_channel_eligible(x, k8, out8)
+        assert not fc._small_channel_eligible(x, half(256, 3, 3, 1), half(2, 20, 39, 256))
+        assert not fc._small_channel_eligible(x, half(12, 3, 3, 1), half(2, 39, 78, 12))
+        assert not fc._small_channel_eligible(half(2, 41, 80, 2), half(8, 3, 3, 2), out8)
+        monkeypatch.setattr(fc, "_SMALL_CHANNEL_SMS", frozenset())
+        assert not fc._small_channel_eligible(x, k8, out8)
+
+
 class TestConv2DCudnn:
     """Tests for oasr.conv2d() with cuDNN backend (small IC, e.g. conformer subsampling)."""
 

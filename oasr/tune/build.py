@@ -611,12 +611,23 @@ def build_gemm(
                     for row in _log_rows(pr, sig, sm, sku, impl_hash):
                         log_f.write(_json.dumps(row) + "\n")
                 log_f.flush()
-            matrices[key_of(sig)] = partition.matrix_from_points(results)
-            fallbacks[key_of(sig)] = fallback
+            k = key_of(sig)
+            mat = partition.matrix_from_points(results)
+            # The other dtype of a half-precision key, measured earlier in this
+            # build: the entry serves both, so it is partitioned over both.  The
+            # later signature used to replace the earlier one's entry -- and to
+            # delete it outright when its own points all kept the fallback.
+            other = k in matrices and opts.partition == "cover"
+            if other:
+                mat = partition.merge_matrices(matrices[k], mat)
+            matrices[k] = mat
+            fallbacks[k] = fallback
             if opts.partition == "cover":
-                regions, notes = partition.regions_for_signature(
-                    results, fallback, opts.cover_eps, min_speedup=opts.min_speedup
+                regions, notes = partition.regions_for_matrix(
+                    mat, fallback, opts.cover_eps, min_speedup=opts.min_speedup
                 )
+                if other:
+                    notes.append(f"partitioned with the key's other dtype; {dtype} measured last")
             else:
                 regions, notes = partition.regions_from_decisions(results, fallback)
             payloads = {n: m.payload for pr in results for n, m in pr.case.results.items()}
@@ -625,7 +636,9 @@ def build_gemm(
                 tf.configs[cid] = (
                     {"kind": cid}
                     if cid in ("default", "fused", "torch")
-                    else jg.gemm_config_to_params(payloads[cid])
+                    # payloads_all: a merged key's region can name a config only
+                    # the other dtype's points measured.
+                    else jg.gemm_config_to_params(payloads_all[cid])
                 )
             dt = (
                 "half"
@@ -637,9 +650,19 @@ def build_gemm(
             if not regions or all(c == fallback for _, c in regions):
                 tf.entries.pop(key, None)
             else:
+                evidence = {f"M={pr.M}": _evidence(pr, fallback) for pr in results}
+                prev = tf.entries.get(key) if other else None
+                if prev is not None:  # keep the other dtype's evidence beside this one's
+                    evidence = {
+                        **prev.evidence,
+                        **{
+                            (f"{m}|{dtype}" if m in prev.evidence else m): v
+                            for m, v in evidence.items()
+                        },
+                    }
                 entry = database.Entry(
                     regions=regions,
-                    evidence={f"M={pr.M}": _evidence(pr, fallback) for pr in results},
+                    evidence=evidence,
                     source="aot",
                     notes=notes
                     + [

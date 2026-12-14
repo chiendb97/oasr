@@ -979,23 +979,28 @@ def _resolve_configs(args: argparse.Namespace, subroutine: str) -> list[dict[str
     max_batch_size = getattr(args, "max_batch_size", None)
     chunk_size = getattr(args, "chunk_size", None)
 
-    if (
-        subroutine
-        in (
-            "offline",
-            "offline_wfst",
-            "offline_packing",
-            "offline_length_batch",
-        )
-        and max_batch_size is not None
-    ):
+    # The family subroutines follow their mode's rule.  They used to fall
+    # through to the default sweep whatever was passed, so `--num-utterances
+    # 2000 --max-batch-size 64` (or the same sizing from .env) silently
+    # measured 10 utterances at the sweep's batch widths.
+    family = FAMILY_SUBROUTINES.get(subroutine)
+    offline = subroutine in (
+        "offline",
+        "offline_wfst",
+        "offline_packing",
+        "offline_length_batch",
+    ) or (family is not None and family[0] == "offline")
+    streaming = subroutine in ("streaming", "streaming_wfst") or (
+        family is not None and family[0] == "streaming"
+    )
+    if offline and max_batch_size is not None:
         return [
             {
                 "num_utterances": num_utterances or 10,
                 "max_batch_size": max_batch_size,
             }
         ]
-    if subroutine in ("streaming", "streaming_wfst") and chunk_size is not None:
+    if streaming and chunk_size is not None:
         return [{"num_utterances": num_utterances or 10, "chunk_size": chunk_size}]
 
     # Default sweep

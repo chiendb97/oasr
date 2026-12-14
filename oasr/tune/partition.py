@@ -62,27 +62,76 @@ def matrix_from_points(results: Sequence, alpha_issue: bool = True) -> Matrix:
     the median issue time of their launch class at that point
     (:attr:`oasr.tune.runners.Runner.issue_class`: every OASR launcher shares
     one, cuBLAS through torch has its own, and so does each further runner).
+
+    A point where no arm of a class reached the last stage takes that class's
+    median over the signature's other points: issue time is a host cost and
+    barely moves with ``M``.  It used to take zero, which priced the class at
+    its GPU time alone beside launchers charged their issue time -- on H100
+    that handed every large-``M`` region to cuBLAS, at points where it had lost
+    to a CUTLASS tile on the GPU *and* issues ~2x slower, and kept it out of
+    the small-``M`` regions where it reached the final stage and paid in full.
     """
-    ms, w, T = [], [], []
-    for pr in sorted(results, key=lambda r: r.M):
-        row: Dict[str, float] = {}
+    rows = sorted(results, key=lambda r: r.M)
+    per_point: List[Dict[str, float]] = []
+    across: Dict[str, List[float]] = {}
+    for pr in rows:
         by_cls: Dict[str, List[float]] = {}
         for m in pr.case.results.values():
             if m.issue_us is not None:
                 by_cls.setdefault(_cls(m), []).append(m.issue_us)
-        cls_issue = {c: sorted(v)[len(v) // 2] for c, v in by_cls.items()}
+        per_point.append({c: _median(v) for c, v in by_cls.items()})
+        for c, v in by_cls.items():
+            across.setdefault(c, []).extend(v)
+    sig_issue = {c: _median(v) for c, v in across.items()}
+    ms, w, T = [], [], []
+    for pr, cls_issue in zip(rows, per_point):
+        row: Dict[str, float] = {}
         for name, m in pr.case.results.items():
             if m.status != "ok" or not math.isfinite(m.median_ms):
                 continue
             t = m.median_ms
             if alpha_issue and pr.alpha:
-                issue = m.issue_us if m.issue_us is not None else cls_issue.get(_cls(m), 0.0)
+                c = _cls(m)
+                issue = m.issue_us
+                if issue is None:
+                    issue = cls_issue.get(c, sig_issue.get(c, 0.0))
                 t += pr.alpha * issue / 1000.0
             row[name] = t
         ms.append(int(pr.M))
         w.append(float(getattr(pr, "weight", 1.0) or 1.0))
         T.append(row)
     return Matrix(ms, w, T)
+
+
+def merge_matrices(a: Matrix, b: Matrix) -> Matrix:
+    """One matrix over the points of two signatures that share a tuning key.
+
+    Under ``--dtype-class half`` an fp16 and a bf16 signature of one
+    ``(op, N, K)`` are one entry, served to both dtypes, so its regions are
+    partitioned over both signatures' points.  A point both measured keeps the
+    weight-averaged time of each config both measured there, the time of a
+    config only one did, and the sum of the two weights.
+    """
+    acc: Dict[int, Tuple[float, Dict[str, List[Tuple[float, float]]]]] = {}
+    for mat in (a, b):
+        for m, w, times in zip(mat.ms, mat.w, mat.T):
+            w0, cells = acc.get(m, (0.0, {}))
+            for c, t in times.items():
+                cells.setdefault(c, []).append((w, t))
+            acc[m] = (w0 + w, cells)
+    ms = sorted(acc)
+    T = []
+    for m in ms:
+        row: Dict[str, float] = {}
+        for c, wt in acc[m][1].items():
+            tot = sum(w for w, _t in wt)
+            row[c] = sum(w * t for w, t in wt) / tot if tot > 0 else wt[0][1]
+        T.append(row)
+    return Matrix(ms, [acc[m][0] for m in ms], T)
+
+
+def _median(v: Sequence[float]) -> float:
+    return sorted(v)[len(v) // 2]
 
 
 def _cls(m) -> str:

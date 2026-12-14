@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from oasr.tune import partition, shapes
+from oasr.tune import database, partition, shapes
 from oasr.tune.bench import Measurement
 from oasr.tune.census import TrafficModel, offline_keys, streaming_run_widths
 
@@ -108,6 +108,41 @@ class TestRegionsForSignature:
         ]
         regions, _ = partition.regions_for_signature(pts, "default", min_speedup=1.05)
         assert regions == [(None, "x")]
+
+    def test_an_arm_pruned_early_still_pays_its_class_issue_cost(self):
+        """No cuBLAS arm reached the last stage at the large point, so the cell
+        borrows cuBLAS's issue time from the small one.  It used to be priced at
+        GPU time alone there -- 0.948 against x's 0.95 + 0.005 -- and won."""
+        pts = [
+            _point(
+                512,
+                {"default": 0.020, "torch": 0.004, "x": 0.005},
+                alpha=1.0,
+                issue={"torch": 12.0, "x": 5.0, "default": 9.0},
+            ),
+            _point(
+                65536,
+                {"default": 1.0, "torch": 0.948, "x": 0.95},
+                alpha=1.0,
+                issue={"x": 5.0, "default": 9.0},
+            ),
+        ]
+        mat = partition.matrix_from_points(pts)
+        assert mat.T[1]["torch"] == pytest.approx(0.948 + 0.012)
+        assert mat.best(1) == pytest.approx(0.95 + 0.005)
+        regions, _ = partition.regions_for_signature(pts, "default", min_speedup=1.0)
+        assert database.region_lookup(regions, 65536) == "x"
+
+
+class TestMergeMatrices:
+    def test_a_shared_point_averages_by_weight_and_keeps_both_rows(self):
+        a = partition.Matrix([64, 128], [1.0, 3.0], [{"x": 1.0, "y": 2.0}, {"x": 4.0}])
+        b = partition.Matrix([128, 256], [1.0, 2.0], [{"x": 8.0, "z": 1.0}, {"y": 5.0}])
+        m = partition.merge_matrices(a, b)
+        assert m.ms == [64, 128, 256]
+        assert m.w == [1.0, 4.0, 2.0]
+        assert m.T[1] == {"x": pytest.approx((3 * 4.0 + 1 * 8.0) / 4), "z": 1.0}
+        assert m.T[0] == {"x": 1.0, "y": 2.0} and m.T[2] == {"y": 5.0}
 
 
 class TestCompileBudget:

@@ -1093,6 +1093,51 @@ class TestSubsamplingStreamGrid:
             enc.streaming_geometry(0)
 
 
+class TestMaskedPad:
+    """``apply_masked`` is ``apply(_mask_time(...))`` with one pass fewer: same values."""
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+    @pytest.mark.parametrize("on_cuda", [False, True])
+    def test_equals_mask_then_pad(self, dtype, on_cuda):
+        from oasr.models.nemotron.subsampling import _CausalPad, _mask_time
+
+        if on_cuda and not torch.cuda.is_available():
+            pytest.skip("needs CUDA")
+        dev = "cuda" if on_cuda else "cpu"
+        pad = _CausalPad(3, 2)
+        torch.manual_seed(0)
+        x = torch.randn(4, 37, 17, 8, device=dev).to(dtype)
+        x[1, -1, 0, 0] = float("inf")  # past row 1's length: ``inf * 0`` is NaN on both
+        for lengths in (None, torch.tensor([37, 1, 20, 0], device=dev)):
+            ref = pad.apply(_mask_time(x, lengths))
+            got = pad.apply_masked(x, lengths)
+            assert got.shape == ref.shape and got.is_contiguous()
+            assert torch.equal(got.isnan(), ref.isnan())
+            assert torch.equal(got.nan_to_num(7.0), ref.nan_to_num(7.0))
+
+    def test_the_offline_forward_is_unchanged(self):
+        """The whole subsampling forward against the two-step reference."""
+        from oasr.models.nemotron.subsampling import NemotronSubsampling, _mask_time
+
+        cfg = NemotronEncoderConfig(num_mel_bins=32, subsampling_conv_channels=16)
+        sub = NemotronSubsampling(cfg).eval()
+        feats = torch.randn(3, 64, 32)
+        lengths = torch.tensor([64, 41, 9])
+        with torch.no_grad():
+            got, got_len = sub(feats, lengths)
+            x = sub.conv_in(sub._pad.apply(feats.unsqueeze(-1)))  # noqa: SLF001
+            ref_len = sub._pad.out_length(lengths)  # noqa: SLF001
+            x = _mask_time(x, ref_len)
+            for stage in sub.layers:
+                x = stage(sub._pad.apply(x))  # noqa: SLF001
+                ref_len = sub._pad.out_length(ref_len)  # noqa: SLF001
+                x = _mask_time(x, ref_len)
+            b, t, f, c = x.shape
+            ref = sub.linear(x.reshape(b, t, f * c))
+        assert torch.equal(got_len, ref_len)
+        assert torch.equal(got, ref)
+
+
 class TestFrontendGeometry:
     def test_n_fft_is_the_power_of_two_above_the_window(self):
         from oasr.features import FeatureConfig

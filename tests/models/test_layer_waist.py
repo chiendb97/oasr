@@ -1047,6 +1047,41 @@ class TestKernelAndTorchPathsAgree:
             ref = m(x)
         torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-2)
 
+    @pytest.mark.parametrize(
+        "ic,oc,kernel,groups,cudnn",
+        [
+            (256, 256, 3, 1, True),  # U2++'s second subsampling layer
+            (8, 32, 3, 1, True),  # Zipformer's embed
+            (4, 32, 3, 1, False),  # a narrow stem: oasr.functionals.conv routes it
+            (256, 256, 1, 1, False),  # pointwise: a GEMM
+            (64, 64, 3, 64, False),  # depthwise: the grouped kernel
+        ],
+    )
+    def test_conv2d_cudnn_policy_where_measured(self, ic, oc, kernel, groups, cudnn, monkeypatch):
+        """On an SM in ``CONV2D_CUDNN_SMS`` a dense, non-pointwise Conv2d with
+        enough input channels is a counted performance choice, not a gap, and
+        both routes compute the same convolution."""
+        import oasr.layers._backend as be
+        from oasr.jit.core import _get_target_sm
+        from oasr.layers import Conv2d
+
+        m = Conv2d(ic, oc, kernel, stride=2, groups=groups).cuda().half()
+        x = torch.randn(2, 33, 40, ic, device="cuda", dtype=torch.float16)
+        with layers_backend_override("torch"):
+            ref = m(x)
+        monkeypatch.setattr(be, "CONV2D_CUDNN_SMS", frozenset({_get_target_sm()}))
+        be.reset_backend_stats()
+        got = m(x)
+        hits = be.policy_hits().get("conv2d-cudnn-faster", 0)
+        assert hits == (1 if cudnn else 0)
+        assert not be.gap_hits()
+        assert got.is_contiguous()
+        torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-2)
+        monkeypatch.setattr(be, "CONV2D_CUDNN_SMS", frozenset())
+        be.reset_backend_stats()
+        torch.testing.assert_close(m(x), ref, rtol=2e-2, atol=2e-2)
+        assert "conv2d-cudnn-faster" not in be.policy_hits()
+
     @pytest.mark.parametrize("activation", ["relu", "swish", "gelu", "gelu_tanh"])
     def test_linear_activation(self, activation):
         from oasr.layers import LinearActivation
