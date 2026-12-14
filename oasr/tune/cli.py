@@ -371,6 +371,58 @@ def _cmd_build_fmha(args, paths: Sequence[str], sm: int) -> int:
     return 0
 
 
+def merge_censuses(paths: List[str], weighting: str = "equal") -> Any:
+    """One GEMM shape set from several censuses: one point per ``(signature, M)``.
+
+    ``weighting="equal"`` scales each census's weights to one total first.  A
+    census's weights are its own traffic model's expected time per unit of
+    traffic, so totals are not comparable across censuses -- measured, 0.94 for
+    a streaming Conformer census against 226 for its offline one and 11 490
+    for a speech-LLM one -- and summed raw, a streaming deployment's points
+    weighed nothing beside an offline one's wherever the two share a
+    signature: the partition could not buy them a region of their own, and a
+    file built for both served streaming the offline tile.  ``"raw"`` sums
+    them as recorded (the old behaviour).  One census is never rescaled.
+    """
+    from oasr.tune.build import TUNED_OPS
+    from oasr.tune.census import ShapeSet
+
+    if weighting not in ("equal", "raw"):
+        raise ValueError(f"census weighting must be 'equal' or 'raw', got {weighting!r}")
+    merged: Optional[ShapeSet] = None
+    sources: List[Dict[str, Any]] = []
+    for path in paths:
+        ss = ShapeSet.load(path)
+        sources.append({"path": os.path.basename(path), **ss.provenance})
+        if weighting == "equal" and len(paths) > 1:
+            total = sum(p.weight for p in ss.points if p.op in TUNED_OPS and p.weight > 0)
+            if total > 0:
+                for p in ss.points:
+                    p.weight /= total
+        if merged is None:
+            merged = ss
+        else:
+            merged.points.extend(ss.points)
+            merged.working_set_bytes = max(merged.working_set_bytes, ss.working_set_bytes)
+    assert merged is not None
+    if len(sources) > 1:  # the file's provenance names every census, not the first
+        merged.provenance = {"censuses": sources, "census_weighting": weighting}
+    # One point per (signature, M): merge duplicates across censuses.
+    uniq: Dict[Tuple, Any] = {}
+    for p in merged.points:
+        key = (p.sig, p.M)
+        if key in uniq:
+            q = uniq[key]
+            q.calls += p.calls
+            q.weight += p.weight
+            q.must = q.must or p.must
+            q.eager_fraction = max(q.eager_fraction, p.eager_fraction)
+        else:
+            uniq[key] = p
+    merged.points = list(uniq.values())
+    return merged
+
+
 def _cmd_build(args) -> int:
     from oasr.jit.core import _get_target_sm
     from oasr.tune import database
@@ -378,7 +430,7 @@ def _cmd_build(args) -> int:
     from oasr.tune.build import build_gemm
     from oasr.tune.build_fused import census_family
     from oasr.tune.build_scaled_mm import build_scaled_mm
-    from oasr.tune.census import ShapeSet, kernel_family
+    from oasr.tune.census import kernel_family
 
     sm = _get_target_sm()
     attn_paths = [p for p in args.census if is_attention_census(p)]
@@ -409,32 +461,7 @@ def _cmd_build(args) -> int:
         rc = _cmd_build_fmha(args, attn_paths, sm)
         if rc:
             return rc
-    merged: Optional[ShapeSet] = None
-    sources: List[Dict[str, Any]] = []
-    for path in gemm_paths:
-        ss = ShapeSet.load(path)
-        sources.append({"path": os.path.basename(path), **ss.provenance})
-        if merged is None:
-            merged = ss
-        else:
-            merged.points.extend(ss.points)
-            merged.working_set_bytes = max(merged.working_set_bytes, ss.working_set_bytes)
-    assert merged is not None
-    if len(sources) > 1:  # the file's provenance names every census, not the first
-        merged.provenance = {"censuses": sources}
-    # One point per (signature, M): merge duplicates across censuses.
-    uniq: Dict[Tuple, Any] = {}
-    for p in merged.points:
-        key = (p.sig, p.M)
-        if key in uniq:
-            q = uniq[key]
-            q.calls += p.calls
-            q.weight += p.weight
-            q.must = q.must or p.must
-            q.eager_fraction = max(q.eager_fraction, p.eager_fraction)
-        else:
-            uniq[key] = p
-    merged.points = list(uniq.values())
+    merged = merge_censuses(gemm_paths, getattr(args, "census_weighting", "equal"))
     families = {kernel_family(p.op) for p in merged.points}
     # Typed: mypy 2.x infers this literal's values as `object` without the annotation.
     wanted: Dict[str, List[str]] = {
@@ -877,6 +904,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="hold census points to --max-points too (log-spaced, heaviest kept; a dropped "
         "point's weight moves to the next kept one) -- for dense streaming censuses",
+    )
+    b.add_argument(
+        "--census-weighting",
+        choices=("equal", "raw"),
+        default="equal",
+        help="several censuses: scale each to one total weight (equal) or sum as recorded",
     )
     b.add_argument("--no-fill", action="store_true")
     b.add_argument("--dtype-class", choices=("half", "exact"), default="half")

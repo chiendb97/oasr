@@ -29,11 +29,15 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Optional, Tuple
 
 import torch
 
-from oasr.functionals.ctc_decode import GpuDecoderConfig, ctc_beam_search_decode
+from oasr.functionals.ctc_decode import (
+    GpuDecoderConfig,
+    ctc_beam_search_decode,
+    ctc_beam_search_decode_async,
+)
 from oasr.models.decoders.transformer_decoder import add_sos_eos, reverse_pad_list
 from oasr.utils.staging import to_device
 
@@ -176,6 +180,7 @@ class CtcAedRescoringStrategy(DecodeStrategy):
             f"EncodeOutput, got {type(enc_out).__name__}"
         )
         hidden, log_probs = enc_out.hidden, enc_out.log_probs
+        assert hidden is not None, "ctc_aed_rescoring needs the encoder's hidden states"
         cfg = self.options.decoder_config
 
         # ---- stage 1: CTC n-best (GPU prefix beam search) -----------------
@@ -192,11 +197,7 @@ class CtcAedRescoringStrategy(DecodeStrategy):
         )
         B = hidden.size(0)
         device = hidden.device
-        # Rescore only the leading CTC candidates because decoder rows and
-        # replicated encoder memory scale with this width. ``None`` keeps all.
-        beam = int(cfg.beam_size)
-        if self._nbest is not None:
-            beam = min(beam, self._nbest)
+        beam = self._rescored_width()
         ctc_scores = result.scores[:, :beam].to(device=device, dtype=torch.float32)  # (B, beam)
 
         # ---- stage 2: one batched teacher-forced decoder pass --------------
@@ -207,6 +208,115 @@ class CtcAedRescoringStrategy(DecodeStrategy):
         ]
         max_len = max((len(h) for h in hyps), default=0)
         hyps_pad = self._pad_hypotheses(result, hyps, beam, max(max_len, 1), device)
+        fused = self._fused_scores(hidden, enc_lengths, hyps_pad, ctc_scores, B, beam)
+
+        outputs, winners = self._rank(result.tokens, fused.cpu().tolist(), B, beam)
+        if requests is not None and log_probs is not None:
+            # Time the hypothesis that *won the fusion*, not the CTC-best.
+            # Rescoring exists precisely because the two disagree, and the beam
+            # recorded a frame list per row — so the winner's timings are an
+            # index, not a re-derivation.
+            attach_emission_timings(
+                self, requests, outputs, result.times, log_probs, beam_index=winners
+            )
+        if log_probs is not None:
+            self.attach_asr_speech_activity(
+                outputs, log_probs, enc_lengths, requests, blank_id=cfg.blank_id
+            )
+        return outputs
+
+    @torch.no_grad()
+    def decode_offline_async(
+        self,
+        enc_out: torch.Tensor,
+        enc_lengths: torch.Tensor,
+        requests: Optional[List[Request]] = None,
+    ) -> Optional[Callable[[], List[RequestOutput]]]:
+        """:meth:`decode_offline` with only the hypothesis lengths read up front.
+
+        The synchronous decode drains the stream twice: once for the whole CTC
+        n-best (tokens, frames, scores) before the decoder pass, and once for
+        the fused scores after it, so the host's ranking and detokenizing run in
+        front of an idle GPU and no decode overlaps the next forward.  Only one
+        host value actually gates the decoder -- the longest rescored
+        hypothesis, which sizes its width -- so here the lengths are copied
+        first and waited on alone, the hypotheses are cut out of the beam's own
+        device tokens, the decoder pass and the fusion are queued, and the fused
+        scores come back through pinned memory with the n-best behind an event
+        the returned call waits on.  The math is :meth:`_fused_scores` in both
+        paths, so the result is the same.
+
+        Only for a batch that asked for neither word timings nor speech activity
+        (``requests is None``): both read the log-probs after the read-back.
+        """
+        if requests is not None or not isinstance(enc_out, EncodeOutput):
+            return None
+        hidden, log_probs = enc_out.hidden, enc_out.log_probs
+        if hidden is None or log_probs is None or not log_probs.is_cuda:
+            return None
+        cfg = self.options.decoder_config
+        pending = ctc_beam_search_decode_async(
+            log_probs,
+            enc_lengths,
+            beam_size=cfg.beam_size,
+            blank_id=cfg.blank_id,
+            blank_threshold=cfg.blank_threshold,
+            max_seq_len=cfg.max_seq_len,
+            use_paged_memory=cfg.use_paged_memory,
+            page_size=cfg.page_size,
+            early_lengths=True,
+        )
+        token_ids = pending.token_ids
+        assert token_ids is not None
+        B = hidden.size(0)
+        device = hidden.device
+        beam = self._rescored_width()
+        n = B * beam
+        width_cap = int(token_ids.size(2))
+        # The same clamp ``extract_beam_tokens`` applies to the host lists.
+        host_lens = pending.host_lengths()[:, :beam].clamp(0, width_cap)
+        max_len = int(host_lens.max()) if host_lens.numel() else 0
+        width = max(max_len, 1)
+        lens = pending.lengths[:, :beam].clamp(0, width_cap).reshape(n).long()
+        rows = token_ids[:, :beam, :width].reshape(n, width).long()
+        pos = torch.arange(width, device=device)
+        hyps_pad = torch.where(pos.unsqueeze(0) < lens.unsqueeze(1), rows, _IGNORE_ID)
+        ctc_scores = pending.scores[:, :beam].to(dtype=torch.float32)
+        fused = self._fused_scores(hidden, enc_lengths, hyps_pad, ctc_scores, B, beam)
+        fused_host = torch.empty(fused.shape, dtype=fused.dtype, pin_memory=True)
+        fused_host.copy_(fused, non_blocking=True)
+        landed = torch.cuda.Event()
+        landed.record()
+
+        def collect() -> List[RequestOutput]:
+            landed.synchronize()
+            result = pending.result()
+            outputs, _winners = self._rank(result.tokens, fused_host.tolist(), B, beam)
+            return outputs
+
+        return collect
+
+    def _rescored_width(self) -> int:
+        """Hypotheses rescored per utterance: the beam, or ``nbest`` of it.
+
+        Decoder rows scale with this width, so only the leading CTC candidates
+        are rescored when ``nbest`` is set.
+        """
+        beam = int(self.options.decoder_config.beam_size)
+        if self._nbest is not None:
+            beam = min(beam, self._nbest)
+        return beam
+
+    def _fused_scores(
+        self,
+        hidden: torch.Tensor,
+        enc_lengths: torch.Tensor,
+        hyps_pad: torch.Tensor,
+        ctc_scores: torch.Tensor,
+        B: int,
+        beam: int,
+    ) -> torch.Tensor:
+        """``(B, beam)`` fused scores of ``_IGNORE_ID``-padded hypotheses, on the device."""
         hyps_lens = (hyps_pad != _IGNORE_ID).sum(dim=1)  # (n,)
 
         # Ids outside the decoder vocab cannot be scored (the CTC head is
@@ -228,7 +338,7 @@ class CtcAedRescoringStrategy(DecodeStrategy):
         # the memory itself made every layer of both directions project it
         # ``beam`` times over.
         memory = hidden
-        memory_lens = enc_lengths.to(device)
+        memory_lens = enc_lengths.to(hidden.device)
 
         r_ys_in = None
         use_reverse = self._reverse_weight > 0.0
@@ -257,15 +367,24 @@ class CtcAedRescoringStrategy(DecodeStrategy):
             # ranking arbitrary rather than empty.
             empty = (hyps_lens == 0).view(B, beam)
             fused = fused.masked_fill(empty & ~empty.all(dim=1, keepdim=True), float("-inf"))
+        return fused
 
-        fused_cpu = fused.cpu().tolist()
+    def _rank(
+        self,
+        tokens: List[List[List[int]]],
+        fused_cpu: List[List[float]],
+        B: int,
+        beam: int,
+    ) -> Tuple[List[RequestOutput], List[int]]:
+        """Re-rank each utterance's CTC beam by fused score: ``(outputs, winners)``."""
+        max_seq_len = self.options.decoder_config.max_seq_len
         outputs: List[RequestOutput] = []
         winners: List[int] = []
         for b in range(B):
             # Re-rank the CTC beam by fused score (stable, so exact ties keep
             # the CTC order); the head of the ranking is the rescored result.
             order = sorted(range(beam), key=lambda k: fused_cpu[b][k], reverse=True)
-            token_seqs = [result.tokens[b][k] for k in order]
+            token_seqs = [tokens[b][k] for k in order]
             winners.append(order[0])
             out = RequestOutput(
                 request_id="",
@@ -279,23 +398,9 @@ class CtcAedRescoringStrategy(DecodeStrategy):
             # winner may be a shorter hypothesis than the CTC-best one, so the
             # longer of the two decides: a capped first pass means the beam the
             # winner was chosen from was cut, whichever row won.
-            ctc_best = result.tokens[b][0] if result.tokens[b] else []
-            outputs.append(
-                _declare_cap(out, max(token_seqs[0], ctc_best, key=len), cfg.max_seq_len)
-            )
-        if requests is not None and log_probs is not None:
-            # Time the hypothesis that *won the fusion*, not the CTC-best.
-            # Rescoring exists precisely because the two disagree, and the beam
-            # recorded a frame list per row — so the winner's timings are an
-            # index, not a re-derivation.
-            attach_emission_timings(
-                self, requests, outputs, result.times, log_probs, beam_index=winners
-            )
-        if log_probs is not None:
-            self.attach_asr_speech_activity(
-                outputs, log_probs, enc_lengths, requests, blank_id=cfg.blank_id
-            )
-        return outputs
+            ctc_best = tokens[b][0] if tokens[b] else []
+            outputs.append(_declare_cap(out, max(token_seqs[0], ctc_best, key=len), max_seq_len))
+        return outputs, winners
 
     @staticmethod
     def _pad_hypotheses(

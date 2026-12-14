@@ -457,6 +457,108 @@ class TestHypothesisPadding:
         assert torch.equal(got, self._reference(hyps, 3))
 
 
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the GPU beam search needs CUDA")
+class TestAsyncDecodeMatchesSync:
+    """``decode_offline_async`` reads only the lengths before the decoder pass; the
+    synchronous decode reads the whole n-best first.  Both must produce the same
+    ranking, scores and transcripts -- they share :meth:`_fused_scores` and
+    :meth:`_rank`, and the hypotheses the async path cuts out of the beam's device
+    tokens are the ones the host lists hold."""
+
+    @staticmethod
+    def _strategy(tmp_path, model, beam, nbest=None):
+        from oasr.engine.config import EngineConfig
+        from oasr.engine.decode.detokenize import Detokenizer
+        from oasr.engine.decode.rescoring import CtcAedRescoringStrategy
+        from oasr.functionals.ctc_decode import GpuDecoderConfig
+
+        opts = {} if nbest is None else {"decode_options": {"nbest": nbest}}
+        cfg = EngineConfig(
+            ckpt_dir=str(tmp_path),
+            service_mode="offline",
+            decode_method="ctc_aed_rescoring",
+            ctc_decoder_config=GpuDecoderConfig(beam_size=beam),
+            **opts,
+        )
+        return CtcAedRescoringStrategy(cfg, Detokenizer(None, None), model)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("nbest", [None, 3])
+    def test_same_outputs(self, tmp_path, dtype, nbest):
+        from oasr.engine.decode.base import EncodeOutput
+
+        decoder, cfg = _tiny_decoder(seed=7)
+        decoder = decoder.cuda().to(dtype)
+        model = _FakeModel(decoder, cfg)
+        strat = self._strategy(tmp_path, model, beam=5, nbest=nbest)
+        gen = torch.Generator(device="cuda").manual_seed(11)
+        B, T = 6, 40
+        hidden = torch.randn(
+            B, T, cfg.encoder_output_size, device="cuda", dtype=dtype, generator=gen
+        )
+        # Peaky enough that the beam emits tokens of varied lengths.
+        logits = 4.0 * torch.randn(B, T, cfg.vocab_size, device="cuda", generator=gen)
+        log_probs = torch.log_softmax(logits, dim=-1).to(dtype)
+        lens = torch.tensor([40, 33, 27, 12, 5, 1], device="cuda", dtype=torch.int32)
+        enc = EncodeOutput(hidden=hidden, log_probs=log_probs)
+
+        want = strat.decode_offline(enc, lens)
+        collect = strat.decode_offline_async(enc, lens)
+        assert collect is not None
+        got = collect()
+        assert [o.tokens for o in got] == [o.tokens for o in want]
+        assert [o.scores for o in got] == [o.scores for o in want]
+        assert [o.text for o in got] == [o.text for o in want]
+        assert [o.finish_reason for o in got] == [o.finish_reason for o in want]
+        assert any(len(o.tokens[0]) > 1 for o in want), "degenerate beam: nothing compared"
+
+    def test_a_batch_asking_per_request_decodes_synchronously(self, tmp_path):
+        from oasr.engine.decode.base import EncodeOutput
+
+        decoder, cfg = _tiny_decoder(seed=7)
+        strat = self._strategy(tmp_path, _FakeModel(decoder.cuda().half(), cfg), beam=4)
+        enc = EncodeOutput(
+            hidden=torch.zeros(1, 4, cfg.encoder_output_size, device="cuda", dtype=torch.half),
+            log_probs=torch.zeros(1, 4, cfg.vocab_size, device="cuda", dtype=torch.half),
+        )
+        lens = torch.tensor([4], device="cuda")
+        assert strat.decode_offline_async(enc, lens, [object()]) is None
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="engine requires CUDA")
+class TestEngineDecodeOverlapIsInert:
+    """The real checkpoint, overlap on (async rescoring) vs off: identical text."""
+
+    def test_same_transcripts(self):
+        assets.require("CKPT_DIR")
+        wavs = assets.require_wavs(24)
+        import torchaudio
+
+        from oasr.engine import ASREngine, EngineConfig
+
+        audios = [torchaudio.load(w)[0].squeeze(0) for w in wavs]
+        texts = {}
+        for overlap in (False, True):
+            eng = ASREngine(
+                EngineConfig(
+                    ckpt_dir=CKPT_DIR,
+                    service_mode="offline",
+                    decode_method="ctc_aed_rescoring",
+                    max_batch_size=8,
+                    offline_decode_overlap=overlap,
+                )
+            )
+            try:
+                texts[overlap] = list(eng.transcribe_offline(audios))
+            finally:
+                eng.shutdown()
+            torch.cuda.empty_cache()
+        assert texts[True] == texts[False]
+        assert all(texts[True])
+
+
 class TestMemoryProjectedOncePerUtterance:
     """The beam shares one utterance's memory: its cross-attention K/V are
     projected once and repeated, not projected for every hypothesis."""

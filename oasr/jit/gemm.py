@@ -12,6 +12,7 @@ import dataclasses
 import functools
 import itertools
 import logging
+import math
 import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, TypeGuard, Union
@@ -2036,6 +2037,15 @@ def _model_choice(op: str, M: int, N: int, K: int, sm: int):
     t_default = model.predict_ms(
         "default", gemm_config_to_params(default_config_for_sm(sm), sentinel_default=False), M, N, K
     )
+    if not math.isfinite(t_default):
+        # The model describes the CUTLASS 2.x lane only.  On a mixed-lane SM
+        # (sm_90, sm_100) the default is a native CUTLASS 3.x kernel it prices
+        # at infinity, so "beats the default by _MODEL_MIN_GAIN" held for every
+        # candidate and every uncovered shape left the native default for an
+        # mma.sync tile on no evidence -- 1.4-2.4x slower than cuBLAS on H100
+        # across the non-Conformer architectures' projections.  A default the
+        # model cannot price is a default it cannot beat.
+        return None
     if not (t * _MODEL_MIN_GAIN <= t_default):
         return None
     return cands[op][cid][1]

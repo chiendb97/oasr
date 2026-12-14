@@ -791,3 +791,38 @@ def test_run_py_hands_the_warmup_flag_to_the_service_family():
 
     _, extra = build_parser().parse_known_args(["--family", "service", "--warmup-requests", "0"])
     assert extra == ["--warmup-requests", "0"]
+
+
+# ---------------------------------------------------------------------------
+# Engine sweep resolution
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "subroutine,mode",
+    [
+        ("offline", "offline"),
+        ("transducer_offline", "offline"),
+        ("paraformer_offline", "offline"),
+        ("rescoring_offline", "offline"),
+        ("aed_offline", "offline"),
+        ("llm_offline", "offline"),
+        ("streaming", "streaming"),
+        ("transducer_streaming", "streaming"),
+    ],
+)
+def test_engine_sizing_is_honoured_by_every_subroutine(subroutine, mode):
+    """Explicit sizing (or .env's, which arrives as argparse defaults) names one
+    configuration.  The family subroutines used to fall through to their default
+    sweep, so a 2000-utterance batch-64 request measured 10 utterances."""
+    from benchmarks.engine import engine
+
+    args = argparse.Namespace(num_utterances=2000, max_batch_size=64, chunk_size=16)
+    (cfg,) = engine._resolve_configs(args, subroutine)
+    assert cfg["num_utterances"] == 2000
+    if mode == "offline":
+        assert cfg["max_batch_size"] == 64
+    else:
+        assert cfg["chunk_size"] == 16
+    unsized = argparse.Namespace(num_utterances=None, max_batch_size=None, chunk_size=None)
+    assert engine._resolve_configs(unsized, subroutine) == engine.DEFAULT_CONFIGS[subroutine]

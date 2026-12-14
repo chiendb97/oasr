@@ -37,7 +37,7 @@ import torch.nn.functional as F
 
 import oasr
 
-from ._backend import use_conv_kernel
+from ._backend import use_conv2d_kernel, use_conv_kernel
 from ._quantizable import QuantizableConv, QuantizableGemm
 
 #: Torch equivalent of each fused-epilogue activation id.  ``gelu`` maps to the
@@ -563,7 +563,7 @@ class Conv2d(QuantizableConv, nn.Module):
             self.register_parameter("bias", None)
 
     def _use_kernel(self, x: torch.Tensor) -> bool:
-        return use_conv_kernel(x)
+        return use_conv2d_kernel(x, self.in_channels, self.groups, self.kernel_size)
 
     def _torch_forward(
         self, x: torch.Tensor, padding: tuple[int, int] | None = None

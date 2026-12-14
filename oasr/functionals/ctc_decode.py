@@ -504,12 +504,27 @@ class PendingCtcDecode:
     times_cpu: Optional[torch.Tensor]
     lengths: torch.Tensor
     scores: torch.Tensor
+    #: The tokens still on the device (:attr:`GpuDecoderResult.token_ids`).
+    token_ids: Optional[torch.Tensor] = None
+    #: Recorded after the lengths copy alone, which is queued first, when the
+    #: caller asked (``early_lengths``): a consumer that only needs the lengths
+    #: to size its next launch waits for that and not for the token copy.
+    lengths_event: Optional["torch.cuda.Event"] = None
+
+    def host_lengths(self) -> torch.Tensor:
+        """``(batch, beam)`` int32 lengths on the host, waiting only for their copy."""
+        event = self.lengths_event if self.lengths_event is not None else self.event
+        if event is not None:
+            event.synchronize()
+        self.lengths_event = None
+        return self.lengths_cpu
 
     def result(self) -> GpuDecoderResult:
         """Wait for the read-back and build the same result the blocking call does."""
         if self.event is not None:
             self.event.synchronize()
             self.event = None
+        self.lengths_event = None
         tokens = _CPP.extract_beam_tokens(self.tokens_cpu, self.lengths_cpu, self.beam)
         times: Sequence = (
             _LazyTimes(self.times_cpu, self.lengths_cpu, self.batch, self.beam)
@@ -517,7 +532,11 @@ class PendingCtcDecode:
             else []
         )
         return GpuDecoderResult(
-            tokens=tokens, times=times, lengths=self.lengths, scores=self.scores
+            tokens=tokens,
+            times=times,
+            lengths=self.lengths,
+            scores=self.scores,
+            token_ids=self.token_ids,
         )
 
     def host_scores(self) -> List[List[float]]:
@@ -555,6 +574,7 @@ def ctc_beam_search_decode_async(
     use_paged_memory: bool = False,
     page_size: int = 16,
     want_times: bool = False,
+    early_lengths: bool = False,
 ) -> PendingCtcDecode:
     """:func:`ctc_beam_search_decode` without the blocking read-back.
 
@@ -563,6 +583,10 @@ def ctc_beam_search_decode_async(
     — is copied into pinned host memory on the current stream, and an event is
     recorded after the last copy.  :meth:`PendingCtcDecode.result` waits on that
     event and returns what :func:`ctc_beam_search_decode` would have.
+
+    ``early_lengths`` also records an event after the lengths copy, which is
+    queued first, so :meth:`PendingCtcDecode.host_lengths` can return them before
+    the token copy lands (rescoring sizes its decoder pass from them).
 
     On a non-CUDA device the copies are synchronous and no event is recorded.
     """
@@ -590,9 +614,14 @@ def ctc_beam_search_decode_async(
             times_cpu=out_times.cpu() if want else None,
             lengths=out_lengths,
             scores=out_scores,
+            token_ids=out_tokens,
         )
-    tokens_cpu = _to_host_async(out_tokens)
     lengths_cpu = _to_host_async(out_lengths)
+    lengths_event: Optional[torch.cuda.Event] = None
+    if early_lengths:
+        lengths_event = torch.cuda.Event()
+        lengths_event.record()
+    tokens_cpu = _to_host_async(out_tokens)
     scores_cpu = _to_host_async(out_scores)
     times_cpu = _to_host_async(out_times) if want else None
     event = torch.cuda.Event()
@@ -607,6 +636,8 @@ def ctc_beam_search_decode_async(
         times_cpu=times_cpu,
         lengths=out_lengths,
         scores=out_scores,
+        token_ids=out_tokens,
+        lengths_event=lengths_event,
     )
 
 

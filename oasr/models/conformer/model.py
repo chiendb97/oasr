@@ -703,6 +703,7 @@ class ConformerEncoderLayer(nn.Module):
         mask_pad: torch.Tensor,
         att_cache: Union[PagedKVCache, None],
         cnn_cache: torch.Tensor,
+        key_lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Union[PagedKVCache, None], torch.Tensor]:
         """Pre-norm macaron+conv forward with each residual-add folded into the
         following LayerNorm (``LayerNorm.forward_add_residual``: the fused
@@ -720,7 +721,7 @@ class ConformerEncoderLayer(nn.Module):
         mac_out = self.feed_forward_macaron(x)
         x, residual = self.norm_mha.forward_add_residual(mac_out, residual, self.ff_scale)
         # Self-attention: add folds into ``norm_conv``.
-        x_att, new_att_cache = self.self_attn(x, mask, pos_emb, att_cache)
+        x_att, new_att_cache = self.self_attn(x, mask, pos_emb, att_cache, key_lengths=key_lengths)
         x, residual = self.norm_conv.forward_add_residual(x_att, residual, 1.0)
         # Convolution: add folds into ``norm_ff``.
         x_conv, new_cnn_cache = self.conv_module(x, mask_pad, cnn_cache)
@@ -739,9 +740,15 @@ class ConformerEncoderLayer(nn.Module):
         mask_pad: torch.Tensor = torch.ones((0, 0, 0), dtype=torch.bool),
         att_cache: Union[PagedKVCache, None] = None,
         cnn_cache: torch.Tensor = torch.zeros(0, 0, 0),
+        key_lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Union[PagedKVCache, None], torch.Tensor]:
+        """``key_lengths`` (``(B,)`` int32), when the caller knows them, is the
+        padding ``mask`` describes, as lengths: offline attention then masks by
+        length (see :meth:`RelPositionMultiHeadedAttention.forward`)."""
         if self._fused_addnorm:
-            return self._forward_fused(x, mask, pos_emb, mask_pad, att_cache, cnn_cache)
+            return self._forward_fused(
+                x, mask, pos_emb, mask_pad, att_cache, cnn_cache, key_lengths
+            )
         if self.feed_forward_macaron is not None:
             residual = x
             if self.normalize_before:
@@ -752,7 +759,7 @@ class ConformerEncoderLayer(nn.Module):
         residual = x
         if self.normalize_before:
             x = self.norm_mha(x)
-        x_att, new_att_cache = self.self_attn(x, mask, pos_emb, att_cache)
+        x_att, new_att_cache = self.self_attn(x, mask, pos_emb, att_cache, key_lengths=key_lengths)
         x = residual + x_att
         if not self.normalize_before:
             x = self.norm_mha(x)
@@ -893,8 +900,12 @@ class ConformerEncoder(BaseEncoder):
         masks = make_pad_mask(xs_lens, T).unsqueeze(1)
         xs, pos_emb, masks = self.embed(xs, masks)
         attn_masks = mask_to_bias(masks, xs.dtype)
+        # The padding as lengths (``make_pad_mask`` builds a prefix mask, and
+        # subsampling keeps it one): attention masks by length rather than
+        # adding the bias over every (B, H, T, T) score.
+        key_lengths = masks.sum(dim=-1, dtype=torch.int32).view(-1)
         for layer in self.encoders:
-            xs, _, _ = layer(xs, attn_masks, pos_emb, masks)
+            xs, _, _ = layer(xs, attn_masks, pos_emb, masks, key_lengths=key_lengths)
         if self.normalize_before and self.final_norm:
             xs = self.after_norm(xs)
         return xs, masks

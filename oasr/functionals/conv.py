@@ -232,6 +232,44 @@ def _dispatch_conv1d_activation(
 # cuDNN can pick better algorithms for small input-channel counts.
 _CUDNN_IC_THRESHOLD = 8
 
+#: SM families on which a dense convolution with at most
+#: ``_SMALL_CHANNEL_MAX_TAPS`` input taps (``IC * R * S``) and at most
+#: ``_SMALL_CHANNEL_MAX_K`` output channels -- Zipformer's 1 -> 8 stem -- takes
+#: the in-tree direct kernel (``smallChannelConv2dKernel``) instead of cuDNN.
+#: Data, not a rule: at 64 x 10 s on H100 it ran that stem in 206 us against
+#: cuDNN's 610.  The wide stems (1 -> 256: U2++, Nemotron) were measured too and
+#: stay on cuDNN: -12 % at batch 64 but +11 % at batch 16, so no win to declare.
+#: Measured on sm_90 only; another family joins when it has been measured there.
+_SMALL_CHANNEL_SMS = frozenset({90})
+_SMALL_CHANNEL_MAX_TAPS = 9  # SmallChannelConv2d::kMaxTaps
+_SMALL_CHANNEL_MAX_K = 8
+_SMALL_CHANNEL_VEC = 8  # SmallChannelConv2d::kVec
+
+
+def _small_channel_eligible(
+    input: torch.Tensor, filter: torch.Tensor, out: torch.Tensor, groups: int = 1
+) -> bool:
+    """Does ``smallChannelConv2dKernel`` serve this convolution, and is it chosen here?
+
+    The launcher's own ``smallChannelConv2dServes`` plus the measured-SM gate and
+    the grouped launcher's contiguity checks.  Anything else keeps cuDNN.
+    """
+    K, R, S, IC = filter.shape
+    return (
+        groups == 1
+        and _target_sm() in _SMALL_CHANNEL_SMS
+        and input.dtype in (torch.float16, torch.bfloat16)
+        and IC * R * S <= _SMALL_CHANNEL_MAX_TAPS
+        and K % _SMALL_CHANNEL_VEC == 0
+        and K <= _SMALL_CHANNEL_MAX_K
+        and out.data_ptr() % 16 == 0
+        and input.is_contiguous()
+        and out.is_contiguous()
+        and filter.is_contiguous()
+        and 0 < out.numel() // K <= 2**31 - 1
+    )
+
+
 #: The most one launch may address in any one tensor.  CUTLASS's implicit-GEMM
 #: convolutions (Conv2D, and Conv1D as a height-one Conv2D) use 32-bit **byte**
 #: offsets, and past them refuse the problem; the in-tree grouped and depthwise
@@ -660,7 +698,11 @@ def conv2d(
         )
         return out
 
-    if IC < _CUDNN_IC_THRESHOLD:
+    if IC < _CUDNN_IC_THRESHOLD and _small_channel_eligible(input, filter, out):
+        _get_grouped_conv2d_module().grouped_conv2d(
+            out, input, filter, bias, pad_h, pad_w, stride_h, stride_w, dilation_h, dilation_w, 1
+        )
+    elif IC < _CUDNN_IC_THRESHOLD:
         _get_cudnn_conv2d_module().cudnn_conv2d(
             out, input, filter, bias, pad_h, pad_w, stride_h, stride_w, dilation_h, dilation_w
         )
@@ -889,7 +931,22 @@ def conv2d_activation(
         )
         return out
 
-    if IC < _CUDNN_IC_THRESHOLD:
+    if IC < _CUDNN_IC_THRESHOLD and _small_channel_eligible(input, filter, out):
+        _get_grouped_conv2d_module().grouped_conv2d_activation(
+            out,
+            input,
+            filter,
+            bias,
+            activation_type,
+            pad_h,
+            pad_w,
+            stride_h,
+            stride_w,
+            dilation_h,
+            dilation_w,
+            1,
+        )
+    elif IC < _CUDNN_IC_THRESHOLD:
         _get_cudnn_conv2d_module().cudnn_conv2d_activation(
             out,
             input,

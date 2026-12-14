@@ -212,28 +212,50 @@ class TestCalibrationTwin:
 
     def test_the_twin_sees_the_masters_folds(self):
         """``static_inputs`` measures after ``smoothquant``: if the twin kept its
-        unfolded weights, the static scales would be measured on the wrong
-        activations.  Copying the master into the twin each pass is what makes
-        them match -- break it and the fused recipe's scales move."""
+        unfolded weights, the static scales would be measured on the wrong model.
+        Copying the master into the twin each pass is what carries the folds over.
+
+        Asserted on the twin's weights, not on the scales.  Every fold preserves
+        the function, so a twin that missed them moves the static scales only by
+        rounding: 1 to 3 of this model's 4, depending on the CPU's vector ISA and
+        thread count, and none at all on one CI runner.  The folds themselves move
+        the weights by the smoothing factor."""
         import oasr.quantization.export as export
 
-        direct = tiny_conformer()
-        master = copy.deepcopy(direct)
-        twin = copy.deepcopy(direct)
-        quantize_model(direct, get_recipe("smoothquant_w8a8_fused"), _conformer_loop)
-        original = export._copy_state
-        export._copy_state = lambda m, t: None
-        try:
-            quantize_model(
-                master,
-                get_recipe("smoothquant_w8a8_fused"),
-                mirrored_forward_loop(_conformer_loop, twin),
-            )
-        finally:
-            export._copy_state = original
-        scales = [k for k in _state(direct) if k.endswith("input_scale")]
-        assert scales
-        assert any(not torch.equal(_state(direct)[k], _state(master)[k]) for k in scales)
+        def twin_passes(copy_state):
+            master = tiny_conformer()
+            twin = copy.deepcopy(master)
+            seen = []
+
+            def loop(model):
+                # ``.cpu()`` returns a CPU tensor itself: clone, or every snapshot
+                # is the twin's last state.
+                seen.append({k: v.clone() for k, v in _state(model).items()})
+                _conformer_loop(model)
+
+            original = export._copy_state
+            if not copy_state:
+                export._copy_state = lambda m, t: None
+            try:
+                quantize_model(
+                    master, get_recipe("smoothquant_w8a8_fused"), mirrored_forward_loop(loop, twin)
+                )
+            finally:
+                export._copy_state = original
+            assert len(seen) >= 2  # smoothquant's pass, then static_inputs'
+            return seen[0], seen[-1]
+
+        def folded(first, last):
+            return [
+                k
+                for k, a in first.items()
+                if a.is_floating_point()
+                and float((a - last[k]).abs().max()) > 1e-2 * float(a.abs().max())
+            ]
+
+        assert folded(*twin_passes(copy_state=True))
+        first, last = twin_passes(copy_state=False)
+        assert all(torch.equal(first[k], last[k]) for k in first)
 
     @pytest.mark.cuda
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="a bf16 twin on the device")
