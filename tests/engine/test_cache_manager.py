@@ -26,7 +26,9 @@ from oasr.cache import (
     CacheConfig,
     CnnCacheManager,
     CtcStateCacheManager,
+    SlotStateCache,
     StreamContext,
+    StreamStateSpec,
 )
 from oasr.features import FeatureConfig, extract_features_batch
 from oasr.layers import LSTM, RNN
@@ -314,6 +316,77 @@ class TestCnnCacheManager:
         mgr.update(0, torch.ones(2, 1, 2, 8))
         # stream 1 should still be zeros
         assert mgr.get_cache(1).allclose(torch.zeros_like(mgr.get_cache(1)))
+
+
+# ---------------------------------------------------------------------------
+# SlotStateCache: the batched gather / scatter
+# ---------------------------------------------------------------------------
+
+
+_SLOT_SPECS = [
+    StreamStateSpec("key", (6, 8), slot_axis=1),
+    StreamStateSpec("conv", (3, 4), slot_axis=0),
+    StreamStateSpec("count", (), slot_axis=0, dtype=torch.int32),
+    StreamStateSpec("wide", (2, 5, 40), slot_axis=1),
+]
+
+
+class TestSlotStateCacheBatchedCopy:
+    """``gather`` / ``scatter`` move every state at once; the oracle is the
+    per-state ``views`` pair the slot backend used before, and the bar is
+    ``torch.equal`` -- including a new state the batched kernel cannot take,
+    which must still land, through ``index_copy_``."""
+
+    @staticmethod
+    def _cache(device: torch.device) -> SlotStateCache:
+        cache = SlotStateCache(_SLOT_SPECS, 9, device, torch.float16)
+        torch.manual_seed(0)
+        for name in cache.names:
+            buf = cache.buffer_of(name)
+            if buf.dtype.is_floating_point:
+                buf.copy_(torch.randn(buf.shape, device=device).to(buf.dtype))
+            else:
+                buf.copy_(torch.randint(-9, 9, buf.shape, device=device, dtype=buf.dtype))
+        return cache
+
+    @pytest.mark.parametrize(
+        "device",
+        [
+            pytest.param(CPU, id="cpu"),
+            pytest.param(
+                torch.device("cuda"),
+                id="cuda",
+                marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"),
+            ),
+        ],
+    )
+    def test_gather_then_scatter_matches_the_per_state_views(self, device):
+        cache, ref = self._cache(device), self._cache(device)
+        slots = torch.tensor([7, 2, 5], device=device)
+        names = ["wide", "key", "count", "conv"]  # not declaration order
+        got = cache.gather(slots, names)
+        views = ref.views(slots)
+        want = [views[n].gather() for n in names]
+        assert all(torch.equal(g, w) for g, w in zip(got, want))
+
+        new = []
+        for name, state in zip(names, want):
+            bumped = state + 1
+            if name == "key":
+                # Inner dims not one dense block: the batched kernel cannot take
+                # it, so the cache must route it through ``index_copy_``.
+                bumped = bumped.transpose(0, 2).contiguous().transpose(0, 2)
+            new.append(bumped)
+        cache.scatter(slots, new, names)
+        for name, state in zip(names, new):
+            views[name].scatter(state)
+        for name in cache.names:
+            assert torch.equal(cache.buffer_of(name), ref.buffer_of(name)), name
+
+    def test_scatter_needs_one_state_per_name(self):
+        cache = self._cache(CPU)
+        with pytest.raises(ValueError, match="new states"):
+            cache.scatter(torch.tensor([0]), [torch.zeros(1)], ["key", "conv"])
 
 
 # ---------------------------------------------------------------------------

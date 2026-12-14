@@ -61,6 +61,8 @@
 --family fft --subroutine rfft_power --batch 64 --num-frames 500 --n-fft 512
 --family pooling --subroutine avg_pool1d --batch 8 --seq 1500 --channels 1280 --kernel-size 2 --stride 2
 --family pooling --subroutine max_pool1d --batch 8 --seq 1500 --channels 1 --kernel-size 5 --stride 1 --padding 2
+--family slot_state --subroutine gather --layers 16 --batch 64
+--family slot_state --subroutine scatter --layers 16 --batch 64
 
 # Recurrent and fused MLP
 --family recurrent --subroutine lstm --batch 8 --seq 1 --input-size 640 --hidden-size 640 --num-layers 2 --backends oasr native cudnn

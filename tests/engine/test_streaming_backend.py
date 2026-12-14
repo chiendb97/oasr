@@ -1411,6 +1411,93 @@ class TestTheCacheKeyIsTheCachedLength:
                 assert torch.equal(a, b), f"chunk {step}: max |diff| {(a - b).abs().max().item()}"
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="OASR kernels require CUDA")
+class TestSharedPositions:
+    """One position table for the batch, while every row's keys start at position 0.
+
+    A stream's first key sits at ``offset - cache_seqlens``: zero while it holds
+    its whole history.  Building one table per stream then copied the same rows
+    ``B`` times and projected and scored each copy -- a cost growing with how
+    long the streams had run (at B = 64 a forward took 18.8 ms with 8192 cached
+    frames, 1.8 ms on the shared table).  The host knows when every row starts at
+    0, so it says so per forward, and the graph key carries the mode.
+    """
+
+    def test_declared_only_where_no_history_is_evicted(self):
+        assert _tiny_paged_conformer(graphs=False)._shared_positions  # noqa: SLF001
+        evicting = _tiny_paged_conformer(graphs=False, num_left_chunks=2)
+        assert not evicting._shared_positions  # noqa: SLF001
+        # An encoder that does not declare the keyword is never handed it.
+        backend, _ = _paged_backend("log_probs")
+        assert not backend._shared_positions  # noqa: SLF001
+
+    def test_a_row_whose_keys_do_not_start_at_zero_is_not_shared(self):
+        backend = _tiny_paged_conformer(graphs=False)
+        feats = torch.zeros(backend.decoding_window + backend.stride, 80, device="cuda")
+        a, b = _make_request(0, feats), _make_request(1, feats)
+        backend.allocate(a)
+        backend.allocate(b)
+        assert backend._positions_shared([a, b])  # noqa: SLF001
+        b.offset += 16  # what an evicted stream looks like to the host
+        assert not backend._positions_shared([a, b])  # noqa: SLF001
+        assert backend._positions_shared([a])  # noqa: SLF001
+
+    @pytest.mark.parametrize("graphs", [False, True], ids=["eager", "cuda_graphs"])
+    def test_the_shared_table_decodes_as_the_per_stream_tables(self, graphs):
+        """Two streams of different lengths, opened apart; every chunk, every row.
+
+        The positional projection is scaled up, as in the cache-key test above, so
+        a table off by one position moves the log-probs well past rounding.
+        """
+        chunks, late = 20, 5
+
+        def run(shared: bool):
+            backend = _tiny_paged_conformer(graphs=graphs)
+            backend._shared_positions = shared  # noqa: SLF001
+            with torch.no_grad():
+                for layer in backend._model.encoder.encoders:  # noqa: SLF001
+                    layer.self_attn.linear_pos.weight.mul_(16.0)
+            gen = torch.Generator(device="cuda").manual_seed(11)
+            n = backend.decoding_window + backend.stride * chunks
+            first, second = (
+                _make_request(
+                    i, torch.randn(n, 80, dtype=torch.float16, device="cuda", generator=gen)
+                )
+                for i in range(2)
+            )
+            backend.allocate(first)
+            seen = []
+            forward = backend._chunk_forward  # noqa: SLF001
+
+            def spy(*a, **k):
+                seen.append(bool(k.get("shared_positions", False)))
+                return forward(*a, **k)
+
+            backend._chunk_forward = spy  # noqa: SLF001
+            if backend._graph_cache is not None:  # noqa: SLF001
+                backend._graph_cache._chunk_forward = spy  # noqa: SLF001
+            outs = []
+            for step in range(chunks):
+                if step == late:
+                    backend.allocate(second)
+                reqs = [first, second] if step >= late else [first]
+                res = backend.forward_step(reqs)
+                outs.append([res[r.request_id].clone() for r in reqs])
+            keys = set(backend._graph_cache._captured) if graphs else set()  # noqa: SLF001
+            return outs, seen, keys
+
+        shared, seen_shared, keys_shared = run(True)
+        per_stream, seen_per_stream, keys_per_stream = run(False)
+        assert seen_shared and all(seen_shared)
+        assert seen_per_stream and not any(seen_per_stream)
+        if graphs:
+            assert keys_shared and all(k[3] is True for k in keys_shared)
+            assert keys_per_stream and all(k[3] is False for k in keys_per_stream)
+        for step, (got, want) in enumerate(zip(shared, per_stream)):
+            for a, b in zip(got, want):
+                assert torch.equal(a, b), f"chunk {step}: max |diff| {(a - b).abs().max().item()}"
+
+
 class TestBackendReset:
     """Cache and position rewind together, or not at all.
 

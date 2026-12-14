@@ -156,6 +156,7 @@ class SlotStateCache:
             )
             for spec in specs
         }
+        self._order_cache: Dict[Tuple[str, ...], Tuple[StreamStateSpec, ...]] = {}
 
     # ------------------------------------------------------------------
     # Introspection
@@ -314,6 +315,75 @@ class SlotStateCache:
     # ------------------------------------------------------------------
     # Access
     # ------------------------------------------------------------------
+
+    def _ordered(self, names: Optional[Sequence[str]]) -> Tuple[StreamStateSpec, ...]:
+        if names is None:
+            return self._specs
+        key = tuple(names)
+        cached = self._order_cache.get(key)
+        if cached is None:
+            cached = tuple(self.spec_of(n) for n in key)
+            self._order_cache[key] = cached
+        return cached
+
+    def gather(
+        self, slot_ids: torch.Tensor, names: Optional[Sequence[str]] = None
+    ) -> List[torch.Tensor]:
+        """Every state's active rows, in ``names`` order (declaration order by default).
+
+        What ``views(slot_ids)[n].gather()`` returns for each name, but on CUDA
+        one launch for all of them (:func:`oasr.functionals.slot_state.slot_state_gather`)
+        rather than one ``index_select`` each -- a Zipformer declares about a
+        hundred states.  Bit-identical either way: it is a copy.
+        """
+        specs = self._ordered(names)
+        if self._device.type != "cuda":
+            return [self._buffers[s.name].index_select(s.slot_axis, slot_ids) for s in specs]
+        from oasr.functionals.slot_state import slot_state_gather
+
+        outs: List[torch.Tensor] = slot_state_gather(
+            [self._buffers[s.name] for s in specs], slot_ids, [s.slot_axis for s in specs]
+        )
+        return outs
+
+    def scatter(
+        self,
+        slot_ids: torch.Tensor,
+        new_states: Sequence[torch.Tensor],
+        names: Optional[Sequence[str]] = None,
+    ) -> None:
+        """Write every state's post-chunk rows back, the inverse of :meth:`gather`.
+
+        On CUDA one launch covers every new state that is ``[outer, rows, inner]``
+        around its slot axis (:func:`~oasr.functionals.slot_state.rows_dense` --
+        the encoder's slices of wider tensors are); any other one, or one whose
+        dtype differs from its buffer's, takes ``index_copy_`` as before.
+        """
+        specs = self._ordered(names)
+        if len(new_states) != len(specs):
+            raise ValueError(f"{len(new_states)} new states for {len(specs)} declared ones")
+        if self._device.type != "cuda":
+            for spec, new in zip(specs, new_states):
+                self._buffers[spec.name].index_copy_(spec.slot_axis, slot_ids, new)
+            return
+        from oasr.functionals.slot_state import rows_dense, slot_state_scatter
+
+        buffers: List[torch.Tensor] = []
+        sources: List[torch.Tensor] = []
+        axes: List[int] = []
+        for spec, new in zip(specs, new_states):
+            buf = self._buffers[spec.name]
+            if (
+                new.dtype == buf.dtype
+                and new.device == buf.device
+                and rows_dense(new, spec.slot_axis)
+            ):
+                buffers.append(buf)
+                sources.append(new)
+                axes.append(spec.slot_axis)
+            else:
+                buf.index_copy_(spec.slot_axis, slot_ids, new)
+        slot_state_scatter(buffers, sources, slot_ids, axes)
 
     def views(self, slot_ids: torch.Tensor) -> Dict[str, SlotTensor]:
         """One :class:`SlotTensor` per declared state, for the given active slots.

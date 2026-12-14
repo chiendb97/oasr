@@ -41,6 +41,14 @@ class TestJitInfrastructure:
         assert spec.name == "pooling"
         assert len(spec.sources) == 2
 
+    def test_gen_slot_state_module(self):
+        """Verify slot_state JIT spec can be created."""
+        from oasr.jit.slot_state import gen_slot_state_module
+
+        spec = gen_slot_state_module()
+        assert spec.name == "slot_state"
+        assert len(spec.sources) == 2
+
     def test_gen_conv_module(self):
         """Verify conv JIT spec can be created."""
         from oasr.jit.conv import gen_conv_module
@@ -105,6 +113,7 @@ class TestJitInfrastructure:
             "activation",
             "norm",
             "pooling",
+            "slot_state",
             "recurrent",
             "conv",
             "conv2d",

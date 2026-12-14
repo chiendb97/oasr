@@ -103,6 +103,7 @@ from .functionals.recurrent import (
 )
 from .functionals.scaled_conv import scaled_conv1d, scaled_conv2d
 from .functionals.scaled_mm import scaled_mm, scaled_mm_quant
+from .functionals.slot_state import slot_state_gather, slot_state_scatter
 from .functionals.softmax import log_softmax, masked_softmax, softmax
 from .functionals.topk import topk
 from .functionals.transducer import (
@@ -289,6 +290,8 @@ __all__ = [
     "gated_mlp_available",
     "gated_mlp_backend",
     "masked_softmax",
+    "slot_state_gather",
+    "slot_state_scatter",
     "softmax",
     "topk",
     "transducer_beam_decode",

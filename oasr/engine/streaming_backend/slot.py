@@ -321,11 +321,9 @@ class SlotStreamingBackend(StreamingEncoderBackend):
 
     def _run(self, xs: torch.Tensor, lens: torch.Tensor, slot_ids: torch.Tensor) -> torch.Tensor:
         """Gather → chunk forward → scatter: the step, eager or being captured."""
-        views = self._state.views(slot_ids)
-        states = [views[n].gather() for n in self._names]
+        states = self._state.gather(slot_ids, self._names)
         out, _out_lens, new_states = self._chunk_forward(xs, lens, states)
-        for name, new in zip(self._names, new_states):
-            views[name].scatter(new)
+        self._state.scatter(slot_ids, new_states, self._names)
         return cast(torch.Tensor, out)
 
     # ------------------------------------------------------------------

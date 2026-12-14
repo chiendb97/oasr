@@ -422,6 +422,15 @@ class BaseEncoder(nn.Module, ABC):
     #: their own streaming API instead.
     supports_paged_streaming: bool = False
 
+    #: Whether :meth:`forward_chunk_paged` accepts ``shared_positions=True``: the
+    #: host's guarantee that every row of the batch starts its keys at position
+    #: 0, so one position table serves the whole batch instead of one per
+    #: stream.  The paged runtime passes it only to an encoder that declares this,
+    #: and only while no stream can have evicted history (a stream's first key
+    #: position is ``offset - cache_seqlens``, which eviction moves).  An encoder
+    #: whose positions are relative to the query never needs it.
+    paged_shared_positions: bool = False
+
     @abstractmethod
     def forward(self, xs: torch.Tensor, xs_lens: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Offline forward → ``(hidden (B, T_out, D), masks (B, 1, T_out) bool)``."""
@@ -436,6 +445,8 @@ class BaseEncoder(nn.Module, ABC):
         att_mask: torch.Tensor = torch.zeros((0, 0, 0)),
         cache_t1: int = -1,
         states: Optional[Mapping[str, "SlotTensor"]] = None,
+        *,
+        shared_positions: bool = False,
     ) -> torch.Tensor:
         """Streaming chunk forward (paged KV + slot CNN cache) → ``(B, chunk, D)``.
 
@@ -448,8 +459,11 @@ class BaseEncoder(nn.Module, ABC):
         stays positional and is ``states["conv"]`` — an encoder that needs only the
         convolutional left-context can ignore ``states`` entirely, which is why
         every existing signature is unchanged.
+
+        ``shared_positions`` is passed only to an encoder declaring
+        :attr:`paged_shared_positions`; see there.
         """
-        del xs, offset, att_caches, cnn_cache, att_mask, cache_t1, states
+        del xs, offset, att_caches, cnn_cache, att_mask, cache_t1, states, shared_positions
         raise NotImplementedError(f"{type(self).__name__} does not support paged-KV streaming")
 
     def forward_packed(
@@ -880,17 +894,21 @@ class BaseAsrModel(nn.Module, ABC):
         att_mask: torch.Tensor = torch.zeros((0, 0, 0)),
         cache_t1: int = -1,
         states: Optional[Mapping[str, "SlotTensor"]] = None,
+        *,
+        shared_positions: bool = False,
     ) -> torch.Tensor:
         """Streaming chunk encode → encoder hidden ``(B, chunk, D)`` (no head)."""
+        # ``states`` and ``shared_positions`` are forwarded only when set, so an
+        # encoder whose cross-chunk state is only K/V plus the convolution cache,
+        # and whose positions need no host guarantee, is called with the
+        # narrower signature it declares.
+        extra: Dict[str, Any] = {"shared_positions": True} if shared_positions else {}
         if states is None:
-            # Forwarded only when there *is* extra state, so an encoder whose
-            # cross-chunk state is only K/V plus the convolution cache is called
-            # with the narrower signature it declares.
             return self.encoder.forward_chunk_paged(
-                input_features, offset, att_caches, cnn_cache, att_mask, cache_t1
+                input_features, offset, att_caches, cnn_cache, att_mask, cache_t1, **extra
             )
         return self.encoder.forward_chunk_paged(
-            input_features, offset, att_caches, cnn_cache, att_mask, cache_t1, states
+            input_features, offset, att_caches, cnn_cache, att_mask, cache_t1, states, **extra
         )
 
     # -- encoder + head fused (CTC fast path; CUDA-graph captured) -------------
@@ -917,9 +935,14 @@ class BaseAsrModel(nn.Module, ABC):
         att_mask: torch.Tensor = torch.zeros((0, 0, 0)),
         cache_t1: int = -1,
         states: Optional[Mapping[str, "SlotTensor"]] = None,
+        *,
+        shared_positions: bool = False,
     ) -> torch.Tensor:
         """Streaming chunk forward → head output ``(B, chunk, V)``."""
+        # Forwarded only when set, as in ``encode_chunk_paged``: a model that
+        # overrides that wrapper need not know the keyword.
+        extra: Dict[str, Any] = {"shared_positions": True} if shared_positions else {}
         hidden = self.encode_chunk_paged(
-            input_features, offset, att_caches, cnn_cache, att_mask, cache_t1, states
+            input_features, offset, att_caches, cnn_cache, att_mask, cache_t1, states, **extra
         )
         return self.head(hidden)
