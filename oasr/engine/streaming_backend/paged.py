@@ -13,7 +13,7 @@ seam so other encoder streaming models can plug in alongside it.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, ClassVar, Dict, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Sequence, Set, Tuple, cast
 
 import torch
 
@@ -240,6 +240,18 @@ class PagedStreamingBackend(StreamingEncoderBackend):
         # ``_chunk_forward`` the strategy routed to is what gets captured, so
         # hidden-mode families (transducer) get the same ~200-kernel-to-one
         # collapse the fused CTC path has always had.
+        # One position table for the whole batch (``paged_shared_positions``)
+        # wherever a row's keys provably start at position 0.  A stream's first
+        # key sits at ``offset - cache_seqlens``: zero while it holds its whole
+        # history, so only an encoder that may evict, or one that prefills a
+        # window it never wrote, is left on the per-stream tables.  Static, so
+        # pre-warm captures the mode the live ticks run; each forward still
+        # checks its rows on the host (``_positions_shared``).
+        self._shared_positions = bool(
+            getattr(enc, "paged_shared_positions", False)
+            and not evicts
+            and self._fixed_cache_t1 is None
+        )
         if self._use_cuda_graphs:
             self._graph_cache: Optional[GraphedEncoderForward] = GraphedEncoderForward(
                 self._chunk_forward,
@@ -346,6 +358,19 @@ class PagedStreamingBackend(StreamingEncoderBackend):
             return cache_t1
         return pick_cache_bucket(cache_t1, self._cache_ladder)
 
+    def _positions_shared(self, group: Sequence["Request"]) -> bool:
+        """Whether every row of a forward over ``group`` starts its keys at position 0.
+
+        The host's own bookkeeping, read after ``prepare_chunks_batched`` (which
+        evicts): each stream's encoder offset against the frames it holds.  A
+        padding lane sits at ``pad_start`` with that many frames, so it agrees
+        by construction.  Never consults the capture state (rule 11).
+        """
+        if not self._shared_positions:
+            return False
+        held = self._att_mgr.committed_frames([cast(int, req.stream_id) for req in group])
+        return all(req.offset == n for req, n in zip(group, held))
+
     def _call_chunk_forward(
         self,
         xs: torch.Tensor,
@@ -354,22 +379,22 @@ class PagedStreamingBackend(StreamingEncoderBackend):
         cnn_cache: SlotTensor,
         cache_t1: int,
         states: Dict[str, SlotTensor],
+        shared_positions: bool = False,
     ) -> torch.Tensor:
         """Invoke the routed chunk forward, passing ``states`` only when declared.
 
         Conformer's chunk forward is then called with exactly the arguments it has
         always been called with, which keeps its CUDA-graph capture and its
-        signature untouched by this axis existing.
+        signature untouched by this axis existing.  ``shared_positions`` likewise
+        reaches only an encoder that declared it, and only when set.
         """
-        if self._extra_states:
-            out: torch.Tensor = self._chunk_forward(
-                xs, offsets, att_caches, cnn_cache, cache_t1=cache_t1, states=states
-            )
-            return out
-        eager: torch.Tensor = self._chunk_forward(
-            xs, offsets, att_caches, cnn_cache, cache_t1=cache_t1
+        extra: Dict[str, Any] = {"states": states} if self._extra_states else {}
+        if shared_positions:
+            extra["shared_positions"] = True
+        out: torch.Tensor = self._chunk_forward(
+            xs, offsets, att_caches, cnn_cache, cache_t1=cache_t1, **extra
         )
-        return eager
+        return out
 
     # ------------------------------------------------------------------
     # Encoder graph pre-warm
@@ -482,6 +507,8 @@ class PagedStreamingBackend(StreamingEncoderBackend):
                     xs=xs,
                     slot_ids=slot_ids,
                     offsets=offsets,
+                    # The mode live ticks run in; these rows start at 0 either way.
+                    shared_positions=self._shared_positions,
                 )
 
     # ------------------------------------------------------------------
@@ -746,6 +773,7 @@ class PagedStreamingBackend(StreamingEncoderBackend):
         #    change what the stream decodes.
         nvtx_push("encoder_call")
         cache_t1_bucket = self._key_width(cache_t1)
+        shared = self._positions_shared(group)
         out = None
         if self._use_cuda_graphs and self._graph_cache is not None:
             out = self._graph_cache.replay(
@@ -755,6 +783,7 @@ class PagedStreamingBackend(StreamingEncoderBackend):
                 xs=xs,
                 slot_ids=slot_ids_device,
                 offsets=offsets_device,
+                shared_positions=shared,
             )
             # The replay buffer is owned by the capture and is reused by the
             # next replay at this same shape key.  A later ``_forward_single``
@@ -768,7 +797,7 @@ class PagedStreamingBackend(StreamingEncoderBackend):
             for c in batched_att_caches:
                 c.host_seqlen_max = cache_t1_bucket
             out = self._call_chunk_forward(
-                xs, offsets_device, batched_att_caches, cnn_cache, cache_t1_bucket, states
+                xs, offsets_device, batched_att_caches, cnn_cache, cache_t1_bucket, states, shared
             )
         out = out[:B_active]  # the padding rows are the lane's own; drop them
         actual_frames = out.size(1)
@@ -864,6 +893,7 @@ class PagedStreamingBackend(StreamingEncoderBackend):
         # a flat 64-frame round is off the ladder past its knee, so a long stream
         # reaching here would have captured a graph on a live tick.
         cache_t1_bucket = self._key_width(self._cache_t1([req.stream_id]))  # type: ignore[list-item]
+        shared = self._positions_shared([req])
         nvtx_push("single.encoder_call")
         out = None
         # Only graph **full-window** chunks. Sub-window (partial/final-tail)
@@ -883,6 +913,7 @@ class PagedStreamingBackend(StreamingEncoderBackend):
                 xs=chunk,
                 slot_ids=slot_ids_device,
                 offsets=offsets_device,
+                shared_positions=shared,
             )
             if out is not None and detach:
                 out = out.clone()
@@ -891,7 +922,13 @@ class PagedStreamingBackend(StreamingEncoderBackend):
             for c in batched_att_caches:
                 c.host_seqlen_max = cache_t1_bucket
             out = self._call_chunk_forward(
-                chunk, offsets_device, batched_att_caches, cnn_cache, cache_t1_bucket, states
+                chunk,
+                offsets_device,
+                batched_att_caches,
+                cnn_cache,
+                cache_t1_bucket,
+                states,
+                shared,
             )
         nvtx_pop()
         actual_frames = out.size(1)

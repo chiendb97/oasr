@@ -779,6 +779,8 @@ class NemotronEncoder(BaseEncoder):
         att_mask: torch.Tensor = torch.zeros((0, 0, 0)),
         cache_t1: int = -1,
         states: Optional[Mapping[str, "SlotTensor"]] = None,
+        *,
+        shared_positions: bool = False,
     ) -> torch.Tensor:
         """One streaming chunk → ``(B, chunk_size, hidden)``.
 
@@ -787,7 +789,13 @@ class NemotronEncoder(BaseEncoder):
         per-row count of encoder frames already produced (a device tensor, so the
         whole forward is CUDA-graph capturable); ``cache_t1`` is the *constant*
         number of cached K/V frames the prefilled window reports.
+
+        ``shared_positions`` (``BaseEncoder.paged_shared_positions``) changes
+        nothing here: the relative-position table is a function of the key extent
+        alone, already one for the whole batch.  Accepted so the signature is the
+        base one; this encoder does not declare it, so the runtime never sets it.
         """
+        del shared_positions
         if states is None:
             raise ValueError(
                 "Nemotron streaming needs its per-stage subsampling caches; the "

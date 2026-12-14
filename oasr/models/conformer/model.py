@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
 import os
@@ -12,7 +13,7 @@ from typing import List, Mapping, Optional, Tuple, Union
 import torch
 from torch import nn
 
-from oasr.cache.paged_kv import PagedKVCache
+from oasr.cache.paged_kv import PagedKVCache, flat_write_index
 from oasr.cache.slot_cnn import SlotCnnCache
 from oasr.layers.attention.attention import RelPositionMultiHeadedAttention
 from oasr.layers.conv import Conv2dActivation, DepthwiseConv1d, Glu, PointwiseConv1d
@@ -190,7 +191,10 @@ class ConvolutionModule(nn.Module):
                 # cache is [B, T, C], same layout as x
                 assert cache.size(0) == x.size(0) and cache.size(2) == x.size(2)
                 x = torch.cat((cache, x), dim=1)
-            new_cache = x[:, -self.lorder :, :].contiguous()
+            # A view: ``x`` is rebound below, never written, and the paged
+            # encoder copies every layer's tail in one ``stack``, so a copy here
+            # was a second pass (a kernel per layer, per chunk).
+            new_cache = x[:, -self.lorder :, :]
         else:
             new_cache = torch.zeros((0, 0, 0), dtype=x.dtype, device=x.device)
         x = self.pointwise_conv1(x)
@@ -838,6 +842,7 @@ class ConformerEncoder(BaseEncoder):
 
     supports_packing = True
     supports_paged_streaming = True
+    paged_shared_positions = True
 
     def __init__(
         self,
@@ -1001,6 +1006,8 @@ class ConformerEncoder(BaseEncoder):
         cnn_cache: SlotCnnCache,
         att_mask: torch.Tensor = torch.zeros((0, 0, 0)),
         cache_t1: int = -1,
+        *,
+        shared_positions: bool = False,
     ) -> torch.Tensor:
         """Forward one chunk using paged KV and slot-indexed CNN caches.
 
@@ -1046,6 +1053,12 @@ class ConformerEncoder(BaseEncoder):
             Maximum cached frames across the batch as a host-side int.
             Required (must be ``>= 0``): sizes the rel-pos embedding
             without a D2H sync on ``cache_seqlens``.
+        shared_positions : bool
+            The caller's guarantee that every row's keys start at position 0
+            (``offset == cache_seqlens``: no stream has evicted history).  One
+            ``(1, T_kv, D)`` position table then serves the batch, and each
+            layer scores it with one per-head GEMM rather than copying it per
+            stream.  The embed still receives ``offset``.
 
         Returns
         -------
@@ -1071,8 +1084,12 @@ class ConformerEncoder(BaseEncoder):
         # Per-stream pos_emb: positions begin at ``offset - cache_seqlens``
         # for each stream, which is non-zero only when the cache has been
         # evicted.  When ``offset`` is an int we know all streams share
-        # the same offset → the broadcast (1, T_pos, D) form is used.
-        if isinstance(offset, int):
+        # the same offset → the broadcast (1, T_pos, D) form is used, and so
+        # it is when the caller vouches that no stream has evicted any.
+        pos_start: Union[int, torch.Tensor]
+        if shared_positions:
+            pos_start = 0
+        elif isinstance(offset, int):
             pos_start = offset - cache_t1
         else:
             # offset: Tensor (B,) on GPU. cache_seqlens: Tensor (B,).
@@ -1081,6 +1098,22 @@ class ConformerEncoder(BaseEncoder):
             offset=pos_start,
             size=attention_key_size,
         )
+
+        # Every layer writes its chunk at ``cache_seqlens`` through the same
+        # block table, so the pool addresses are computed once, not per layer.
+        # Inside a captured graph a kernel is ~2-3 us however small, and these
+        # were ten of them per layer.
+        if att_caches:
+            first = att_caches[0]
+            write_index = flat_write_index(
+                first.block_table, first.cache_seqlens, chunk_size, first.block_size
+            )
+            # And so are the key lengths each layer attends over.
+            key_lens = first.cache_seqlens + chunk_size
+            att_caches = [
+                dataclasses.replace(c, write_index=write_index, key_lens=key_lens)
+                for c in att_caches
+            ]
 
         # Gather the per-stream left-context once at the top, then scatter
         # the per-layer tails back at the end. One batched index_select +

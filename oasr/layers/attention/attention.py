@@ -280,7 +280,9 @@ class RelPositionMultiHeadedAttention(nn.Module):
         cache.write_kv_chunk(k, v, offset=cache.cache_seqlens)
 
         # 2. Relative-position bias.  pos_emb: (B_pos, T_kv_max, n_feat)
-        #    with T_kv_max == host_seqlen_max + T_q.
+        #    with T_kv_max == host_seqlen_max + T_q.  ``B_pos`` is 1 when every
+        #    stream's keys start at the same position (the encoder's
+        #    ``shared_positions``), else one table per stream.
         n_batch_pos = pos_emb.size(0)
         T_kv_max = pos_emb.size(1)
         p = self.linear_pos(pos_emb).view(n_batch_pos, T_kv_max, self.h, self.d_k)
@@ -288,9 +290,6 @@ class RelPositionMultiHeadedAttention(nn.Module):
         # pos_bias_{u,v}: (H, d_k) → (H, 1, d_k) broadcasts over T_q without
         # round-tripping q through a (B, T_q, H, d_k) layout.
         q_with_bias_u = q + self.pos_bias_u.unsqueeze(1)  # (B, H, T_q, d_k)
-        q_with_bias_v = q + self.pos_bias_v.unsqueeze(1)
-
-        matrix_bd = torch.matmul(q_with_bias_v, p.permute(0, 2, 3, 1))  # (B, H, T_q, T_kv_max)
 
         # 3. The fmha kernel reads paged K/V directly via the block table
         #    and enforces the per-stream length mask from ``cache_seqlens``
@@ -298,13 +297,25 @@ class RelPositionMultiHeadedAttention(nn.Module):
         #    Transformer-XL ``matrix_bd``; ``oasr.fmha`` rounds it up to the
         #    CuTeDSL kernel's CTA tile when that lane serves the call.
         scale = 1.0 / math.sqrt(self.d_k)
-        combined_bias = matrix_bd * scale  # (B, H, T_q, T_kv_max)
-        total_kv_lens = cache.cache_seqlens + T_q  # (B,) on GPU
+        if n_batch_pos == 1:
+            # One table for the batch: a per-head GEMM over all B * T_q query
+            # rows, no copy of the table per stream (``_shared_table_scores``).
+            # A shape branch, so a graph and the eager path take the same one.
+            combined_bias = _shared_table_scores(q, self.pos_bias_v, p[0], scale)
+        else:
+            q_with_bias_v = q + self.pos_bias_v.unsqueeze(1)
+            matrix_bd = torch.matmul(q_with_bias_v, p.permute(0, 2, 3, 1))  # (B, H, T_q, T_kv)
+            combined_bias = matrix_bd * scale
+        # (B,) on GPU; computed once per forward by an encoder that shares it.
+        total_kv_lens = cache.key_lens if cache.key_lens is not None else cache.cache_seqlens + T_q
 
         # Local import to avoid a circular import oasr->layers->attention.
         from oasr.functionals.attention import fmha
 
-        out = fmha(
+        # Written in the (B, T_q, H, d_k) order the output projection reads,
+        # so the head merge below is a view rather than a copy of the block.
+        merged = torch.empty((B, T_q, self.h, self.d_k), dtype=q.dtype, device=q.device)
+        fmha(
             q_with_bias_u,
             cache.k_cache,
             cache.v_cache,
@@ -312,11 +323,11 @@ class RelPositionMultiHeadedAttention(nn.Module):
             attn_bias=combined_bias,
             cache_seqlens=total_kv_lens,
             block_table=cache.block_table,
-        )  # (B, H, T_q, d_k)
+            out=merged.transpose(1, 2),
+        )
 
         # 4. Output projection.
-        out = out.transpose(1, 2).reshape(B, T_q, self.h * self.d_k)
-        return self.linear_out(out), cache
+        return self.linear_out(merged.view(B, T_q, self.h * self.d_k)), cache
 
     def _forward_offline(
         self,

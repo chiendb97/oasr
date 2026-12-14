@@ -31,6 +31,7 @@ KERNEL_FAMILIES: Dict[str, str] = {
     "topk": "benchmarks.kernels.topk",
     "fft": "benchmarks.kernels.fft",
     "pooling": "benchmarks.kernels.pooling",
+    "slot_state": "benchmarks.kernels.slot_state",
     "recurrent": "benchmarks.kernels.recurrent",
     "mlp": "benchmarks.kernels.mlp",
     "composite": "benchmarks.kernels.composite",

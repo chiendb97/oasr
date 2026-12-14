@@ -51,7 +51,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, Hashable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Hashable, List, Optional, Sequence, Set, Tuple
 
 import torch
 import tvm_ffi
@@ -383,7 +383,8 @@ class GraphedEncoderForward(_BestEffortCapture):
             pool if pool is not None else torch.cuda.graph_pool_handle()
         )
         # Keyed by batch, input length, and cache-length bucket.
-        self._captured: Dict[Tuple[int, int, int], _CapturedShape] = {}
+        # (B, T_input, cache_t1_bucket, shared_positions)
+        self._captured: Dict[Tuple[int, int, int, bool], _CapturedShape] = {}
         # Bound graph-pool growth; uncached shapes fall back to eager execution.
         # The engine passes ``streaming_graph_max_shapes``: a separate constant
         # here meant raising that budget grew the pre-warm and left this cap
@@ -395,8 +396,16 @@ class GraphedEncoderForward(_BestEffortCapture):
     # Public API
     # ------------------------------------------------------------------
 
-    def have(self, B: int, T_input: int, cache_t1_bucket: int) -> bool:
-        return (B, T_input, cache_t1_bucket) in self._captured
+    def have(
+        self,
+        B: int,
+        T_input: int,
+        cache_t1_bucket: int,
+        shared_positions: Optional[bool] = None,
+    ) -> bool:
+        """Whether this shape is captured; ``shared_positions=None``: in either mode."""
+        modes = (False, True) if shared_positions is None else (bool(shared_positions),)
+        return any((B, T_input, cache_t1_bucket, m) in self._captured for m in modes)
 
     @torch.no_grad()
     def replay(
@@ -408,6 +417,7 @@ class GraphedEncoderForward(_BestEffortCapture):
         xs: torch.Tensor,
         slot_ids: torch.Tensor,
         offsets: torch.Tensor,
+        shared_positions: bool = False,
     ) -> Optional[torch.Tensor]:
         """Replay (or first-capture) the encoder forward at the given shape.
 
@@ -434,6 +444,10 @@ class GraphedEncoderForward(_BestEffortCapture):
             forward).
         offsets : Tensor
             ``(B,)`` int32 per-stream encoder-frame offsets.
+        shared_positions : bool
+            Forwarded to the encoder (``BaseEncoder.paged_shared_positions``) and
+            part of the key: the two modes record different kernels, and the flag
+            is the host's statement about the batch, never the capture state's.
 
         Returns
         -------
@@ -453,7 +467,8 @@ class GraphedEncoderForward(_BestEffortCapture):
             when this shape failed to capture (now or earlier) -- the caller
             then runs the chunk eagerly.
         """
-        key = (B, T_input, cache_t1_bucket)
+        shared_positions = bool(shared_positions)
+        key = (B, T_input, cache_t1_bucket, shared_positions)
         state = self._captured.get(key)
         if state is None:
             if (
@@ -472,6 +487,7 @@ class GraphedEncoderForward(_BestEffortCapture):
                 xs,
                 slot_ids,
                 offsets,
+                shared_positions,
             )
             if state is None:
                 return None
@@ -524,6 +540,7 @@ class GraphedEncoderForward(_BestEffortCapture):
         xs: torch.Tensor,
         slot_ids: torch.Tensor,
         offsets: torch.Tensor,
+        shared_positions: bool = False,
     ) -> Optional[_CapturedShape]:
         """Allocate persistent buffers, warm up, then capture the forward.
 
@@ -569,7 +586,9 @@ class GraphedEncoderForward(_BestEffortCapture):
 
         states = self._state_mgr.views(slot_ids_buf)
         cnn_cache = states[CONV_STATE]
-        extra = {"states": states} if self._extra_states else {}
+        extra: Dict[str, Any] = {"states": states} if self._extra_states else {}
+        if shared_positions:
+            extra["shared_positions"] = True
 
         def _run() -> torch.Tensor:
             return self._chunk_forward(
@@ -618,7 +637,7 @@ class GraphedEncoderForward(_BestEffortCapture):
                 output_buf = _run()
         except Exception as exc:  # noqa: BLE001 - capture is best-effort
             # Repair the allocator first: the restore below allocates.
-            self._capture_failed((B, T_input, cache_t1_bucket), exc)
+            self._capture_failed((B, T_input, cache_t1_bucket, shared_positions), exc)
             # The warm-up may have written this chunk's stream state before the
             # failure; the eager forward the caller runs next must not see it.
             _restore()

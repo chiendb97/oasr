@@ -15,7 +15,7 @@ by the SDPA fallback path.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple, Union
+from typing import Optional, Tuple, Union
 
 import torch
 
@@ -55,6 +55,17 @@ class PagedKVCache:
     cache_seqlens: torch.Tensor
     block_size: int
     host_seqlen_max: int = 0
+    #: :func:`flat_write_index` of ``(block_table, cache_seqlens, T)`` for this
+    #: forward's chunk, when the caller computed it.  Every layer of an encoder
+    #: writes its chunk at the same positions through the same table, so the
+    #: encoder computes the index once and hands each layer's descriptor a copy
+    #: carrying it; without it each layer redid the same nine-kernel address
+    #: arithmetic.  Valid only for a write at ``offset=cache_seqlens``.
+    write_index: Optional[torch.Tensor] = None
+    #: ``cache_seqlens + T`` for the same chunk: the key extent each row attends
+    #: over once the chunk is written.  Shared by every layer, like
+    #: ``write_index``, and ``None`` when the caller did not compute it.
+    key_lens: Optional[torch.Tensor] = None
 
     # ------------------------------------------------------------------
     # K/V mutation -- write a new chunk into the pool
@@ -85,11 +96,10 @@ class PagedKVCache:
         T = new_k.size(2)
         block_size = self.block_size
 
-        # Frame-major layout matching the pool's per-block tile.
-        k_data = new_k.permute(0, 2, 1, 3).contiguous()  # (B, T, H_kv, D)
-        v_data = new_v.permute(0, 2, 1, 3).contiguous()
-
         if isinstance(offset, int):
+            # Frame-major layout matching the pool's per-block tile.
+            k_data = new_k.permute(0, 2, 1, 3).contiguous()  # (B, T, H_kv, D)
+            v_data = new_v.permute(0, 2, 1, 3).contiguous()
             # Homogeneous fast path -- same offset for every stream.
             blk_logical = offset // block_size
             blk_offset = offset % block_size
@@ -117,9 +127,21 @@ class PagedKVCache:
                 self.v_cache[phys_blks_next, 0 : T - first_n] = v_data[:, first_n:]
             return
 
-        # Heterogeneous-offset scatter.
-        flat_idx = flat_write_index(self.block_table, offset, T, block_size)
-        self.scatter_flat(k_data, v_data, flat_idx)
+        # Heterogeneous-offset scatter.  The frame-major view is not copied:
+        # ``index_put_`` reads its values through their strides, and K/V cut
+        # out of a fused QKV projection merge ``(B, T)`` into one stride, so
+        # ``scatter_flat``'s reshape is a view as well.  The ``.contiguous()``
+        # this used to take was two copies of the chunk per layer.
+        if self.write_index is not None and offset is self.cache_seqlens:
+            flat_idx = self.write_index
+            if flat_idx.numel() != new_k.size(0) * T:
+                raise ValueError(
+                    f"write_index covers {flat_idx.numel()} frames; this write is "
+                    f"{new_k.size(0)} streams x {T}"
+                )
+        else:
+            flat_idx = flat_write_index(self.block_table, offset, T, block_size)
+        self.scatter_flat(new_k.transpose(1, 2), new_v.transpose(1, 2), flat_idx)
 
     def scatter_flat(
         self, k_data: torch.Tensor, v_data: torch.Tensor, flat_index: torch.Tensor
@@ -130,7 +152,8 @@ class PagedKVCache:
         block table and the offsets, not on the layer — so a caller writing every
         layer at the same positions (an AR decode step) computes it once and pays
         two ``index_put_`` per layer instead of recomputing the address
-        arithmetic each time.
+        arithmetic each time.  ``k_data`` / ``v_data`` may be strided views; they
+        are copied only when ``(B, T)`` cannot be merged into one dimension.
         """
         H_kv, D = self.k_cache.size(2), self.k_cache.size(3)
         self.k_cache.view(-1, H_kv, D)[flat_index] = k_data.reshape(-1, H_kv, D)

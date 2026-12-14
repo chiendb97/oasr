@@ -52,6 +52,7 @@ def gen_all_modules() -> List:
     from oasr.jit.recurrent_step import gen_recurrent_step_modules
     from oasr.jit.scaled_conv import gen_scaled_conv_modules
     from oasr.jit.scaled_mm import gen_scaled_mm_fp8_modules, gen_scaled_mm_module
+    from oasr.jit.slot_state import gen_slot_state_module
     from oasr.jit.softmax import gen_softmax_module
     from oasr.jit.topk import gen_topk_module
     from oasr.jit.transducer import gen_transducer_module
@@ -68,6 +69,7 @@ def gen_all_modules() -> List:
         gen_activation_module(),
         gen_norm_module(),
         gen_pooling_module(),
+        gen_slot_state_module(),
         gen_recurrent_module(),
         gen_conv_module(),
         gen_conv2d_module(),

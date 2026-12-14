@@ -306,6 +306,8 @@ class NemotronModel(BaseAsrModel):
         att_mask: torch.Tensor = torch.zeros((0, 0, 0)),
         cache_t1: int = -1,
         states: Optional[Mapping[str, "SlotTensor"]] = None,
+        *,
+        shared_positions: bool = False,
     ) -> torch.Tensor:
         """Streaming counterpart of :meth:`encode_offline` — prompt fused the same way.
 
@@ -322,7 +324,14 @@ class NemotronModel(BaseAsrModel):
             prompt_ids = states[PROMPT_STATE].gather()
             states = {k: v for k, v in states.items() if k != PROMPT_STATE}
         hidden = self.encoder.forward_chunk_paged(
-            input_features, offset, att_caches, cnn_cache, att_mask, cache_t1, states
+            input_features,
+            offset,
+            att_caches,
+            cnn_cache,
+            att_mask,
+            cache_t1,
+            states,
+            shared_positions=shared_positions,
         )
         return self._fuse_prompt(hidden, prompt_ids)
 

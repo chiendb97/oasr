@@ -566,7 +566,13 @@ device) so its order, shapes and batch axes cannot drift from the list API, and
   batch axis (`slot_axis`), zero being every tensor's initial value;
 - a tick gathers the active slots into the list, runs one batched chunk forward
   through the list API, and scatters the new list back — bit-identical to the
-  `"stateful"` runtime, which `cat`s every stream's lists together each tick;
+  `"stateful"` runtime, which `cat`s every stream's lists together each tick.
+  `SlotStateCache.gather` / `scatter` move the whole list in one launch each
+  (`oasr.slot_state_gather` / `slot_state_scatter`), not an `index_select` and
+  an `index_copy_` per state: a Zipformer declares 98 states, and the per-state
+  pair was the largest single cost of its step graph.  Each tensor must be
+  `[outer, rows, inner]` around its slot axis (`rows_dense`); a new state that
+  is not takes `index_copy_`;
 - stable addresses make the whole step one CUDA graph per batch width. Every
   window is full (a short final one is padded with `streaming_pad_value`), so the
   width is the only key, and the padding lane (`streaming_graph_pad_batch`, on

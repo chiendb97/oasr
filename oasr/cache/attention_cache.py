@@ -288,6 +288,10 @@ class AttentionCacheManager:
             self._pool.free(state.logical_blocks)
         del self._streams[stream_id]
 
+    def committed_frames(self, stream_ids: Sequence[int]) -> List[int]:
+        """Each stream's held history in frames (its ``cache_seqlens``), host-side."""
+        return [self._streams[sid].num_committed_frames for sid in stream_ids]
+
     def cached_frames(self, stream_ids: Sequence[int]) -> int:
         """The most history any of ``stream_ids`` holds, read host-side.
 
