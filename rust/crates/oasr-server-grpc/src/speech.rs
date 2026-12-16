@@ -814,6 +814,9 @@ impl pb::speech_server::Speech for SpeechService {
                     "server is running in streaming mode; use StreamingRecognize",
                 )));
             }
+            // Counted until it is submitted: waiting for a permit and decoding,
+            // it is work the engine is about to get and cannot see.
+            let intake = self.pool.accept();
 
             let pb::RecognizeRequest { config, audio } = req.into_inner();
             let cfg =
@@ -886,11 +889,12 @@ impl pb::speech_server::Speech for SpeechService {
             let audio_seconds = f32_pcm_seconds(decoded.samples.len(), sample_rate);
             grpc_unary().audio_ingested(audio_seconds);
             grpc_unary().audio_duration(audio_seconds);
-            let handle = self
+            let submitted = self
                 .pool
                 .submit_offline(decoded.samples, sample_rate, cfg.priority, decoding)
-                .await
-                .map_err(|e| {
+                .await;
+            intake.submitted();
+            let handle = submitted.map_err(|e| {
                     warn!(%e, "grpc recognize submit rejected");
                     Status::resource_exhausted(format!("submit failed: {e}"))
                 })?;
@@ -1586,6 +1590,33 @@ mod tests {
         let status = svc.recognize(recognize_request()).await.unwrap_err();
         assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
         assert_eq!(permits.available_permits(), 1);
+    }
+
+    /// A request waiting for its permit, or decoding, is on its way to the
+    /// engine, which cannot see it: it counts as intake until it is submitted,
+    /// and the refusal of a pool with no workers counts it out again.
+    #[tokio::test]
+    async fn a_recognize_counts_as_intake_until_it_is_submitted() {
+        use pb::speech_server::Speech;
+        let permits = Arc::new(Semaphore::new(1));
+        let held = Arc::clone(&permits).try_acquire_owned().unwrap();
+        let svc = Arc::new(offline_service().with_inflight_permits(Some(Arc::clone(&permits))));
+        let queued = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move { svc.recognize(recognize_request()).await }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while svc.pool.intake() != 1 {
+            assert!(
+                Instant::now() < deadline,
+                "a queued request was not counted"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(held);
+        let status = queued.await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
+        assert_eq!(svc.pool.intake(), 0);
     }
 
     /// One budget for the process: a stream finding it spent is refused at

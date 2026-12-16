@@ -453,6 +453,22 @@ impl PyEngine {
         Ok(list)
     }
 
+    /// Whether the engine takes [`Self::set_upstream_waiting_locked`]: one that
+    /// predates it, or a test double, is served without it.
+    pub fn reports_upstream_waiting(bound: &Bound<'_, PyAny>) -> bool {
+        bound.hasattr("set_upstream_waiting").unwrap_or(false)
+    }
+
+    /// `ASREngine.set_upstream_waiting(n)`: requests the front-ends hold for
+    /// this engine and have not submitted (see [`crate::intake`]).
+    pub fn set_upstream_waiting_locked(
+        bound: &Bound<'_, PyAny>,
+        n: u32,
+    ) -> Result<(), PyEngineError> {
+        bound.call_method1("set_upstream_waiting", (n,))?;
+        Ok(())
+    }
+
     /// Drain `ASREngine.metrics_snapshot()` — the engine-scope metrics that
     /// only Python can see (batch widths, padding, stage host time, pool
     /// occupancy, device counters).

@@ -33,7 +33,7 @@ use axum::response::sse::Event as SseEvent;
 use axum::response::{IntoResponse, Json, Response, Sse};
 use bytes::Bytes;
 use oasr_asr::{AudioError, DecodeOptions, SourceEncoding};
-use oasr_engine_client::{EventStream, OfflineStreamHandle};
+use oasr_engine_client::{EventStream, IntakeGuard, OfflineStreamHandle};
 use oasr_wire::{DecodingParams, Event};
 use serde::Serialize;
 use serde_json::json;
@@ -581,6 +581,9 @@ async fn handle_audio(
                  /v1/realtime instead",
             );
         }
+        // Counted from here, before the body is read: a request uploading or
+        // decoding is work the engine is about to get and cannot see.
+        let intake = s.pool.accept();
 
         let mut form = match read_form(form).await {
             Ok(f) => f,
@@ -699,11 +702,13 @@ async fn handle_audio(
         let duration_s = (audio.len() / 4) as f32 / decoded.sample_rate.max(1) as f32;
 
         if form.stream {
-            return stream_transcription(s, audio, decoded.sample_rate, decoding, deadline).await;
+            return stream_transcription(s, intake, audio, decoded.sample_rate, decoding, deadline)
+                .await;
         }
 
         let final_ = match submit_offline_and_wait(
             &s,
+            intake,
             audio,
             decoded.sample_rate,
             0,
@@ -802,16 +807,18 @@ async fn handle_audio(
 /// only in how a *non*-streaming response is framed.
 async fn stream_transcription(
     s: AppState,
+    intake: IntakeGuard,
     audio: Bytes,
     sample_rate: u32,
     decoding: Option<DecodingParams>,
     deadline: Option<RequestDeadline>,
 ) -> Response {
-    let handle = match s
+    let submitted = s
         .pool
         .submit_offline_streaming(audio, sample_rate, 0, decoding)
-        .await
-    {
+        .await;
+    intake.submitted();
+    let handle = match submitted {
         Ok(h) => h,
         Err(e) => {
             warn!(%e, "openai stream submit rejected");

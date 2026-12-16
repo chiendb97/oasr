@@ -18,16 +18,36 @@ use oasr_wire::DecodingParams;
 
 use crate::client::EngineClient;
 use crate::handle::{OfflineHandle, OfflineStreamHandle, StreamingHandle};
+use crate::intake::{Intake, IntakeGuard};
 use crate::EngineClientError;
 
 /// Owned by `oasr-server`; shared across HTTP and gRPC stacks via `Arc<_>`.
 pub struct EnginePool {
     workers: Vec<Arc<EngineClient>>,
+    /// Offline requests the front-ends have accepted and not submitted yet.
+    intake: Arc<Intake>,
 }
 
 impl EnginePool {
     pub fn new(workers: Vec<Arc<EngineClient>>) -> Self {
-        Self { workers }
+        let intake = Intake::new();
+        for w in &workers {
+            w.attach_intake(Arc::clone(&intake), workers.len());
+        }
+        Self { workers, intake }
+    }
+
+    /// Count an offline request in from the moment its handler starts: while
+    /// its body uploads and its audio decodes, no engine can see it, and an
+    /// engine that thinks itself idle captures CUDA graphs in front of it.
+    /// Drop the guard once the request is submitted; see [`crate::intake`].
+    pub fn accept(&self) -> IntakeGuard {
+        self.intake.accept()
+    }
+
+    /// Offline requests accepted and not yet submitted.
+    pub fn intake(&self) -> u32 {
+        self.intake.accepted()
     }
 
     pub fn workers(&self) -> &[Arc<EngineClient>] {

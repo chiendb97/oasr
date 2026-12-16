@@ -336,13 +336,16 @@ prepare_offline                    prepare_streaming
 | `streaming_graph_pad_batch` | `None` (auto) | Pad a cohort up to the next ladder width through the padding lane ([§9.8](#9-performance-considerations)). Auto = on when the streaming cache has more than one rung (off for a trained fixed window). |
 | `streaming_graph_max_shapes` | `512` | Ceiling on `widths x cache rungs` pre-warmed at construction (~25 ms and a few MiB each), and on live captures. Past it the ladder is truncated to the low widths plus the cap, and the rest capture lazily. |
 | `use_offline_cuda_graphs` | `True` | Capture the **offline** encoder forward by `(B_bucket, T_bucket)` (`GraphedOfflineForward`). See [§9.7](#9-performance-considerations). |
-| `offline_graph_batch_buckets` | `None` | Batch widths to capture at. `None` takes `preferred_batch_size` when set, else powers of two up to `max_batch_size`. Set it *below* `max_batch_size` to exclude the widest batches, where capture is a small net loss. |
+| `offline_graph_batch_buckets` | `None` | Batch widths to capture at. `None` takes `preferred_batch_size` when set, else powers of two up to `max_batch_size` (`"startup"` capture: up to 32 at most). Set it *below* `max_batch_size` to exclude the widest batches, where capture is a small net loss. |
 | `offline_graph_frame_granularity` | `64` | Time-axis rounding, in feature frames. Overridden to `1` — exact, so no padding — for a fixed-window frontend. |
-| `offline_graph_max_frames` | `4096` | Refuse to capture past this padded width; longer requests run eager. |
+| `offline_graph_max_frames` | `4096` | Refuse to capture past this padded width; longer requests run eager. With `offline_graph_frame_buckets` set, the largest bucket is the limit instead. |
+| `offline_graph_frame_buckets` | `None` | Explicit time-axis buckets in feature frames (100 per second at a 10 ms hop), replacing the `offline_graph_frame_granularity` ladder: a batch pads up to the smallest bucket holding its longest row, on the graph and eager paths alike, and a longer one runs eager unpadded. Fewer buckets mean fewer graphs and more padded compute. Ignored, with a warning, by a fixed-window frontend. |
+| `offline_graph_capture` | `"lazy"` | When the offline forward is captured. `"lazy"` captures a shape the first time traffic brings it. `"startup"` captures the whole plan at construction (offline service mode) and never at run time. The plan is the batch buckets (powers of two to 32 unless set) × the frame buckets (`offline_graph_frame_buckets`, else the ladder to `offline_graph_prewarm_seconds` of audio). A batch pads up to the nearest captured shape; one wider or longer than any, or whose planned shape did not fit in memory, runs eager and is counted ([§9.7](#9-performance-considerations)). `oasr-server --service-mode offline` defaults to `"startup"`; in process the default stays `"lazy"`, where a one-file transcription would pay for the whole plan. |
 | `offline_graph_max_captures` | `512` | Live captures. Past this, a new shape evicts the least recently replayed capture (`offline_graph_evict`), or runs eager and is counted. At `64`, live traffic filled the cache with wide shapes within seconds and every lightly loaded batch afterwards ran eager: U2++ at 4 clients went from 323 to 1,106 req/s with 512 plus eviction. This caps the count only. Bytes are bounded separately: a capture is kept only if the device still has `1.5 ×` the largest forward measured so far free afterwards, and a shape refused for memory is asked again after 60 s ([§9.7](#9-performance-considerations)). |
 | `offline_graph_evict` | `True` | At the capture cap, evict the least recently replayed capture rather than leaving the new shape eager. |
+| `offline_graph_defer_when_backlogged` | `True` | While a full batch (`max_batch_size` requests) waits behind the forward being run — the queue, the rows selected but not yet collated, the batch read back behind it, and under `oasr-server` the requests still uploading or decoding in the front-end (`ASREngine.set_upstream_waiting`) — a shape with no capture yet runs eager instead of capturing, and captures when next seen without a backlog. Captured shapes keep replaying. On `oasr-server` from cold this was worth 1.29× at 256 closed-loop clients and 1.45× on a burst of 1000; the deferred shapes are captured later, under lighter load ([§9.7](#9-performance-considerations)). |
 | `offline_graph_capture_after` | `1` | Capture a shape on its N-th sighting; earlier sightings run eager. `2` keeps one-off shapes out of the cache, but measured worse on live traffic (U2++ at 4 clients 676 vs 1,106 req/s). |
-| `offline_graph_prewarm_batches` | `None` | Batch widths to pre-capture at construction, at every frame bucket up to `offline_graph_prewarm_seconds` (default 35 s), widest first. |
+| `offline_graph_prewarm_batches` | `None` | Lazy mode only: batch widths to pre-capture at construction, at every frame bucket up to `offline_graph_prewarm_seconds` (default 35 s); the rest still capture lazily. Refused with `offline_graph_capture="startup"`, which captures every width. `oasr-server` keeps the lazy mode for a config that sets it. |
 | `cuda_expandable_segments` | `True` | Set the caching allocator to expandable segments before the weights load, unless `PYTORCH_CUDA_ALLOC_CONF` already says. Measured peak reserved vs allocated fell from 30.4 to 20.5 GiB on Zipformer under mixed traffic, and capture refusals from 535 to 3. |
 | `torch_num_threads` | `None` | Intra-op CPU threads. `None` caps torch's default (one per core) at 8 unless `OMP_NUM_THREADS` is set: host-bound engines ran ~14× slower under host load with 64. |
 | `precompile_attention` | `True` | Compile, at construction, every CuTeDSL attention variant the tuning table can route the model's attention signatures to (and warm one decode for an incremental family), within `precompile_attention_budget_s` (120 s). A variant compiles in ~1.3 s on first use, which otherwise lands on a live request: Whisper-tiny's first request took 2.58 s instead of 17 ms. |
@@ -825,6 +828,99 @@ holds counts as waiting and can be aborted.
    off never replays them. The bound reads free VRAM at capture time. Memory an
    AR family's decoder-KV budget has promised but not yet allocated therefore
    looks free to it.
+
+   **Captures wait out a backlog** (`offline_graph_defer_when_backlogged`). A
+   capture holds the step it lands on for ~100 ms (20–218 ms by shape on U2++,
+   H100) against 1–27 ms for the forward it replaces, and every request waiting
+   behind that step waits too. Under a backlog the engine is throughput-bound,
+   where the host issue time a graph removes is the least of what limits it. A
+   cold `oasr-server` measured it: 256 closed-loop clients spent 10–45 % of
+   each 10 s window capturing (the default ladder has 448 keys per forward, so
+   new ones kept arriving for minutes), and a burst of 1000 requests most of its
+   span. So while `max_batch_size` requests wait behind the forward, a shape
+   with no capture yet runs eager and is counted under `fallback_deferred`; it
+   captures the next time it is seen without a backlog. Over two A/B pairs,
+   256 clients went from 16.4k/16.8k to 21.1k/21.9k RTFx (offline graphs off:
+   22.5k/22.9k) and the burst from 5.2k/5.5k to 6.9k/8.7k. The waiting count
+   includes the batch read back behind the forward. Without it, 256 clients
+   reached a full batch at only a third of the forwards, because the pipeline
+   holds the rest, and the rule changed nothing.
+
+   Under `oasr-server` the count also includes the requests the front-end has
+   accepted and not yet submitted, whose bodies are still uploading or whose
+   audio is still decoding (`ASREngine.set_upstream_waiting`;
+   [`serving.md`](serving.md) § The dispatcher). The engine cannot see them,
+   so without them the first request of a burst found an idle engine. Its
+   shape was captured while the rest of the burst queued behind the GIL. Each
+   of six measured 1000-request reps opened with a 35–100 ms capture, against
+   one in six with the count. The count still misses a burst whose first
+   requests arrive on connections already open while the rest are still
+   connecting, because the front-end counts a request only once its handler
+   runs. The first rep after a 32-request warm-up saw 31–69 at its first
+   forward and captured in three runs of four. The third rep of each run, by
+   which the burst's other shapes are warm, went from 13.8k/14.0k to
+   20.9k/20.3k RTFx (offline graphs off: 20.4k). The first two reps did not
+   move; eager is as slow there, and the first opens ~970 new connections. The burst as a whole gained 1.10× (1.19× and 1.02× over two A/B
+   pairs). 256 clients and the 1–128-client sweep were unchanged, and in the
+   sweep deferral engaged no more often (0–2 of ~30,000 forwards).
+
+   This moves captures rather than removing them. Under sustained backlog the
+   engine runs nearly eager: 14–20 graphs were live after 50 s at 256 clients,
+   against 118–133 without deferral. The lighter load that follows then
+   captures those shapes. Over one server's life (the burst, 256 clients, then
+   1–128 clients), 271–277 captures took 17–21 s against 284–286 and 23–25 s,
+   but the 1–128-client sweep paid 15–17 s of them against 8. At 16–64 clients
+   it ran 7–8 % slower, with a 2–3× p99. From a fresh server, below a full
+   batch in flight, the rule never engages (0–1 of ~23,000 forwards), and
+   throughput at 1–128 clients was within run-to-run spread.
+
+   **Or capture at start-up only** (`offline_graph_capture="startup"`). The
+   engine then captures the whole plan, every batch bucket times every frame
+   bucket, before it reports ready, and never captures again. A batch pads up
+   to the nearest captured shape. A batch wider than the widest bucket or
+   longer than the longest runs eager, and so does a planned shape that did
+   not fit in memory. Each is counted (`fallback_oversized`,
+   `fallback_budget`, `fallback_unplanned`). Nothing is left to defer, no
+   request waits on a capture, and the graph pool has its final size from the
+   first request. The widths are `offline_graph_batch_buckets`, by default
+   powers of two up to 32. The lengths are `offline_graph_frame_buckets`, by
+   default the 64-frame ladder up to `offline_graph_prewarm_seconds` (35 s)
+   of audio and never past `offline_graph_max_frames`. `oasr-server` runs
+   this mode by default in offline mode;
+   `--offline-graph-capture lazy` turns it off.
+
+   The plan captures the narrowest width first, and each width's longest
+   frame bucket first. When memory runs short, the widest batches, which gain
+   least from a graph, are the ones left eager. Each width's shorter shapes
+   still reuse the pool its longest one grew. An AR family's decoder-KV
+   budget is left free on top of the eager reserve, because that pool is
+   built later. Under sequence packing nothing is captured, since the packed
+   forward is not the one the cache serves.
+
+   Measured on U2++ / H100 under `oasr-server`, two start-up runs against one
+   lazy run, all three interleaved. The start-up plan was widths 1–32 by the
+   64-frame ladder to 35.2 s: 330 shapes, captured in 9.5 s, with a 14.6 GiB
+   pool. Against lazy capture:
+
+   * 64 clients: 15.3k/15.2k RTFx against 12.1k, p99 46 ms against 127 ms.
+   * 128 clients: 18.2k/17.3k against 16.4k.
+   * 4 clients: +4–6 %.
+   * 16 clients: p99 23 ms against 42 ms.
+   * A 1000-request burst: 14.6k/14.4k against 13.7k.
+   * 256 clients and 1–2 clients: equal.
+
+   The 1000 transcripts were identical in every run.
+
+   Width 64 is not worth capturing on this model. A batch of about 40 rows
+   padded to 64 costs 60 % more rows, so 64 clients fell to 13.4k, and the
+   pool doubles.
+
+   Fewer frame buckets are a trade. Nine buckets (`256,512,768,1024,1536,2048,
+   2560,3072,3520`, 54 shapes) took 2.1 s and a 2.8 GiB pool. They matched
+   the ladder at 1–16 clients but lost 5–7 % at 32–64, 9 % on the burst, and
+   13 % at 256 (19.0k against 22.0k). Padding to a bucket applies on the eager
+   path too. That is the likely reason the 256-client case lost most: nearly
+   all of its batches are wider than 32 and run eager.
 
    **Paraformer's decode is captured too** (`oasr/engine/nar_graph.py`). Behind
    the captured encoder, the CIF predictor and the 16-layer NAR decoder issued

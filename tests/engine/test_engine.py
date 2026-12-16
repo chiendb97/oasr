@@ -15,6 +15,7 @@ where five files used to assert it.
 
 from __future__ import annotations
 
+import gc
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -171,6 +172,84 @@ class TestOfflineTranscribe:
         for _ in range(2):
             engine.transcribe_offline(waveforms(wav_dir, 3))
         assert engine._scheduler._index == {}
+
+    def test_startup_capture_never_captures_under_traffic(
+        self, device, ckpt_dir: str, wav_dir: str
+    ):
+        """``offline_graph_capture="startup"`` captures its whole plan at
+        construction; requests replay it, pad up to it, or run eager -- and the
+        transcripts are the lazy cache's, which pads to the same buckets."""
+        from oasr.engine import ASREngine, EngineConfig
+
+        assets.require_wavs(6)  # before an engine is built
+        waves = waveforms(wav_dir, 6)
+        shapes = {
+            "offline_graph_batch_buckets": [1, 2, 4],
+            "offline_graph_frame_buckets": [512, 1024, 2048],
+        }
+
+        def build(mode):
+            return ASREngine(
+                EngineConfig(
+                    ckpt_dir=ckpt_dir,
+                    device=str(device),
+                    dtype=torch.float16,
+                    service_mode="offline",
+                    decoder_type="ctc_cuda",
+                    max_batch_size=8,
+                    offline_graph_capture=mode,
+                    **shapes,
+                )
+            )
+
+        engine = build("startup")
+        cache = engine._model_runner.offline_graphs
+        assert cache is not None and cache.capture_mode == "startup"
+        assert cache.planned == 9 and cache.captures == 9, cache.stats()
+        captured = cache.captures
+        hits = cache.hits
+
+        startup = [engine.transcribe_offline(w) for w in waves[:2]]
+        startup.append(engine.transcribe_offline(waves[2:5]))  # B=3 pads to 4
+        startup.append(engine.transcribe_offline(waves))  # B=6: wider than any bucket
+
+        assert cache.captures == captured, "a startup-mode cache captured under traffic"
+        assert cache.hits > hits
+        assert cache.fallback_unplanned == 0
+        assert cache.fallback_oversized >= 1
+        del engine, cache
+        gc.collect()
+
+        lazy = build("lazy")
+        expected = [lazy.transcribe_offline(w) for w in waves[:2]]
+        expected.append(lazy.transcribe_offline(waves[2:5]))
+        expected.append(lazy.transcribe_offline(waves))
+        assert startup == expected
+
+    def test_startup_capture_skips_a_plan_sequence_packing_would_never_replay(
+        self, device, ckpt_dir: str
+    ):
+        """Packing runs ``forward_offline_packed``, which no offline graph serves,
+        so capturing the plan would only fill a pool nothing replays."""
+        from oasr.engine import ASREngine, EngineConfig
+
+        engine = ASREngine(
+            EngineConfig(
+                ckpt_dir=ckpt_dir,
+                device=str(device),
+                dtype=torch.float16,
+                service_mode="offline",
+                decoder_type="ctc_cuda",
+                max_batch_size=8,
+                enable_sequence_packing=True,
+                offline_graph_capture="startup",
+                offline_graph_batch_buckets=[1, 2],
+                offline_graph_frame_buckets=[512],
+            )
+        )
+        cache = engine._model_runner.offline_graphs
+        assert cache is not None
+        assert cache.planned == 0 and cache.captures == 0, cache.stats()
 
     def test_audio_in_a_pinned_buffer_transcribes_identically(
         self, device, ckpt_dir: str, wav_dir: str

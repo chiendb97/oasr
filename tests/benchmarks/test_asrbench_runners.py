@@ -164,6 +164,24 @@ def test_a_duration_bound_open_loop_point_measures_after_its_warm_up(data_root, 
     assert max(x["t_sched"] for x in warm) < min(x["t_sched"] for x in meas)
 
 
+def test_a_duration_bound_closed_loop_point_measures_after_its_warm_up(data_root, tmp_path):
+    """The closed loop had the same flaw: a request warm-up longer than the
+    duration ate the whole window.  One user at ~50 req/s cannot finish 30
+    warm-up requests in 0.25 s; it now warms for at most 0.25 s, then measures
+    a full 0.25 s."""
+    out = measure(
+        data_root, tmp_path, "load",
+        {"mode": "closed", "concurrency": [1], "duration_s": 0.25, "warmup_requests": 30},
+        SHORT, options={"base_ms": 20, "ms_per_audio_s": 0},
+    )  # fmt: skip
+    ((result, rows),) = out
+    meas = sorted((x for x in rows if x["phase"] == "measure"), key=lambda x: x["seq"])
+    warm = [x for x in rows if x["phase"] == "warmup"]
+    assert result.status == "ok" and warm and len(meas) >= 5
+    assert max(x["seq"] for x in warm) < meas[0]["seq"]
+    assert 0.2 <= meas[-1]["t_sched"] - meas[0]["t_sched"] < 0.25
+
+
 def test_a_point_whose_every_request_failed_is_a_failed_point(data_root, tmp_path):
     """It reported ``ok``: the 512-session streaming point had 100 % errors,
     status ``ok`` and exit code 0."""

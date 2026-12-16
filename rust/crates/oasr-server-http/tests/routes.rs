@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
+use futures::StreamExt; // `chain`
 use oasr_asr::DecodePool;
 use oasr_engine_client::EnginePool;
 use oasr_server_http::{build_router, RouterLimits, ServerState, ServiceMode};
@@ -718,4 +719,95 @@ async fn cors_headers_appear_only_when_configured() {
             .and_then(|v| v.to_str().ok()),
         Some("*")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Intake: what the engine is told is on its way
+// ---------------------------------------------------------------------------
+
+/// A request whose body arrives as `head`, then — once released — `tail`.
+fn trickled(
+    path: &str,
+    content_type: &str,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+) -> (Request<Body>, tokio::sync::oneshot::Sender<()>) {
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let chunks = futures::stream::once(async move { Ok::<_, std::io::Error>(head) }).chain(
+        futures::stream::once(async move {
+            let _ = released.await;
+            Ok::<_, std::io::Error>(tail)
+        }),
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from_stream(chunks))
+        .expect("build request");
+    (req, release)
+}
+
+async fn intake_reaches(pool: &EnginePool, want: u32) {
+    for _ in 0..200 {
+        if pool.intake() == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("intake stayed at {}, expected {want}", pool.intake());
+}
+
+/// The engine cannot see a request while its body uploads, so the front-end
+/// counts it from the moment the handler starts until it is submitted -- and
+/// counts it out on the way to the engine's refusal as well.
+#[tokio::test]
+async fn an_upload_counts_as_intake_until_it_is_submitted() {
+    let st = state(ServiceMode::Offline, &[]);
+    let pool = Arc::clone(&st.pool);
+    let app = build_router(st, RouterLimits::default());
+
+    let body = multipart(&[], Some(("speech.wav", "audio/wav", &wav(16_000))));
+    let (head, tail) = body.split_at(body.len() / 2);
+    let (req, release) = trickled(
+        "/v1/audio/transcriptions",
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+        head.to_vec(),
+        tail.to_vec(),
+    );
+    let upload = tokio::spawn(send(app.clone(), req));
+    intake_reaches(&pool, 1).await;
+
+    let (raw_req, raw_release) = trickled(
+        "/v1/speech:recognize?encoding=LINEAR16&sample_rate=16000",
+        "application/octet-stream",
+        vec![0u8; 3200],
+        vec![0u8; 3200],
+    );
+    let raw = tokio::spawn(send(app, raw_req));
+    intake_reaches(&pool, 2).await;
+
+    release.send(()).unwrap();
+    raw_release.send(()).unwrap();
+    // Decoded, then refused by the pool, which has no workers here.
+    let (status, body) = upload.await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, body) = raw.await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(pool.intake(), 0, "a submitted request still counted");
+}
+
+/// Refused before the submit, for a bad form: counted out on that path too.
+#[tokio::test]
+async fn a_request_refused_before_its_submit_leaves_no_intake() {
+    let st = state(ServiceMode::Offline, &[]);
+    let pool = Arc::clone(&st.pool);
+    let app = build_router(st, RouterLimits::default());
+    let (status, _) = send(
+        app,
+        upload("/v1/audio/transcriptions", &[("model", "whisper-1")], None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(pool.intake(), 0);
 }

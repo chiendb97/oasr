@@ -863,6 +863,21 @@ and the default-off `--use-ctc-cuda-graphs` / `--use-feature-cuda-graphs`
 (**keep them off** — both measured to regress; `.artifacts/engine_perf.md` §1).
 `oasr-server --help` lists them all.
 
+**Offline CUDA-graph shapes.** In offline mode the server captures the offline
+encoder's graphs before it reports ready, and never while it serves
+(`--offline-graph-capture startup`, the default there). The shapes are
+`--offline-graph-batch-sizes` (default powers of two up to 32, or
+`--max-batch-size` if smaller) times the lengths: `--offline-graph-frame-buckets`
+(feature frames, 100 per second at a 10 ms hop), or by default every 64 frames
+up to 35 s of audio (`offline_graph_prewarm_seconds` in `--engine-config`, and
+never past `--offline-graph-max-frames`). A batch pads up
+to the nearest captured shape; one wider or longer than any runs eager. On U2++
+that is 330 graphs, about 10 s of start-up and a 14.6 GiB graph pool. With
+nothing left to capture under load, the backlog deferral and the front-end's
+intake count have nothing to do for this cache. `--offline-graph-capture lazy`
+captures each shape the first time traffic brings it instead. See
+[`engine.md`](engine.md) §9.7 for what each costs.
+
 **Audio hand-off.** At admission the dispatcher asks the engine for a
 **page-locked** buffer (`ASREngine.new_audio_buffer`) and copies the decoded
 waveform into it, so the waveform is copied once rather than twice: the engine
@@ -985,6 +1000,22 @@ coalescing once that many have drained.
 `CreateStreaming → FeedChunk` ordering — and a `Cancel` or `FeedChunk` in hand,
 or landing mid-window, **ends** the wait, since the window used to tax the two
 most latency-sensitive commands for its full duration.
+
+**Requests still in the front-end.** An offline request spends time in the
+front-end before it reaches the engine: its body uploads, it waits for a decode
+slot or an in-flight permit, and its audio decodes. Meanwhile the engine cannot
+see it. Each offline handler (`/v1/audio/transcriptions`,
+`/v1/audio/translations`, `/v1/speech:recognize`, gRPC `Recognize`) counts its
+request in when it starts, with `EnginePool::accept`, and out once the request
+has been submitted or refused. Before each tick, the dispatcher passes its
+worker's share of that count (the count over the workers, rounded up) to
+`ASREngine.set_upstream_waiting` whenever it changes. The offline executor adds
+it to the requests waiting behind a forward when it decides whether to defer a
+CUDA-graph capture
+([`docs/engine.md`](engine.md) § `offline_graph_defer_when_backlogged`). Without
+it, the first request of a burst reached an idle engine alone and its shape was
+captured, holding the GIL that the rest of the burst needed for its own
+admission.
 
 **Tick pacing has two waits**, both a bounded `recv` (an arriving command wakes
 them in microseconds) rather than a sleep:

@@ -220,6 +220,11 @@ class TestOfflineGraphValidation:
             {"offline_graph_capture_after": 0},
             {"offline_graph_batch_buckets": [0]},
             {"offline_graph_batch_buckets": [1, 999]},
+            {"offline_graph_capture": "eager"},
+            {"offline_graph_frame_buckets": []},
+            {"offline_graph_frame_buckets": [0, 100]},
+            # The partial pre-warm is lazy mode's; startup captures every bucket.
+            {"offline_graph_capture": "startup", "offline_graph_prewarm_batches": [1]},
         ],
     )
     def test_rejects_incoherent_knobs(self, kw):
@@ -234,6 +239,18 @@ class TestOfflineGraphValidation:
         cfg = EngineConfig(ckpt_dir="/nonexistent")
         assert cfg.offline_graph_frame_granularity == DEFAULT_FRAME_GRANULARITY
         assert cfg.use_offline_cuda_graphs is True
+        assert cfg.offline_graph_capture == "lazy"
+        assert cfg.offline_graph_frame_buckets is None
+
+    def test_frame_buckets_are_sorted_and_deduplicated(self):
+        from oasr.engine.config import EngineConfig
+
+        cfg = EngineConfig(
+            ckpt_dir="/nonexistent",
+            offline_graph_capture="startup",
+            offline_graph_frame_buckets=[3500, 500, 1000, 500],
+        )
+        assert cfg.offline_graph_frame_buckets == [500, 1000, 3500]
 
 
 # --------------------------------------------------------------------------

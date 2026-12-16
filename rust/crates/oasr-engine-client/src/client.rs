@@ -27,6 +27,7 @@ use crate::dispatcher::{
     spawn as spawn_dispatcher, CmdEnvelope, DispatcherConfig, DispatcherShared,
 };
 use crate::handle::{OfflineHandle, OfflineStreamHandle, StreamingHandle};
+use crate::intake::{Intake, IntakeShare};
 use crate::pyengine::PyEngine;
 use crate::router::RouterActor;
 use crate::EngineClientError;
@@ -181,6 +182,20 @@ impl EngineClient {
             .load
             .load(Ordering::Relaxed)
             .saturating_add(self.shared.submitted.load(Ordering::Relaxed))
+    }
+
+    /// Report `intake`, the requests the pool's front-ends hold and have not
+    /// submitted, to this worker's engine, as its share among `workers`.
+    /// Takes effect once: a worker belongs to one pool.
+    pub(crate) fn attach_intake(&self, intake: Arc<Intake>, workers: usize) {
+        if self
+            .shared
+            .intake
+            .set(IntakeShare::new(intake, workers))
+            .is_err()
+        {
+            warn!(label = %self.cfg.label, "worker already reports another pool's intake");
+        }
     }
 
     pub fn model_info(&self) -> Option<oasr_wire::ModelInfo> {

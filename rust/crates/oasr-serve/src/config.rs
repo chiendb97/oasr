@@ -281,6 +281,32 @@ pub struct Cli {
     /// deployments where the launch saving beats the per-replay copy.
     #[arg(long)]
     pub use_feature_cuda_graphs: Option<bool>,
+    /// Offline: when the encoder forward is captured into CUDA graphs.
+    /// `startup` (the server's default in offline mode) captures the whole plan
+    /// -- the batch sizes times the frame buckets below, by default powers of two
+    /// to 32 and lengths to 35 s -- before serving and never while serving: a
+    /// batch pads up to the nearest captured shape, or runs eager when none
+    /// holds it.  `lazy` captures a shape the first time traffic brings it.
+    #[arg(long, value_parser = ["lazy", "startup"])]
+    pub offline_graph_capture: Option<String>,
+    /// Offline graph batch widths (comma-separated, e.g. `1,2,4,8,16,32`).  A
+    /// batch pads up to the next one; a wider batch runs eager.  Engine
+    /// default: `--preferred-batch-sizes`, else powers of two up to
+    /// max_batch_size (and at most 32 under `startup` capture).
+    #[arg(long, value_delimiter = ',', num_args = 1..)]
+    pub offline_graph_batch_sizes: Option<Vec<u32>>,
+    /// Offline graph lengths in feature frames, 100 per second at the usual
+    /// 10 ms hop (comma-separated, e.g. `500,1000,2000,3500`).  A batch pads up
+    /// to the smallest that holds its longest row; a longer one runs eager.
+    /// Engine default: every 64 frames, up to `--offline-graph-max-frames`
+    /// (lazy) or 35 s of audio (startup).
+    #[arg(long, value_delimiter = ',', num_args = 1..)]
+    pub offline_graph_frame_buckets: Option<Vec<u32>>,
+    /// Longest offline graph, in feature frames, for the default 64-frame
+    /// ladder of lengths (engine default 4096; the startup plan also stops at
+    /// 35 s of audio).
+    #[arg(long)]
+    pub offline_graph_max_frames: Option<u32>,
     /// Streaming interim-partial cadence: ``1`` (engine default) emits a partial
     /// every step (one batched D2H read-back), ``N>1`` every N-th step, ``<=0``
     /// disables interim partials (final transcript only) for throughput.
@@ -821,6 +847,37 @@ impl Cli {
             obj.entry("use_feature_cuda_graphs")
                 .or_insert(Value::Bool(b));
         }
+        // Offline serving captures its graphs before it reports ready, so no
+        // request waits on a capture; an in-process engine keeps capturing
+        // lazily, where a one-file transcription would pay for the whole plan.
+        // A config that asks for the lazy mode's pre-warm keeps the lazy mode.
+        let offline = obj.get("service_mode").and_then(Value::as_str) == Some("offline");
+        let lazy_prewarm = obj
+            .get("offline_graph_prewarm_batches")
+            .is_some_and(|v| !v.is_null());
+        let capture = match &self.offline_graph_capture {
+            Some(mode) => Some(mode.clone()),
+            None if offline && !lazy_prewarm => Some("startup".to_string()),
+            None => None,
+        };
+        if let Some(mode) = capture {
+            obj.entry("offline_graph_capture")
+                .or_insert(Value::String(mode));
+        }
+        if let Some(sizes) = &self.offline_graph_batch_sizes {
+            let arr: Vec<Value> = sizes.iter().map(|&v| Value::Number(v.into())).collect();
+            obj.entry("offline_graph_batch_buckets")
+                .or_insert(Value::Array(arr));
+        }
+        if let Some(frames) = &self.offline_graph_frame_buckets {
+            let arr: Vec<Value> = frames.iter().map(|&v| Value::Number(v.into())).collect();
+            obj.entry("offline_graph_frame_buckets")
+                .or_insert(Value::Array(arr));
+        }
+        if let Some(v) = self.offline_graph_max_frames {
+            obj.entry("offline_graph_max_frames")
+                .or_insert(Value::Number(v.into()));
+        }
         if let Some(v) = self.partial_decode_interval {
             obj.entry("partial_decode_interval")
                 .or_insert(Value::Number(v.into()));
@@ -981,6 +1038,100 @@ mod tests {
             .expect("quantization object");
         assert!(quant.get("scheme").is_none(), "{quant}");
         assert_eq!(quant["kv_cache"], "fp8_e4m3");
+    }
+
+    /// The offline graph shape flags land under the engine's own field names,
+    /// and none of them is sent when not given, so the engine keeps its
+    /// defaults (lazy capture, its own buckets).
+    #[test]
+    fn offline_graph_flags_become_engine_fields() {
+        let json = cli(&[
+            "--offline-graph-capture",
+            "startup",
+            "--offline-graph-batch-sizes",
+            "1,2,4,8,16,32",
+            "--offline-graph-frame-buckets",
+            "500,1000,2000,3500",
+            "--offline-graph-max-frames",
+            "3500",
+        ])
+        .build_engine_config_json()
+        .expect("build");
+        let value: Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(value["offline_graph_capture"], "startup");
+        assert_eq!(
+            value["offline_graph_batch_buckets"],
+            serde_json::json!([1, 2, 4, 8, 16, 32])
+        );
+        assert_eq!(
+            value["offline_graph_frame_buckets"],
+            serde_json::json!([500, 1000, 2000, 3500])
+        );
+        assert_eq!(value["offline_graph_max_frames"], 3500);
+
+        let none: Value =
+            serde_json::from_str(&cli(&[]).build_engine_config_json().expect("build"))
+                .expect("json");
+        for key in [
+            "offline_graph_batch_buckets",
+            "offline_graph_frame_buckets",
+            "offline_graph_max_frames",
+        ] {
+            assert!(none.get(key).is_none(), "{key} sent without its flag");
+        }
+    }
+
+    /// Offline serving captures at start-up unless told otherwise; streaming
+    /// sends no capture mode, and an `--engine-config` value wins over both.
+    #[test]
+    fn offline_serving_defaults_to_startup_capture() {
+        let mode = |argv: &[&str]| -> Option<String> {
+            let json = cli(argv).build_engine_config_json().expect("build");
+            let value: Value = serde_json::from_str(&json).expect("json");
+            value["offline_graph_capture"].as_str().map(str::to_string)
+        };
+        assert_eq!(
+            mode(&["--service-mode", "offline"]).as_deref(),
+            Some("startup")
+        );
+        assert_eq!(
+            mode(&[
+                "--service-mode",
+                "offline",
+                "--offline-graph-capture",
+                "lazy"
+            ])
+            .as_deref(),
+            Some("lazy")
+        );
+        assert_eq!(mode(&["--service-mode", "streaming"]), None);
+
+        let dir = std::env::temp_dir().join(format!("oasr-cfg-capture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("engine.json");
+        std::fs::write(&path, r#"{"offline_graph_capture": "lazy"}"#).expect("write");
+        let from_file = mode(&[
+            "--service-mode",
+            "offline",
+            "--engine-config",
+            path.to_str().expect("utf-8 path"),
+        ]);
+        std::fs::write(&path, r#"{"offline_graph_prewarm_batches": [1, 2]}"#).expect("write");
+        let with_prewarm = mode(&[
+            "--service-mode",
+            "offline",
+            "--engine-config",
+            path.to_str().expect("utf-8 path"),
+        ]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(from_file.as_deref(), Some("lazy"));
+        assert_eq!(with_prewarm, None, "a lazy pre-warm keeps the lazy mode");
+    }
+
+    /// A capture mode the engine does not know is refused by the parser.
+    #[test]
+    fn an_unknown_offline_graph_capture_mode_is_refused() {
+        assert!(Cli::try_parse_from(["oasr-server", "--offline-graph-capture", "eager"]).is_err());
     }
 
     /// No quantization flags must serialize no `quantization` key at all — not

@@ -12,7 +12,9 @@ plug in without touching the runner or the executors.
 
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+import contextlib
+import logging
+from typing import Callable, ContextManager, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -20,9 +22,17 @@ from oasr.cache import BlockPool, CacheConfig, StreamContext
 from oasr.models.base import BaseAsrModel
 
 from .config import EngineConfig
-from .offline_graph import ENCODE, FUSED, GraphedOfflineForward, resolve_batch_buckets
+from .offline_graph import (
+    ENCODE,
+    FUSED,
+    STARTUP_WIDEST_BUCKET,
+    GraphedOfflineForward,
+    resolve_batch_buckets,
+)
 from .request import Request
 from .streaming_backend import StreamingEncoderBackend, build_streaming_backend
+
+logger = logging.getLogger(__name__)
 
 
 class ModelRunner:
@@ -100,14 +110,28 @@ class ModelRunner:
                 fcfg = getattr(config, "feature_config", None)
                 fixed = getattr(fcfg, "fixed_window_frames", None) if fcfg else None
                 granularity = 1 if fixed else config.offline_graph_frame_granularity
+                frame_buckets = getattr(config, "offline_graph_frame_buckets", None)
+                if fixed and frame_buckets:
+                    logger.warning(
+                        "offline_graph_frame_buckets %s ignored: the %d-frame fixed-window "
+                        "frontend's encoder takes exactly that width, so it is the one bucket",
+                        frame_buckets,
+                        int(fixed),
+                    )
+                    frame_buckets = None
+                mode = getattr(config, "offline_graph_capture", "lazy")
                 self._offline_graphs = GraphedOfflineForward(
                     device=device,
-                    batch_buckets=resolve_batch_buckets(config),
+                    batch_buckets=resolve_batch_buckets(
+                        config, widest=STARTUP_WIDEST_BUCKET if mode == "startup" else None
+                    ),
                     frame_granularity=granularity,
                     max_frames=max(config.offline_graph_max_frames, int(fixed) if fixed else 0),
                     max_captures=config.offline_graph_max_captures,
                     capture_after=config.offline_graph_capture_after,
                     evict_lru=config.offline_graph_evict,
+                    frame_buckets=frame_buckets,
+                    capture_mode=mode,
                 )
 
     # ------------------------------------------------------------------
@@ -123,6 +147,15 @@ class ModelRunner:
     def offline_graphs(self) -> Optional[GraphedOfflineForward]:
         """The offline forward graph cache, or ``None`` when capture is off."""
         return self._offline_graphs
+
+    def deferring_offline_captures(self, defer: bool) -> ContextManager[None]:
+        """Run shapes with no offline capture yet eagerly within, when ``defer``.
+
+        See :meth:`GraphedOfflineForward.deferring`.  A no-op without the cache.
+        """
+        if self._offline_graphs is None:
+            return contextlib.nullcontext()
+        return self._offline_graphs.deferring(defer)
 
     def recover_capture_state(self) -> None:
         """Undo an aborted capture's process-global damage across every cache."""
@@ -255,35 +288,37 @@ class ModelRunner:
 
     def prewarm_offline_graphs(
         self,
-        batch_sizes: Sequence[int],
-        max_frames: int,
+        batch_sizes: Optional[Sequence[int]],
+        max_frames: Optional[int],
         feat_dim: int,
         dtype: torch.dtype,
         encoder_only: bool,
+        keep_free_bytes: int = 0,
     ) -> int:
         """Capture ``batch_sizes`` x every frame bucket up to ``max_frames`` ahead of traffic.
 
-        Longest first, so each capture can reuse what the wider one before it
-        left in the shared pool.  Returns the number of shapes captured.  A
-        fixed-window frontend has one frame width, so only that is captured.
+        ``None`` for either means all of the cache's buckets: the whole plan, as
+        startup capture takes it.  Captured in :meth:`GraphedOfflineForward.plan`
+        order.  A fixed-window frontend has one frame width, so only that is
+        captured.  Returns the number of shapes captured.
         """
         cache = self._offline_graphs
         if cache is None or not cache.enabled:
             return 0
         fixed = getattr(getattr(self._config, "feature_config", None), "fixed_window_frames", None)
-        if fixed:
-            widths = [int(fixed)]
-        else:
-            top = cache.frame_bucket(int(max_frames))
-            step = cache.frame_bucket(1)
-            widths = list(range(top, 0, -step))
-        shapes = [(int(b), t) for t in widths for b in sorted(set(batch_sizes), reverse=True)]
+        shapes = cache.plan(
+            batch_sizes,
+            up_to=max_frames,
+            lengths=[int(fixed)] if fixed else None,
+        )
         name, fn = (
             (ENCODE, self._model.encode_offline)
             if encoder_only
             else (FUSED, self._model.forward_offline)
         )
-        return cache.prewarm(name, fn, int(feat_dim), dtype, shapes)
+        return cache.prewarm(
+            name, fn, int(feat_dim), dtype, shapes, keep_free_bytes=int(keep_free_bytes)
+        )
 
     def encoder_conditioning(
         self, requests: Sequence[Request], device: torch.device
