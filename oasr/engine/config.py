@@ -450,13 +450,38 @@ class EngineConfig:
     # When the cache is full, release the least recently replayed capture rather
     # than refusing new shapes for the life of the process.
     offline_graph_evict: bool = True
-    # Capture these batch widths at every frame bucket up to
+    # While a full batch (``max_batch_size`` requests) waits behind the one being
+    # run, a shape with no capture yet runs eager instead of capturing (~100 ms
+    # held on every waiting request), and captures when next seen without a
+    # backlog.  See oasr/engine/offline_graph.py, "Not while a backlog waits".
+    offline_graph_defer_when_backlogged: bool = True
+    # Lazy mode only: capture these batch widths at every frame bucket up to
     # ``offline_graph_prewarm_seconds`` of audio at construction, so no live
-    # request pays a capture (~30-40 ms on its batch).  ``None`` (default)
-    # captures lazily.  Costs start-up time and graph-pool memory: roughly 55
-    # frame buckets per width for 35 s at 10 ms frames.
+    # request pays a capture (~30-40 ms on its batch); the rest still capture
+    # lazily.  ``None`` (default) captures everything lazily.  Costs start-up
+    # time and graph-pool memory: roughly 55 frame buckets per width for 35 s
+    # at 10 ms frames.
     offline_graph_prewarm_batches: Optional[List[int]] = None
+    # Seconds of audio a start-up capture covers: the lazy pre-warm above, and
+    # the ``"startup"`` plan's frame ladder (explicit ``offline_graph_frame_buckets``
+    # are captured as given).  A longer batch runs eager.
     offline_graph_prewarm_seconds: float = 35.0
+    # When the offline forward is captured.  ``"lazy"`` (default): a shape the
+    # first time traffic brings it.  ``"startup"`` (``oasr-server``'s default in
+    # offline mode): every shape of the plan -- the batch buckets, powers of two
+    # to 32 unless configured, x the frame buckets to
+    # ``offline_graph_prewarm_seconds`` -- at construction, and never at run time.  A batch pads up to the nearest captured shape; one
+    # wider than the widest bucket or longer than the longest runs eager, and so
+    # does a planned shape memory could not hold, each counted.  The graph pool
+    # is then fixed from the first request.  See oasr/engine/offline_graph.py.
+    offline_graph_capture: str = "lazy"
+    # Explicit time-axis buckets, in feature frames (100 per second at the usual
+    # 10 ms hop), replacing the ``offline_graph_frame_granularity`` ladder up to
+    # ``offline_graph_max_frames``: a batch pads up to the smallest bucket that
+    # holds its longest row, and one longer than the largest runs eager
+    # unpadded.  Fewer buckets mean fewer captures and more padded compute.
+    # Ignored by a fixed-window frontend, whose encoder takes one width.
+    offline_graph_frame_buckets: Optional[List[int]] = None
 
     # Feature extraction
     feature_config: Optional[FeatureConfig] = None
@@ -716,6 +741,25 @@ class EngineConfig:
                     f"offline_graph_prewarm_batches values must be in [1, max_batch_size="
                     f"{self.max_batch_size}], got {bad}"
                 )
+        if self.offline_graph_capture not in ("lazy", "startup"):
+            raise ValueError(
+                f"offline_graph_capture must be 'lazy' or 'startup', got "
+                f"{self.offline_graph_capture!r}"
+            )
+        if self.offline_graph_capture == "startup" and self.offline_graph_prewarm_batches:
+            raise ValueError(
+                "offline_graph_prewarm_batches is a partial pre-warm for lazy capture; "
+                "offline_graph_capture='startup' captures every batch bucket "
+                "(offline_graph_batch_buckets) at every frame bucket instead"
+            )
+        if self.offline_graph_frame_buckets is not None:
+            frames = sorted({int(v) for v in self.offline_graph_frame_buckets})
+            if not frames or frames[0] < 1:
+                raise ValueError(
+                    f"offline_graph_frame_buckets must be a non-empty list of frame counts "
+                    f">= 1, got {self.offline_graph_frame_buckets!r}"
+                )
+            self.offline_graph_frame_buckets = frames
         if self.offline_graph_capture_after < 1:
             raise ValueError(
                 f"offline_graph_capture_after must be >= 1, got "

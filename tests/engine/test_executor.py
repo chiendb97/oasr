@@ -21,6 +21,7 @@ Pure CPU, no checkpoints — every engine component is a small fake.
   written against a tested contract (two hooks) rather than by copying a sibling.
 """
 
+import contextlib
 import time
 from collections import deque
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from typing import Dict, List
 import pytest
 import torch
 
+from oasr.engine import ASREngine
 from oasr.engine.decode.base import DecodeStrategy
 from oasr.engine.executor.offline import _MAX_SKIPPED_ADMITS, OfflineExecutor
 from oasr.engine.executor.streaming import StreamingExecutor
@@ -1963,3 +1965,154 @@ class TestOfflinePrefetchOrdering:
         for pos, orig in enumerate(order):  # the pre-pipeline restore, verbatim
             expected[orig] = outs[pos]
         assert restored == expected
+
+
+class _DeferRecorder(LogProbRunner):
+    """Records each capture-deferral decision the executor hands its runner."""
+
+    def __init__(self) -> None:
+        self.deferred: list[bool] = []
+        self.inside = False
+        self.forwards_inside: list[bool] = []
+
+    @contextlib.contextmanager
+    def _scope(self):
+        self.inside = True
+        try:
+            yield
+        finally:
+            self.inside = False
+
+    def deferring_offline_captures(self, defer):
+        self.deferred.append(bool(defer))
+        return self._scope()
+
+    def forward_offline(self, features, lengths):
+        self.forwards_inside.append(self.inside)
+        return super().forward_offline(features, lengths)
+
+
+class _OneShotOutput(FakeOutputProcessor):
+    def decode_offline(self, enc_out, enc_lengths, requests=None):
+        return self.strategy.decode_offline(enc_out, enc_lengths)
+
+
+class _CappedScheduler(FakeScheduler):
+    """Hands out at most ``cap`` requests a tick, as the real batch cap does."""
+
+    def __init__(self, cap):
+        super().__init__()
+        self.cap = cap
+
+    def schedule_offline(self, limit=None):
+        return super().schedule_offline(self.cap if limit is None else min(limit, self.cap))
+
+
+class TestOfflineCaptureDeferral:
+    """A new offline-graph capture waits while a full batch is queued behind the forward.
+
+    A capture holds the step ~100 ms, and every waiting request with it; see
+    ``oasr/engine/offline_graph.py``, "Not while a backlog waits".
+    """
+
+    @staticmethod
+    def _bare(*, waiting, queued, behind=0, upstream=0, enabled=True):
+        ex = OfflineExecutor.__new__(OfflineExecutor)
+        ex._scheduler = SimpleNamespace(num_waiting_offline=waiting)
+        ex._queued = deque(([None] * n, None) for n in queued)
+        ex._rows_behind = behind
+        ex.upstream_waiting = upstream
+        ex._max_batch_size = 4
+        ex._defer_captures = enabled
+        ex._mr = _DeferRecorder()
+        return ex
+
+    @pytest.mark.parametrize(
+        "waiting, queued, behind, upstream, backlogged",
+        [
+            (4, [], 0, 0, True),
+            (3, [], 0, 0, False),
+            (1, [2, 1], 0, 0, True),
+            (0, [3], 0, 0, False),
+            (1, [], 3, 0, True),
+            (0, [], 3, 0, False),
+            (0, [], 0, 4, True),
+            (1, [], 0, 3, True),
+            (0, [], 0, 3, False),
+        ],
+    )
+    def test_a_full_batch_waiting_defers(self, waiting, queued, behind, upstream, backlogged):
+        """The queue, the rows selected but not collated yet, the batch read back
+        behind the forward, and the requests a front-end has not submitted yet
+        all wait on it."""
+        ex = self._bare(waiting=waiting, queued=queued, behind=behind, upstream=upstream)
+        with ex._capture_deferral():
+            pass
+        assert ex._mr.deferred == [backlogged]
+
+    def test_the_engine_hands_the_front_ends_count_to_its_executor(self):
+        """What the serving dispatcher calls before a tick; clamped at zero."""
+        engine = ASREngine.__new__(ASREngine)
+        engine._executor = self._bare(waiting=0, queued=[])
+        engine.set_upstream_waiting(7)
+        assert engine._executor.upstream_waiting == 7
+        engine.set_upstream_waiting(-3)
+        assert engine._executor.upstream_waiting == 0
+
+    def test_an_executor_nobody_told_counts_none(self):
+        """In-process there is no front-end, and nothing sets the count."""
+        ex = OfflineExecutor.__new__(OfflineExecutor)
+        assert ex.upstream_waiting == 0
+
+    def test_switched_off_it_never_defers(self):
+        ex = self._bare(waiting=100, queued=[], enabled=False)
+        with ex._capture_deferral():
+            pass
+        assert ex._mr.deferred == []
+
+    def test_a_runner_without_a_graph_cache_is_left_alone(self):
+        ex = self._bare(waiting=100, queued=[])
+        ex._mr = LogProbRunner()
+        with ex._capture_deferral():
+            pass
+
+    def test_the_forward_runs_inside_the_decision(self):
+        rec = _DeferRecorder()
+        strat = OneShotStrategy(
+            SimpleNamespace(max_new_tokens=8), _fake_detok(lambda ids: ""), _stub_ctc_model()
+        )
+        ex = OfflineExecutor(
+            scheduler=_CappedScheduler(2),
+            input_processor=FakeInputProcessor(),
+            model_runner=rec,
+            output_processor=_OneShotOutput(strat),
+            device=torch.device("cpu"),
+            max_batch_size=2,
+        )
+        for i in range(5):
+            _admit(ex, f"r{i}")
+        done = []
+        for _ in range(3):
+            done += [o.request_id for o in ex.step()]
+        assert sorted(done) == [f"r{i}" for i in range(5)]
+        # 3 wait behind the first pair, 1 behind the second, none behind the last.
+        assert rec.deferred == [True, False, False]
+        assert rec.forwards_inside == [True, True, True]
+
+    def test_the_batch_read_back_behind_the_forward_counts(self):
+        """The pipeline takes the in-flight batch off ``_inflight`` before the
+        forward is issued, but its read-back still waits on that forward."""
+        order = _OrderRecorder()
+        batches = [[_request("a1"), _request("a2"), _request("a3")], [_request("b1")], []]
+        ex = _overlap_executor(order, batches)
+        ex._max_batch_size = 3
+        ex._defer_captures = True
+        seen: list = []
+        ex._mr.deferring_offline_captures = lambda defer: (
+            seen.append((defer, ex._rows_behind)) or contextlib.nullcontext()
+        )
+
+        ex.step()  # a forwarded with nothing behind; b staged
+        ex.step()  # b forwarded while a's three rows are read back behind it
+        assert seen == [(False, 0), (True, 3)]
+        assert ex._rows_behind == 0

@@ -134,7 +134,15 @@ class Load(Benchmark):
         timeout = self.timeout(ctx)
         counter = itertools.count()
         start = time.perf_counter()
-        warm_until = start + float(self.params.get("warmup_s") or 0.0)
+        warm_s = float(self.params.get("warmup_s") or 0.0)
+        warm_until = start + warm_s
+        # A duration bound measures a span of time, so the warm-up runs ahead of
+        # it, as in the open loop.  Counted inside it, ``warmup_requests: all``
+        # (one pass over a 1000-item workload) outlasted a 10 s window at one user
+        # against a server finishing ~65 req/s, and the point measured nothing.
+        # The request warm-up is capped at the measured span itself.
+        warm_cap = None if duration is None else start + max(warm_s, float(duration))
+        measure_from: List[float] = []
         out: List[RequestRecord] = []
 
         async def user(w: int) -> None:
@@ -143,10 +151,14 @@ class Load(Benchmark):
                 if total is not None and i >= int(total) + n_warm:
                     return
                 now = time.perf_counter()
-                if duration is not None and now - warm_until >= float(duration):
-                    return
+                warming = now < warm_until or (i < n_warm and (warm_cap is None or now < warm_cap))
+                if duration is not None and not warming:
+                    if not measure_from:
+                        measure_from.append(now)
+                    if now - measure_from[0] >= float(duration):
+                        return
                 it = items[i % len(items)]
-                phase = "warmup" if (i < n_warm or now < warm_until) else "measure"
+                phase = "warmup" if warming else "measure"
                 out.append(
                     await ctx.issue(
                         self.payloads[it.uid],

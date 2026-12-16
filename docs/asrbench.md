@@ -426,14 +426,26 @@ worker with the fewest in flight, and streaming sessions are mirrored event by
 event. Payloads are copied to every worker before any clock starts, so each
 worker holds the whole workload in memory.
 
-Measured against one U2++ `oasr-server` (closed loop, multipart WAV, req/s):
+Measured against one U2++ `oasr-server` on an H100 with offline graphs off
+(closed loop, multipart WAV, LibriSpeech dev-clean 0–35 s, 2 × 10 s, req/s;
+1 in flight is bound by the server):
 
-| In flight | 1 client process | 8 client processes | 8-process reference load generator |
-|---|---|---|---|
-| 1 | 252–265 | 231–235 | 257 |
-| 16 | 411 | 1,030–1,169 | 1,039 |
-| 64 | 254–258 | 766–800 | 924 |
-| 256 | 145–190 | 1,474–1,507 | 1,550 |
+| In flight | 1 client process | 8 client processes |
+|---|---|---|
+| 1 | 67 | 60 |
+| 16 | 446 | 598 |
+| 64 | 568 | 1,344 |
+| 256 | 665 | 2,735 |
+
+Each request in flight has its own kept-alive connection, in a single-connection
+client borrowed from a free list (`ConnectionSlots`), rather than a slot in one
+shared httpx pool. httpcore assigns a request by walking every connection its
+pool holds, on every request and every response, so a shared pool's CPU grows
+with requests times connections. A burst of 125 requests on a pool that already
+held 125 connections cost 15.7–20.4 ms of client CPU per request, against 1.0
+with the slots. Through the shared pool, one process delivered 218 req/s at 64
+in flight and 128 at 256, fewer than at 16. With 8 processes at 256 in flight,
+the busiest process went from 77 % to 50 % of a core.
 
 Give the client a core per process plus one for the main process. With 8
 workers on 8 cores, the 1-in-flight point ran about 8 % below one process;
@@ -551,7 +563,7 @@ timers at most 1.3 ms late (p99) at up to 38 % of a core. At 16 in flight the
 client was 10 ms late at only 64 % busy, and delivered 341 req/s where eight
 processes delivered 1,273. One event loop handled each batch of responses, and
 the requests they released, one after another while the server sat idle. At
-256 in flight it was 23 ms late and 98 % busy. With `client_procs`, the
+256 in flight it was 149 ms late and 99 % busy. With `client_procs`, the
 workers' CPU is included; their event loops are not probed.
 
 ### Failures

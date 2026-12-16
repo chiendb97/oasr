@@ -54,6 +54,65 @@ from benchmarks.asrbench.workloads import WorkItem
 METRICS_SETTLE_S = 0.3
 
 
+def _ssl_context() -> Any:
+    """The SSL context an ``httpx.AsyncClient(verify=True)`` builds for itself."""
+    import httpx
+
+    make = getattr(httpx, "create_ssl_context", None)  # httpx >= 0.28
+    if make is not None:
+        return make()
+    import ssl
+
+    import certifi  # an httpx dependency; what 0.27 loads for verify=True
+
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+class ConnectionSlots:
+    """One kept-alive connection per request in flight, each in its own client.
+
+    httpcore's pool assigns a queued request by walking every connection it
+    holds, probing each with ``is_idle`` and ``has_expired`` (a socket poll), on
+    every request and every response -- so its CPU grows with requests times
+    connections.  A pool that has served one burst of 125 holds 125 kept-alive
+    connections, and the next burst of 125 then cost 15.7-20.4 ms of client CPU
+    per request, against 2.2 for the same burst on fresh connections: 78 % of it
+    in ``_assign_requests_to_connections``.  Measured against ``oasr-server``
+    driven by 8 client processes, that made every repetition after the first
+    a measurement of the client (7.4-7.7 CPUs of client against 1.2 of server).
+
+    Here every request borrows a client limited to one connection, from a free
+    list, and returns it when its response is read: the connection is reused as
+    before, and no pool ever holds more than one.  The next burst costs 1.0 ms
+    per request.  ``limit`` bounds the requests in flight, as the pool's
+    ``max_connections`` did.
+    """
+
+    def __init__(self, make: Any, limit: int) -> None:
+        self._make = make
+        self._free: List[Any] = []
+        self._all: List[Any] = []
+        self._limit = asyncio.Semaphore(max(1, int(limit)))
+
+    async def post(self, url: str, **kwargs: Any) -> Any:
+        async with self._limit:
+            client = self._free.pop() if self._free else self._new()
+            try:
+                return await client.post(url, **kwargs)
+            finally:
+                self._free.append(client)
+
+    def _new(self) -> Any:
+        client = self._make()
+        self._all.append(client)
+        return client
+
+    async def aclose(self) -> None:
+        clients, self._all, self._free = self._all, [], []
+        for client in clients:
+            await client.aclose()
+
+
 def parse_prometheus(text: str) -> Dict[str, float]:
     """Sum every series of each ``*_sum`` / ``*_count`` / counter, across labels."""
     out: Dict[str, float] = {}
@@ -143,11 +202,12 @@ class OpenAIHttpBackend(Backend):
         "realtime_path": "realtime endpoint path (/v1/realtime)",
         "streaming_mode": "what the server's stream is: native | buffered (native)",
         "metrics_url": "Prometheus endpoint for server-side metrics (none)",
-        "max_connections": "HTTP connection pool size (1024)",
+        "max_connections": "most requests in flight, each on its own kept-alive "
+        "connection (1024)",
         "trust_env": "honour HTTP(S)_PROXY for the server URL (false)",
         "server_pid": "PID of the server process, for resource monitoring",
         "client_procs": "client processes sending the requests (1); one Python process "
-        "saturates near 16 in flight against a fast server",
+        "is CPU-bound from ~64 in flight against a fast server",
     }
 
     def __init__(self, options: Optional[Dict[str, Any]] = None, mode: str = "offline") -> None:
@@ -183,14 +243,24 @@ class OpenAIHttpBackend(Backend):
 
         if not self.base_url:
             raise ValueError(f"{self.name} needs -o base_url=http://host:port")
-        n = int(self.options.get("max_connections", 1024))
-        self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(float(self.options.get("timeout_s", 600.0))),
-            limits=httpx.Limits(max_connections=n, max_keepalive_connections=n),
-            headers=self._headers(),
-            # The box may export a proxy that does not route to localhost.
-            trust_env=bool(self.options.get("trust_env", False)),
-        )
+        timeout = httpx.Timeout(float(self.options.get("timeout_s", 600.0)))
+        headers = self._headers()
+        # The box may export a proxy that does not route to localhost.
+        trust_env = bool(self.options.get("trust_env", False))
+        # What ``verify=True`` builds, built once: each client would otherwise
+        # load the CA bundle itself, 43 ms apiece against 0.15 ms shared.
+        verify = _ssl_context()
+
+        def make() -> Any:
+            return httpx.AsyncClient(
+                timeout=timeout,
+                limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
+                headers=headers,
+                trust_env=trust_env,
+                verify=verify,
+            )
+
+        self._client = ConnectionSlots(make, int(self.options.get("max_connections", 1024)))
 
     async def close(self) -> None:
         if self._client is not None:

@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use axum::http::StatusCode;
 use bytes::Bytes;
+use oasr_engine_client::IntakeGuard;
 use oasr_metrics::{f32_pcm_seconds, Outcome, RequestRecorder};
 use oasr_wire::{DecodingParams, ErrorCode, Event, SpeechSegment, WordTiming};
 use tracing::{error, warn};
@@ -79,9 +80,12 @@ pub fn error_from_event_code(code: ErrorCode) -> (StatusCode, &'static str) {
 ///
 /// `audio` is f32-LE mono at the engine rate. The handle releases the request
 /// on every path, a dropped future included; `metrics` identifies the calling
-/// API surface.
+/// API surface.  `intake` is the handler's [`AppState::pool`] `accept()`, held
+/// since the request arrived, and counted out once the request is submitted.
+#[allow(clippy::too_many_arguments)]
 pub async fn submit_offline_and_wait(
     state: &AppState,
+    intake: IntakeGuard,
     audio: Bytes,
     sample_rate: u32,
     priority: i32,
@@ -96,11 +100,12 @@ pub async fn submit_offline_and_wait(
     metrics.audio_ingested(audio_seconds);
     metrics.audio_duration(audio_seconds);
 
-    let handle = match state
+    let submitted = state
         .pool
         .submit_offline(audio, sample_rate, priority, decoding)
-        .await
-    {
+        .await;
+    intake.submitted();
+    let handle = match submitted {
         Ok(h) => h,
         Err(e) => {
             warn!(%e, "offline submit rejected");

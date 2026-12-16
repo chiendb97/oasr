@@ -20,7 +20,7 @@
 
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::engine_metrics::{replay, EngineLabels, TickHandles, DRAIN_INTERVAL};
+use crate::intake::IntakeShare;
 use crate::pyengine::{engine_error_event, AdmitRejection, AdmitSpec, PyEngine};
 use crate::router::RouterActor;
 
@@ -109,6 +110,10 @@ pub(crate) struct DispatcherShared {
     pub(crate) label: String,
     /// `{engine, model, decode_method}` for every engine-scope series.
     pub(crate) metric_labels: EngineLabels,
+    /// The pool's count of requests its front-ends hold and have not submitted
+    /// yet; set once, when the pool is built.  Unset (a client on its own, as
+    /// in tests) reads as none.
+    pub(crate) intake: OnceLock<IntakeShare>,
 }
 
 impl DispatcherShared {
@@ -118,6 +123,11 @@ impl DispatcherShared {
         let _ = self
             .submitted
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    }
+
+    /// Requests upstream of this worker: see [`crate::intake`].
+    pub(crate) fn upstream(&self) -> u32 {
+        self.intake.get().map_or(0, IntakeShare::upstream)
     }
 
     pub(crate) fn new(label: String, model: Option<&ModelInfo>) -> Self {
@@ -131,6 +141,7 @@ impl DispatcherShared {
             router: RouterActor::new(metric_labels.clone()),
             label,
             metric_labels,
+            intake: OnceLock::new(),
         }
     }
 }
@@ -446,6 +457,11 @@ fn dispatch_loop(
     // last of them finished; see `window_open`.
     let mut awaited: usize = 0;
     let mut awaited_at = Instant::now();
+    // What the front-ends hold for this engine and have not submitted, as last
+    // handed to it, and whether it takes the count at all.
+    let mut upstream_reports =
+        Python::with_gil(|py| PyEngine::reports_upstream_waiting(&engine.bind_engine(py)));
+    let mut upstream_sent: u32 = 0;
 
     loop {
         if shared.stop.load(Ordering::Acquire) {
@@ -603,6 +619,25 @@ fn dispatch_loop(
             // Drain any remaining admits before stepping.
             flush_admit_batch_locked(py, &bound, &mut admit_batch, shared, &mut tick_events);
             let t_admit = admit_t0.elapsed();
+
+            // Before the step reads it: the requests still uploading or
+            // decoding for this engine (see `crate::intake`).  Sent only when
+            // it changed.
+            if upstream_reports {
+                let upstream = shared.upstream();
+                if upstream != upstream_sent {
+                    match PyEngine::set_upstream_waiting_locked(&bound, upstream) {
+                        Ok(()) => upstream_sent = upstream,
+                        Err(e) => {
+                            warn!(
+                                label = %shared.label,
+                                "engine.set_upstream_waiting failed, so it is no longer told: {e}"
+                            );
+                            upstream_reports = false;
+                        }
+                    }
+                }
+            }
 
             // Decide whether to step.  `engine.step()` is fast when there's
             // nothing running, but skipping it saves a Python call on each

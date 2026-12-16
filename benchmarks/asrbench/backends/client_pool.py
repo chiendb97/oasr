@@ -5,11 +5,10 @@
 One Python process is not a load generator for a fast server.  Building each
 multipart upload, parsing each response, and the event loop that drives them
 cost the client about a millisecond of CPU per request (33 % of a core at
-264 req/s), all of it on one interpreter.  Against one U2++ ``oasr-server`` it
-delivered 411 req/s at 16 in flight and 145-190 at 256, where 8 worker
-processes delivered 1,030-1,169 and 1,474-1,507 and a separate 8-process load
-generator 1,039 and 1,550: every served point above a few in flight measured
-the client.
+264 req/s), all of it on one interpreter.  Against one U2++ ``oasr-server``
+with offline graphs off it delivered 568 req/s at 64 in flight and 665 at 256,
+99 % busy, where 8 worker processes delivered 1,344 and 2,735: every served
+point above a few in flight measured the client.
 
 :class:`ClientPool` keeps the runner and the records exactly as they are and
 moves the wire work into ``N`` worker processes.  The main process keeps its own

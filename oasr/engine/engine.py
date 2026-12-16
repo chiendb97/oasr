@@ -8,7 +8,7 @@ import functools
 import logging
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union, cast
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, cast
 
 import numpy as np
 import torch
@@ -1576,6 +1576,22 @@ class ASREngine:
         with cuda_work():
             return self._input_processor.new_audio_buffer(int(num_samples))
 
+    def set_upstream_waiting(self, num_requests: int) -> None:
+        """Requests a serving front-end holds for this engine but has not submitted.
+
+        An HTTP or gRPC request is in the front-end, not here, while its body
+        uploads and its audio decodes.  The engine cannot see it, so the
+        first request of a burst found an idle engine on its own, and offline
+        graph capture took that as a quiet moment.  The serving dispatcher sets
+        this before each tick, when it changed.  The offline executor counts it
+        as waiting when deciding whether to defer a capture
+        (``EngineConfig.offline_graph_defer_when_backlogged``).
+
+        Not under the engine lock: one integer, written by the thread that
+        steps the engine and read on it.
+        """
+        self._executor.upstream_waiting = max(0, int(num_requests))
+
     def add_requests_batch(self, specs: List[Dict]) -> List[str]:
         """Bulk admission — single Python entry for many requests.
 
@@ -2071,28 +2087,48 @@ class ASREngine:
         """Run one dummy offline batch per preferred size to absorb one-time
         cuBLAS/cuDNN/CTC initialisation at startup rather than on the first
         request.  Uses silent waveforms so it exercises the real
-        fbank → encoder → CTC-decode path at representative shapes."""
+        fbank → encoder → CTC-decode path at representative shapes.
+
+        Under ``offline_graph_capture="startup"`` the offline graph plan is
+        captured first, so the dummy batches replay it like any request would."""
         sizes = self._config.preferred_batch_size or [int(self._config.max_batch_size)]
         sr = int(self._config.feature_config.sample_rate)
         n = sr * 6  # ~6 s of audio — representative frame count
-        for b in sorted({int(s) for s in sizes if int(s) >= 1}):
-            reqs: List[Request] = []
-            for _ in range(b):
-                # collate reads ``request.audio`` directly (the canonical
-                # waveform ``prepare_offline`` would have produced), so seed it.
-                reqs.append(
-                    Request(
-                        audio=torch.zeros(n, dtype=torch.float32),
-                        streaming=False,
-                        sample_rate=sr,
-                    )
+
+        def _silent_batch(b: int) -> Tuple[torch.Tensor, torch.Tensor]:
+            # collate reads ``request.audio`` directly (the canonical waveform
+            # ``prepare_offline`` would have produced), so seed it.
+            reqs = [
+                Request(audio=torch.zeros(n, dtype=torch.float32), streaming=False, sample_rate=sr)
+                for _ in range(b)
+            ]
+            return self._input_processor.collate(reqs)
+
+        strategy = self._output_processor.strategy
+        consumes = strategy.consumes
+        if self._config.offline_graph_capture == "startup":
+            if self._config.enable_sequence_packing and consumes == "log_probs":
+                # The packed forward is not the one the cache captures, so the
+                # whole plan would be pool memory nothing replays.
+                logger.warning(
+                    "offline_graph_capture='startup' captures nothing: sequence "
+                    "packing runs the packed forward, which no offline graph serves"
                 )
-            feats, lengths = self._input_processor.collate(reqs)
+            else:
+                feats, _ = _silent_batch(1)
+                # Explicit frame buckets are the plan as given; the ladder stops
+                # at ``offline_graph_prewarm_seconds`` of audio.  ``feats`` is
+                # 6 s, so its frame count gives the frames per second.
+                horizon = None
+                if not self._config.offline_graph_frame_buckets:
+                    fps = float(feats.size(1)) / 6.0
+                    horizon = int(fps * float(self._config.offline_graph_prewarm_seconds)) + 1
+                self._capture_offline_plan(None, horizon, feats, consumes)
+        for b in sorted({int(s) for s in sizes if int(s) >= 1}):
+            feats, lengths = _silent_batch(b)
             # Mirror OfflineExecutor._run_stage's consumes routing so the
             # prewarm exercises (and initialises) the same path production
             # requests take.
-            strategy = self._output_processor.strategy
-            consumes = strategy.consumes
             if consumes == "hidden":
                 enc_out, out_len = self._model_runner.encode_offline(feats, lengths)
             elif consumes == "both":
@@ -2108,24 +2144,41 @@ class ASREngine:
                 self._output_processor.decode_offline(enc_out, out_len)
         prewarm = self._config.offline_graph_prewarm_batches
         if prewarm:
-            # ``feats`` is the 6 s batch above: its width gives the feature
-            # dimension and, through its frame count, the frames per second.
+            # ``feats`` is the 6 s batch above: its frame count gives the
+            # frames per second.
             fps = float(feats.size(1)) / 6.0
-            t0 = time.perf_counter()
-            taken = self._model_runner.prewarm_offline_graphs(
+            self._capture_offline_plan(
                 prewarm,
-                max_frames=int(fps * float(self._config.offline_graph_prewarm_seconds)) + 1,
-                feat_dim=int(feats.size(-1)),
-                dtype=feats.dtype,
-                encoder_only=consumes in ("hidden", "both"),
-            )
-            logger.info(
-                "pre-warmed %d offline graph shape(s) for batch widths %s in %.1f s",
-                taken,
-                list(prewarm),
-                time.perf_counter() - t0,
+                int(fps * float(self._config.offline_graph_prewarm_seconds)) + 1,
+                feats,
+                consumes,
             )
         torch.cuda.synchronize()
+
+    def _capture_offline_plan(
+        self,
+        batch_sizes: Optional[Sequence[int]],
+        max_frames: Optional[int],
+        feats: torch.Tensor,
+        consumes: str,
+    ) -> int:
+        """Capture offline graph shapes now; ``None`` widths / frames mean the whole plan.
+
+        ``feats`` is a collated batch: its last axis and dtype are the ones a
+        request's features will have.  An AR decoder's KV budget is a ceiling
+        on memory it allocates later, so the captures leave it free.
+        """
+        keep_free = 0
+        if self._output_processor.strategy.incremental and self._config.decode_kv_budget_gib:
+            keep_free = int(float(self._config.decode_kv_budget_gib) * 1024**3)
+        return self._model_runner.prewarm_offline_graphs(
+            batch_sizes,
+            max_frames=max_frames,
+            feat_dim=int(feats.size(-1)),
+            dtype=feats.dtype,
+            encoder_only=consumes in ("hidden", "both"),
+            keep_free_bytes=keep_free,
+        )
 
     def add_streaming_request(
         self,
@@ -2343,6 +2396,7 @@ class ASREngine:
             max_batch_size=config.max_batch_size,
             collate_prefetch=config.offline_collate_prefetch,
             decode_overlap=getattr(config, "offline_decode_overlap", True),
+            defer_captures_when_backlogged=config.offline_graph_defer_when_backlogged,
             metrics=self._metrics,
         )
 

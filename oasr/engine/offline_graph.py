@@ -128,17 +128,64 @@ holding the memory for nothing.
 
 The bound reads free VRAM when it captures.  Memory that another budget has
 promised but not yet allocated therefore looks free to it.  The one such budget
-today is an AR family's decoder KV (``decode_kv_budget_gib``).
+today is an AR family's decoder KV (``decode_kv_budget_gib``), whose pool is
+built on first use.  A capture taken at construction (:meth:`prewarm`) leaves
+that budget free on top of the reserve; a lazy capture at run time does not.
+
+Not while a backlog waits
+-------------------------
+A capture holds the step it lands on for its warm-up forward and the capture
+itself: ~100 ms on U2++ (20-218 ms by shape, H100), against 1-27 ms for the
+forward it replaces.  When requests are waiting behind that step, every one of
+them waits that long too, and the engine is then throughput-bound, where a
+graph's saving -- host issue time -- is the least of what limits it.  Measured
+on ``oasr-server`` from cold: a burst of 1000 requests spent most of its span
+capturing, and 256 closed-loop clients still spent 10-45 % of each 10 s window
+on captures a minute in, running at 16-19k RTFx against 22.5k with the offline
+graphs off.
+
+So a caller that knows its queue can defer: inside :meth:`deferring`, a shape
+with no capture yet runs eager and is counted under ``fallback_deferred``,
+and is captured when it is next seen with no backlog.  Captures already taken
+keep replaying either way.  The offline executor defers while a full batch
+(``max_batch_size`` requests) waits behind the one it is running.
+
+Startup-only capture
+--------------------
+``capture_mode="startup"`` (``EngineConfig.offline_graph_capture``) takes the
+other route: the engine captures the whole plan -- every batch bucket times
+every frame bucket -- at construction, and :meth:`run` never captures.  A batch
+pads up to the nearest captured shape and replays it; one outside the plan, or
+whose planned shape could not be captured, runs eager and is counted.  Nothing
+is left to defer, no live request ever waits on a capture, and the graph pool is
+a fixed size from the first request on.
+
+Unless configured, the plan is powers of two up to 32 (``STARTUP_WIDEST_BUCKET``)
+by the frame ladder up to ``offline_graph_prewarm_seconds`` of audio.  It is
+``oasr-server``'s default in offline mode; in process the default stays lazy, where a
+one-file transcription would pay for the whole plan.
+
+Measured on U2++ / H100 under ``oasr-server`` against the lazy cache, with
+widths 1-32 and frame buckets to 35 s (330 shapes, 9.5 s at start-up, 14.6 GiB
+pool): equal or better at every load, +26 % at 64 clients with p99 cut from 127
+to 46 ms, and the same transcripts.
+
+The capture order is narrowest width first, and longest first within a width,
+so that when memory runs out it is the wide batches -- which gain least from a
+graph -- that go without, while each width's shorter shapes still reuse the
+pool its longest one grew.
 """
 
 from __future__ import annotations
 
+import bisect
+import contextlib
 import gc
 import logging
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import torch
 import tvm_ffi
@@ -164,10 +211,22 @@ DEFAULT_FRAME_GRANULARITY = 64
 FUSED = "fused"  # encoder + CTC head  -> (B, T, V) log-probs
 ENCODE = "encode"  # encoder only        -> (B, T, D) hidden
 
+#: ``EngineConfig.offline_graph_capture`` values.  ``lazy`` captures a shape the
+#: first time traffic brings it; ``startup`` captures the whole plan at
+#: construction and never at run time.
+CAPTURE_MODES = ("lazy", "startup")
+
 ForwardFn = Callable[[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]
 
 
-def resolve_batch_buckets(config: "EngineConfig") -> List[int]:
+#: Widest batch the startup plan captures when no width is configured.  On
+#: U2++ / H100 a B=64 graph doubled the pool (+15.8 GiB) and lost 13 % at 64
+#: clients, where batches of ~40 rows padded up to it; batches wider than 32 are
+#: GPU-bound enough that eager costs little.
+STARTUP_WIDEST_BUCKET = 32
+
+
+def resolve_batch_buckets(config: "EngineConfig", widest: Optional[int] = None) -> List[int]:
     """Batch widths to capture at, in ascending order.
 
     Precedence, and the reason for it:
@@ -184,7 +243,7 @@ def resolve_batch_buckets(config: "EngineConfig") -> List[int]:
        partial batch up to the next power of two is nearly free at small ``B``
        (the encoder is host-bound there, so the extra rows ride along in launches
        that were already being paid for) and is why the ladder is acceptable at
-       all.
+       all.  ``widest`` caps this ladder, not the two settings above it.
     """
     explicit = getattr(config, "offline_graph_batch_buckets", None)
     if explicit:
@@ -193,6 +252,8 @@ def resolve_batch_buckets(config: "EngineConfig") -> List[int]:
     if preferred:
         return sorted({int(b) for b in preferred if int(b) >= 1})
     cap = max(1, int(config.max_batch_size))
+    if widest is not None:
+        cap = min(cap, max(1, int(widest)))
     buckets: List[int] = []
     b = 1
     while b < cap:
@@ -235,6 +296,15 @@ class GraphedOfflineForward:
         Refuse to capture above this padded width.  Long-form outliers are both
         rare (so a capture rarely pays for itself) and the regime where the GPU
         is genuinely busy (so there is little host overhead left to remove).
+    frame_buckets : sequence of int, optional
+        Explicit time-axis buckets, in feature frames, replacing the
+        ``frame_granularity`` ladder: a batch pads up to the smallest bucket
+        that holds it, and one longer than the largest runs eager unpadded.
+        ``max_frames`` is then the largest bucket.
+    capture_mode : str
+        ``"lazy"`` (default) captures a shape when traffic first brings it.
+        ``"startup"`` captures only through :meth:`prewarm`, at construction,
+        and :meth:`run` replays or falls back but never captures.
     max_captures : int
         Cap on the *number* of live captures.  Once saturated, new shapes run
         eager and are counted, unless ``evict_lru`` is on.  Bytes are bounded
@@ -273,11 +343,27 @@ class GraphedOfflineForward:
         max_capture_failures: int = 1,
         eager_reserve_factor: float = ACTIVATION_SAFETY,
         pool: Optional[Tuple[int, int]] = None,
+        frame_buckets: Optional[Sequence[int]] = None,
+        capture_mode: str = "lazy",
     ) -> None:
+        if capture_mode not in CAPTURE_MODES:
+            raise ValueError(f"capture_mode must be one of {CAPTURE_MODES}, got {capture_mode!r}")
         self._device = device
         self._buckets = sorted({int(b) for b in batch_buckets if int(b) >= 1})
         self._granularity = max(1, int(frame_granularity))
-        self._max_frames = int(max_frames)
+        self._frame_buckets = sorted({int(t) for t in frame_buckets or () if int(t) >= 1})
+        self._max_frames = self._frame_buckets[-1] if self._frame_buckets else int(max_frames)
+        self._startup = capture_mode == "startup"
+        #: Startup mode: why each planned shape has no capture ("budget",
+        #: "failed", "saturated", "disabled"), so a replay miss is counted
+        #: under its cause rather than as unplanned.
+        self._not_captured: Dict[Tuple[str, int, int], str] = {}
+        #: Shapes :meth:`prewarm` was asked for, and the seconds it spent.
+        self.planned = 0
+        self.startup_capture_s = 0.0
+        #: Bytes :meth:`prewarm` must leave free besides the eager reserve: a
+        #: budget another consumer was promised but has not allocated yet.
+        self._keep_free_bytes = 0
         self._max_captures = int(max_captures)
         self._capture_after = max(1, int(capture_after))
         self._evict_lru = bool(evict_lru)
@@ -306,6 +392,8 @@ class GraphedOfflineForward:
         self._probed: Dict[str, bool] = {}
         self._disabled = False
         self._refused = False
+        #: Inside :meth:`deferring`: run a shape with no capture yet eager.
+        self._defer = False
         #: Captures that aborted.  Distinct from ``fallback_failed``, which
         #: counts every *request* that hit an already-known-bad shape.
         self.capture_failures = 0
@@ -320,6 +408,8 @@ class GraphedOfflineForward:
         self.fallback_disabled = 0  # capture is off for this engine (OOM / uncapturable)
         self.fallback_budget = 0  # capturing this shape would starve the eager forwards
         self.fallback_cold = 0  # seen fewer than ``capture_after`` times so far
+        self.fallback_deferred = 0  # not captured yet, and a backlog was waiting
+        self.fallback_unplanned = 0  # startup mode: a shape outside the captured plan
         self.evictions = 0  # captures released to make room (``evict_lru``)
         #: Bytes the live captures added to the graph pool, as measured.
         self.pool_bytes = 0
@@ -337,6 +427,57 @@ class GraphedOfflineForward:
     @property
     def batch_buckets(self) -> List[int]:
         return list(self._buckets)
+
+    @property
+    def capture_mode(self) -> str:
+        return "startup" if self._startup else "lazy"
+
+    @property
+    def max_frames(self) -> int:
+        """Longest padded width the cache serves; longer batches run eager."""
+        return self._max_frames
+
+    def frame_buckets(self, up_to: Optional[int] = None) -> List[int]:
+        """Every time-axis bucket, ascending, up to the one that holds ``up_to`` frames.
+
+        The explicit ``frame_buckets`` when given, else the ``frame_granularity``
+        ladder to ``max_frames``.  ``up_to=None`` means all of them.
+        """
+        top = self._max_frames if up_to is None else min(self.frame_bucket(up_to), self._max_frames)
+        if self._frame_buckets:
+            return [t for t in self._frame_buckets if t <= top]
+        g = self._granularity
+        return list(range(g, top + 1, g))
+
+    def plan(
+        self,
+        batch_sizes: Optional[Sequence[int]] = None,
+        up_to: Optional[int] = None,
+        lengths: Optional[Sequence[int]] = None,
+    ) -> List[Tuple[int, int]]:
+        """The ``(B, T)`` buckets :meth:`prewarm` should capture, in capture order.
+
+        ``batch_sizes`` defaults to every batch bucket (each size maps to the
+        bucket that would serve it).  The lengths are ``lengths`` when given (a
+        fixed-window frontend has exactly one), else every frame bucket up to
+        the one holding ``up_to`` frames.
+
+        Narrowest width first: a graph gains most where the forward is
+        host-bound, which is the narrow batches, so when memory runs out
+        partway it is the wide ones that run eager.  Longest first within a
+        width: the pool is shared, so each shorter capture reuses blocks the
+        longest one left.  The pool then holds every capture's outputs plus
+        about one forward's working memory per width -- a geometric sum over
+        power-of-two widths, under twice the widest one's.
+        """
+        sizes = self._buckets if batch_sizes is None else batch_sizes
+        widths = sorted({b for b in (self.pick_batch_bucket(int(s)) for s in sizes) if b})
+        if lengths is None:
+            ts = self.frame_buckets(up_to)
+        else:
+            ts = sorted({self.frame_bucket(int(t)) for t in lengths})
+        ts = [t for t in ts if t <= self._max_frames][::-1]
+        return [(b, t) for b in widths for t in ts]
 
     @property
     def num_captured(self) -> int:
@@ -403,6 +544,7 @@ class GraphedOfflineForward:
         self._failed.clear()
         self._over_budget.clear()
         self._seen.clear()
+        self._not_captured.clear()
 
     def _release_captures(self) -> int:
         """Reset every live capture and return how many there were."""
@@ -428,11 +570,15 @@ class GraphedOfflineForward:
             "fallback_disabled": float(self.fallback_disabled),
             "fallback_budget": float(self.fallback_budget),
             "fallback_cold": float(self.fallback_cold),
+            "fallback_deferred": float(self.fallback_deferred),
+            "fallback_unplanned": float(self.fallback_unplanned),
             "evictions": float(self.evictions),
             "capture_failures": float(self.capture_failures),
             "pool_gib": self.pool_bytes / float(1024**3),
             "largest_forward_gib": self._largest_forward_bytes / float(1024**3),
             "pad_overhead": self.pad_overhead,
+            "planned_shapes": float(self.planned),
+            "startup_capture_s": self.startup_capture_s,
         }
 
     # ------------------------------------------------------------------
@@ -449,8 +595,14 @@ class GraphedOfflineForward:
         return None
 
     def frame_bucket(self, frames: int) -> int:
+        """The padded width ``frames`` runs at: past :attr:`max_frames` when oversized."""
+        frames = max(1, int(frames))
+        if self._frame_buckets:
+            i = bisect.bisect_left(self._frame_buckets, frames)
+            if i < len(self._frame_buckets):
+                return self._frame_buckets[i]
         g = self._granularity
-        return -(-max(1, int(frames)) // g) * g
+        return -(-frames // g) * g
 
     @torch.no_grad()
     def pad_time(
@@ -500,6 +652,20 @@ class GraphedOfflineForward:
         padded[:, :t_active].copy_(features)
         return padded, lengths
 
+    @contextlib.contextmanager
+    def deferring(self, defer: bool = True) -> Iterator[None]:
+        """Within, a shape not captured yet runs eager instead of being captured.
+
+        For a caller with requests waiting behind this forward; see the module's
+        "Not while a backlog waits".  Replays are unaffected.  ``defer=False``
+        is a no-op, so a caller can pass its condition straight in.
+        """
+        prev, self._defer = self._defer, bool(defer) or self._defer
+        try:
+            yield
+        finally:
+            self._defer = prev
+
     # ------------------------------------------------------------------
     # Replay
     # ------------------------------------------------------------------
@@ -512,7 +678,9 @@ class GraphedOfflineForward:
         features: torch.Tensor,
         lengths: torch.Tensor,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-        """Replay (or first-capture) ``fn`` at this batch's bucketed shape.
+        """Replay (or, lazily, first-capture) ``fn`` at this batch's bucketed shape.
+
+        In startup mode a shape with no capture is never captured here.
 
         Returns ``None`` when the shape is not served by the cache, in which case
         the caller runs ``fn`` eagerly -- every such return is counted under one
@@ -537,6 +705,9 @@ class GraphedOfflineForward:
 
         key = (name, b_bucket, t_bucket)
         state = self._captured.get(key)
+        if state is None and self._startup:
+            self._count_startup_miss(key)
+            return None
         if state is None:
             if key in self._failed:
                 self.fallback_failed += 1
@@ -548,6 +719,11 @@ class GraphedOfflineForward:
             if seen < self._capture_after:
                 self._seen[key] = seen
                 self.fallback_cold += 1
+                return None
+            if self._defer:
+                # Not counted as a sighting: the shape captures the first time it
+                # is seen with no backlog, however often it was deferred.
+                self.fallback_deferred += 1
                 return None
             if len(self._captured) >= self._max_captures and not self._evict_one():
                 self.fallback_saturated += 1
@@ -592,6 +768,18 @@ class GraphedOfflineForward:
         self._useful_frames += b_active * t_active
         self._padded_frames += b_bucket * t_bucket
         return state.out[:b_active].clone(), state.out_lengths[:b_active].clone()
+
+    def _count_startup_miss(self, key: Tuple[str, int, int]) -> None:
+        """Count a startup-mode replay miss under the reason its shape has no graph."""
+        reason = self._not_captured.get(key)
+        if reason == "budget":
+            self.fallback_budget += 1
+        elif reason == "failed" or key in self._failed:
+            self.fallback_failed += 1
+        elif reason == "saturated":
+            self.fallback_saturated += 1
+        else:
+            self.fallback_unplanned += 1
 
     # ------------------------------------------------------------------
     # Capture
@@ -879,6 +1067,7 @@ class GraphedOfflineForward:
             MIN_ACTIVATION_RESERVE_BYTES,
             int(self._eager_reserve_factor * self._largest_forward_bytes),
         )
+        reserve += self._keep_free_bytes
         free, _ = read_device_memory(self._device)
         if free - need >= reserve:
             return True
@@ -934,43 +1123,132 @@ class GraphedOfflineForward:
         feat_dim: int,
         dtype: torch.dtype,
         shapes: Sequence[Tuple[int, int]],
+        keep_free_bytes: int = 0,
     ) -> int:
-        """Capture ``(B, T)`` shapes ahead of traffic; returns the count taken.
+        """Capture ``(B, T)`` shapes ahead of traffic, in the order given; returns the count.
+
+        Each shape is mapped to its bucket first.  :meth:`plan` gives the order
+        that degrades best when memory runs out.
 
         Inline capture costs a warm-up forward plus the capture itself, which
         lands on whichever request happens to arrive first -- in streaming that
         is measurable as a p99 tail well above p50.  Offline absorbs it into one
         slow batch instead, but a latency-sensitive deployment can pay it at
-        construction.
+        construction.  In startup mode this is the only place the cache
+        captures, and every planned shape it does not capture is recorded with
+        its reason, which :meth:`run` counts each miss under.
+
+        ``keep_free_bytes`` is left free on top of the eager reserve: memory
+        another budget was promised but has not allocated yet, such as an AR
+        decoder's KV ceiling.  Capturing into it would succeed now and run that
+        consumer out of memory later.
         """
         if not self.enabled:
             return 0
-        taken = 0
+        t_start = time.perf_counter()
+        self._keep_free_bytes = max(0, int(keep_free_bytes))
+        keys: List[Tuple[str, int, int]] = []
         for b, t in shapes:
             b_bucket = self.pick_batch_bucket(int(b))
             t_bucket = self.frame_bucket(int(t))
             if b_bucket is None or t_bucket > self._max_frames:
                 continue
             key = (name, b_bucket, t_bucket)
-            if key in self._captured or key in self._failed or self._is_over_budget(key):
-                continue
-            if len(self._captured) >= self._max_captures:
-                break
-            probe = torch.zeros(b_bucket, t_bucket, feat_dim, dtype=dtype, device=self._device)
-            lens = torch.full((b_bucket,), t_bucket, dtype=torch.int32, device=self._device)
-            state = self._capture(key, fn, probe, lens)
-            del probe, lens
-            if state is None:
-                continue
-            self._captured[key] = state
-            taken += 1
+            if key not in keys:
+                keys.append(key)
+        taken = 0
+        try:
+            # Ask "can this forward be captured at all" once, at the narrowest
+            # width, before any production-width attempt can strand its warm-up.
+            if keys:
+                t_probe = min(k[2] for k in keys)
+                self._capturable(
+                    name,
+                    fn,
+                    torch.zeros(1, 1, int(feat_dim), dtype=dtype, device=self._device),
+                    torch.ones(1, dtype=torch.int32, device=self._device),
+                    t_probe,
+                )
+            for key in keys:
+                if key in self._captured:
+                    continue
+                _, b_bucket, t_bucket = key
+                if not self.enabled:
+                    self._not_captured[key] = "disabled"
+                    continue
+                if key in self._failed:
+                    self._not_captured[key] = "failed"
+                    continue
+                if self._is_over_budget(key):
+                    self._not_captured[key] = "budget"
+                    continue
+                if len(self._captured) >= self._max_captures:
+                    self._not_captured[key] = "saturated"
+                    continue
+                probe = torch.zeros(
+                    b_bucket, t_bucket, int(feat_dim), dtype=dtype, device=self._device
+                )
+                lens = torch.full((b_bucket,), t_bucket, dtype=torch.int32, device=self._device)
+                state = self._capture(key, fn, probe, lens)
+                del probe, lens
+                if state is None:
+                    if not self.enabled:
+                        self._not_captured[key] = "disabled"
+                    elif self._is_over_budget(key):
+                        self._not_captured[key] = "budget"
+                    else:
+                        self._not_captured[key] = "failed"
+                    continue
+                self._not_captured.pop(key, None)
+                self._captured[key] = state
+                taken += 1
+        finally:
+            self._keep_free_bytes = 0
+        elapsed = time.perf_counter() - t_start
+        self.planned += len(keys)
+        self.startup_capture_s += elapsed
+        self._log_plan(name, keys, taken, elapsed)
         return taken
+
+    def _log_plan(
+        self, name: str, keys: Sequence[Tuple[str, int, int]], taken: int, elapsed: float
+    ) -> None:
+        """One line for the plan: what was captured, and what was not and why.
+
+        A warning when anything planned went without, because in startup mode
+        that shape runs eager for the life of the process.
+        """
+        if not keys:
+            return
+        missing: Dict[str, List[Tuple[int, int]]] = {}
+        for key in keys:
+            if key not in self._captured:
+                reason = self._not_captured.get(key, "failed")
+                missing.setdefault(reason, []).append((key[1], key[2]))
+        widths = sorted({k[1] for k in keys})
+        lengths = sorted({k[2] for k in keys})
+        summary = (
+            f"offline graphs ({self.capture_mode}, {name}): captured {taken} of {len(keys)} "
+            f"planned shapes (B {widths}, T {lengths[0]}-{lengths[-1]} frames) in "
+            f"{elapsed:.1f} s; pool {self.pool_bytes / float(1024**3):.2f} GiB"
+        )
+        if not missing:
+            logger.info(summary)
+            return
+        parts = []
+        for reason, shapes in sorted(missing.items()):
+            smallest = min(shapes, key=lambda s: (s[0] * s[1], s))
+            parts.append(f"{len(shapes)} {reason} (smallest B={smallest[0]} T={smallest[1]})")
+        after = "run eager" if self._startup else "capture on first use if they can"
+        logger.warning("%s; not captured, and will %s: %s", summary, after, ", ".join(parts))
 
 
 __all__ = [
+    "CAPTURE_MODES",
     "DEFAULT_FRAME_GRANULARITY",
     "ENCODE",
     "FUSED",
     "GraphedOfflineForward",
+    "STARTUP_WIDEST_BUCKET",
     "resolve_batch_buckets",
 ]

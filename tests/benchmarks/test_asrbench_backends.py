@@ -142,6 +142,52 @@ def test_openai_http_maps_responses_and_encodes_wav():
     assert backend_class("openai_http").mode_unsupported("streaming", {"realtime": True}) is None
 
 
+def test_connection_slots_hold_one_client_per_request_in_flight():
+    """Concurrency is bounded by the limit, an idle client is reused, close closes all.
+
+    The point of :class:`ConnectionSlots` is that no httpx pool ever holds more
+    than one connection, so a request's cost does not grow with the connections
+    the burst before it left open.  That holds only if clients are reused (else
+    a burst opens a connection per request, every time) and only as many exist
+    as requests were in flight at once.
+    """
+    httpx = pytest.importorskip("httpx")
+    from benchmarks.asrbench.backends.openai_http import ConnectionSlots, OpenAIHttpBackend
+
+    made = []
+    in_flight = peak = 0
+
+    async def handler(request):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        return httpx.Response(200, json={"text": "ok"})
+
+    def make():
+        made.append(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        return made[-1]
+
+    async def go():
+        slots = ConnectionSlots(make, limit=3)
+        responses = await asyncio.gather(*(slots.post("http://fake/x") for _ in range(8)))
+        assert [r.status_code for r in responses] == [200] * 8
+        assert (peak, len(made)) == (3, 3)
+        for _ in range(4):
+            await slots.post("http://fake/x")
+        assert len(made) == 3
+        await slots.aclose()
+        assert all(c.is_closed for c in made)
+
+        b = OpenAIHttpBackend({"base_url": "http://fake"})
+        await b.load()
+        assert isinstance(b._client, ConnectionSlots)
+        await b.close()
+
+    asyncio.run(go())
+
+
 def test_realtime_websocket_session():
     websockets = pytest.importorskip("websockets")
     pytest.importorskip("httpx")

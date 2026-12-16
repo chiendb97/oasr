@@ -16,6 +16,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
 use bytes::Bytes;
 use oasr_asr::{parse_encoding, AudioError, DecodeOptions, EncodingError, SourceEncoding};
+use oasr_engine_client::IntakeGuard;
 use oasr_wire::{normalize_language, score_posteriors, DecodingParams, WordTiming};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, field, info, info_span, Instrument, Span};
@@ -321,6 +322,8 @@ pub async fn handle_recognize(
                 "server is running in streaming mode; use the gRPC StreamingRecognize RPC",
             );
         }
+        // Counted from here, before the body is read: see `EnginePool::accept`.
+        let intake = s.pool.accept();
 
         let bytes = match axum::body::to_bytes(body, s.max_body_bytes).await {
             Ok(b) => b,
@@ -403,6 +406,7 @@ pub async fn handle_recognize(
         };
         run_offline(
             &s,
+            intake,
             audio_buf,
             decoded.sample_rate,
             params.priority,
@@ -422,8 +426,10 @@ pub async fn handle_recognize(
 ///
 /// The submit/await half is [`submit_offline_and_wait`], shared with the
 /// OpenAI-shaped routes; only the rendering below is specific to this surface.
+#[allow(clippy::too_many_arguments)]
 async fn run_offline(
     s: &AppState,
+    intake: IntakeGuard,
     audio_buf: Bytes,
     sample_rate: u32,
     priority: i32,
@@ -434,6 +440,7 @@ async fn run_offline(
     let n_samples = audio_buf.len() / 4;
     let final_ = match submit_offline_and_wait(
         s,
+        intake,
         audio_buf,
         sample_rate,
         priority,

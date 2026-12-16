@@ -41,6 +41,11 @@ class Executor(ABC):
     #: executors. This remains an instance attribute, not a ``ClassVar``.
     _metrics: EngineMetrics = NullMetrics()
 
+    #: Requests a serving front-end has accepted for this engine and not yet
+    #: submitted, set through :meth:`ASREngine.set_upstream_waiting`.  ``0``
+    #: when nothing reports it, as in-process.
+    upstream_waiting: int = 0
+
     # ------------------------------------------------------------------
     # Admission
     # ------------------------------------------------------------------

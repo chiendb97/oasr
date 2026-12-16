@@ -39,6 +39,7 @@ from oasr.engine.graph_cache import (
 )
 from oasr.engine.offline_graph import (
     FUSED,
+    STARTUP_WIDEST_BUCKET,
     GraphedOfflineForward,
     resolve_batch_buckets,
 )
@@ -143,6 +144,58 @@ class TestShapeBuckets:
         assert c.pick_batch_bucket(0) is None
 
 
+class TestExplicitFrameBuckets:
+    """``offline_graph_frame_buckets``: the configured lengths, not a ladder."""
+
+    def test_a_length_pads_to_the_smallest_bucket_that_holds_it(self):
+        c = _cache(frame_buckets=[300, 100, 1000, 100])
+        assert c.max_frames == 1000, "the largest bucket is the envelope"
+        assert c.frame_bucket(1) == 100
+        assert c.frame_bucket(100) == 100
+        assert c.frame_bucket(101) == 300
+        assert c.frame_bucket(1000) == 1000
+
+    def test_longer_than_the_largest_is_past_the_envelope(self):
+        """So ``run`` counts it oversized and ``pad_time`` leaves it unpadded."""
+        c = _cache(frame_buckets=[100, 300], frame_granularity=64)
+        assert c.frame_bucket(301) > c.max_frames
+        f = torch.zeros(1, 301, 4)
+        assert c.pad_time(f, torch.tensor([301]))[0] is f
+
+    def test_the_ladder_and_the_explicit_list_enumerate_the_same_way(self):
+        ladder = _cache(frame_granularity=64, max_frames=256)
+        assert ladder.frame_buckets() == [64, 128, 192, 256]
+        assert ladder.frame_buckets(up_to=130) == [64, 128, 192]
+        explicit = _cache(frame_buckets=[100, 300, 1000])
+        assert explicit.frame_buckets() == [100, 300, 1000]
+        assert explicit.frame_buckets(up_to=301) == [100, 300, 1000]
+        assert explicit.frame_buckets(up_to=300) == [100, 300]
+
+    def test_an_unknown_capture_mode_is_refused(self):
+        with pytest.raises(ValueError, match="capture_mode"):
+            _cache(capture_mode="eager")
+
+
+class TestCapturePlan:
+    def test_narrowest_width_first_and_longest_first_within_it(self):
+        """When memory runs out partway, the wide batches -- which gain least
+        from a graph -- are the ones left eager, and each width's shorter
+        shapes reuse what its longest one grew in the shared pool."""
+        c = _cache(batch_buckets=[1, 4], frame_buckets=[100, 300])
+        assert c.plan() == [(1, 300), (1, 100), (4, 300), (4, 100)]
+
+    def test_sizes_map_to_the_bucket_that_would_serve_them(self):
+        c = _cache(batch_buckets=[1, 4, 16], frame_granularity=64, max_frames=128)
+        assert c.plan(batch_sizes=[3, 4, 2, 99]) == [(4, 128), (4, 64)]
+
+    def test_up_to_and_explicit_lengths(self):
+        c = _cache(batch_buckets=[2], frame_granularity=64, max_frames=512)
+        assert c.plan(up_to=100) == [(2, 128), (2, 64)]
+        # A fixed-window frontend has one width; past the envelope is dropped.
+        assert c.plan(lengths=[300]) == [(2, 320)]
+        assert c.plan(lengths=[600]) == []
+
+
 class TestResolveBatchBuckets:
     def test_explicit_wins(self):
         cfg = _StubConfig(preferred=[4, 8], explicit=[3, 5])
@@ -157,6 +210,25 @@ class TestResolveBatchBuckets:
 
     def test_non_power_of_two_cap_is_included(self):
         assert resolve_batch_buckets(_StubConfig(max_batch_size=24)) == [1, 2, 4, 8, 16, 24]
+
+    def test_the_startup_ladder_stops_at_its_widest_bucket(self):
+        """The startup plan's default: wider batches are GPU-bound and run eager."""
+        cfg = _StubConfig(max_batch_size=64)
+        assert resolve_batch_buckets(cfg, widest=STARTUP_WIDEST_BUCKET) == [1, 2, 4, 8, 16, 32]
+        assert resolve_batch_buckets(_StubConfig(max_batch_size=16), widest=32) == [
+            1,
+            2,
+            4,
+            8,
+            16,
+        ]
+
+    def test_configured_widths_are_not_capped(self):
+        """``widest`` bounds the default ladder, never a width someone asked for."""
+        cfg = _StubConfig(max_batch_size=64, explicit=[16, 64])
+        assert resolve_batch_buckets(cfg, widest=32) == [16, 64]
+        cfg = _StubConfig(max_batch_size=64, preferred=[48])
+        assert resolve_batch_buckets(cfg, widest=32) == [48]
 
 
 class TestDisabledCache:
@@ -343,6 +415,117 @@ class TestPaddingConsistency:
 
 
 @pytest.mark.cuda
+class TestStartupCapture:
+    """``capture_mode="startup"``: the plan at construction, never a capture after."""
+
+    def _startup(self, **kw):
+        kw.setdefault("batch_buckets", [1, 4])
+        kw.setdefault("frame_buckets", [64, 128])
+        return _cache(capture_mode="startup", **kw)
+
+    def test_the_plan_is_captured_and_replayed_bit_exactly(self):
+        torch.manual_seed(0)
+        dev = torch.device("cuda")
+        enc = _Encoder().to(dev).eval()
+        c = self._startup()
+        with torch.no_grad():
+            taken = c.prewarm(FUSED, enc.forward_offline, 16, torch.float32, c.plan())
+        assert taken == 4 and c.num_captured == 4 and c.planned == 4
+
+        feats = torch.randn(3, 100, 16, device=dev)  # B 3 -> 4, T 100 -> 128
+        lens = torch.tensor([100, 80, 64], device=dev, dtype=torch.int32)
+        padded = torch.zeros(4, 128, 16, device=dev)
+        padded[:3, :100] = feats
+        plens = torch.ones(4, device=dev, dtype=torch.int32)
+        plens[:3] = lens
+        calls_before = c.captures
+        with torch.no_grad():
+            want, want_len = enc.forward_offline(padded, plens)
+            got = c.run(FUSED, enc.forward_offline, feats, lens)
+
+        assert got is not None
+        assert torch.equal(got[0], want[:3])
+        assert torch.equal(got[1], want_len[:3])
+        assert c.hits == 1 and c.captures == calls_before
+
+    def test_a_shape_outside_the_plan_runs_eager_and_is_never_captured(self):
+        """The lazy cache would capture it here, holding this batch ~100 ms."""
+        torch.manual_seed(0)
+        dev = torch.device("cuda")
+        enc = _Encoder().to(dev).eval()
+        calls = []
+        inner = enc.forward_offline
+
+        def spy(features, lengths):
+            calls.append(tuple(features.shape))
+            return inner(features, lengths)
+
+        c = self._startup()
+        with torch.no_grad():
+            c.prewarm(FUSED, spy, 16, torch.float32, c.plan(batch_sizes=[1]))
+            calls.clear()
+            for _ in range(3):
+                assert c.run(FUSED, spy, *_batch(4, 64, dev)) is None
+
+        assert calls == [], "a run-time miss called the forward: it tried to capture"
+        assert c.fallback_unplanned == 3
+        assert c.captures == 2 and c.num_captured == 2
+
+    def test_a_planned_shape_cut_by_the_capture_cap_counts_as_saturated(self):
+        dev = torch.device("cuda")
+        enc = _Encoder().to(dev).eval()
+        c = self._startup(max_captures=2)
+        with torch.no_grad():
+            assert c.prewarm(FUSED, enc.forward_offline, 16, torch.float32, c.plan()) == 2
+            # Plan order: (1, 128), (1, 64) captured; both B=4 shapes cut.
+            assert c.run(FUSED, enc.forward_offline, *_batch(1, 64, dev)) is not None
+            assert c.run(FUSED, enc.forward_offline, *_batch(4, 64, dev)) is None
+        assert c.fallback_saturated == 1 and c.fallback_unplanned == 0
+        assert c.stats()["planned_shapes"] == 4.0
+
+    def test_memory_promised_elsewhere_is_left_free_and_the_refusal_is_final(self):
+        """``keep_free_bytes`` (an AR decoder's KV ceiling) refuses captures that
+        would take it, and a refused shape is not retried at run time, even
+        after the budget's 60 s retry window has passed."""
+        dev = torch.device("cuda")
+        enc = _Encoder().to(dev).eval()
+        c = self._startup()
+        free, _ = torch.cuda.mem_get_info(dev)
+        with torch.no_grad():
+            taken = c.prewarm(
+                FUSED, enc.forward_offline, 16, torch.float32, c.plan(), keep_free_bytes=free
+            )
+            assert taken == 0
+            assert c._keep_free_bytes == 0, "the reserve outlived the capture plan"
+            c._over_budget.clear()  # as if BUDGET_RETRY_S had passed
+            assert c.run(FUSED, enc.forward_offline, *_batch(1, 64, dev)) is None
+        assert c.fallback_budget == 1 and c.captures == 0
+
+    def test_an_uncapturable_forward_is_found_at_the_narrowest_width(self):
+        """The plan starts with a B=1 probe, so an uncapturable forward never
+        aborts a production-width capture (which strands what it allocated)."""
+        dev = torch.device("cuda")
+        enc = _SyncingEncoder().to(dev).eval()
+        seen = []
+        inner = enc.forward_offline
+
+        def spy(features, lengths):
+            seen.append(int(features.size(0)))
+            return inner(features, lengths)
+
+        c = self._startup(batch_buckets=[1, 16])
+        with torch.no_grad():
+            assert c.prewarm(FUSED, spy, 16, torch.float32, c.plan()) == 0
+            assert c.run(FUSED, spy, *_batch(16, 64, dev)) is None
+        assert not c.enabled
+        assert set(seen) == {1}, f"probed past B=1: {sorted(set(seen))}"
+        assert c.fallback_disabled == 1
+        # Padding is a configuration fact, not a capture one: it must not stop.
+        f = torch.zeros(1, 50, 16, device=dev)
+        assert c.pad_time(f, torch.tensor([50], device=dev))[0].size(1) == 64
+
+
+@pytest.mark.cuda
 class TestFallbackAccounting:
     def test_a_failed_capture_is_never_retried(self):
         """Retrying costs a warm-up forward per call and then runs eager anyway.
@@ -518,6 +701,35 @@ class TestFallbackAccounting:
         assert cfg.offline_graph_max_captures == 512
         assert cfg.offline_graph_capture_after == 1
         assert cfg.offline_graph_evict is True
+        assert cfg.offline_graph_defer_when_backlogged is True
+
+    def test_a_deferred_shape_runs_eager_until_the_backlog_clears(self):
+        """Under a backlog a new shape must not hold every waiting request ~100 ms.
+
+        Replays are not captures: a shape already captured keeps replaying.
+        """
+        torch.manual_seed(0)
+        dev = torch.device("cuda")
+        enc = _Encoder().to(dev).eval()
+        c = _cache(frame_granularity=64, batch_buckets=[2])
+        lens = torch.tensor([64, 50], device=dev, dtype=torch.int32)
+
+        def run(t):
+            return c.run(FUSED, enc.forward_offline, torch.randn(2, t, 16, device=dev), lens)
+
+        with torch.no_grad():
+            assert run(64) is not None
+            with c.deferring():
+                assert run(128) is None and run(128) is None
+                assert run(64) is not None, "a backlog stopped a replay"
+                with c.deferring(False):  # an inner caller cannot lift it
+                    assert run(128) is None
+            assert c.captures == 1 and c.fallback_deferred == 3
+            assert run(128) is not None, "the shape did not capture once the backlog cleared"
+            with c.deferring(False):
+                assert run(192) is not None
+        assert c.captures == 3 and c.hits == 4
+        assert c.stats()["fallback_deferred"] == 3.0
 
     def test_pad_overhead_reports_the_bucketing_tax(self):
         torch.manual_seed(0)

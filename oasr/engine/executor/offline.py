@@ -30,11 +30,23 @@ decode + finalise tail is identical for both.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Callable, ClassVar, Deque, Dict, List, Optional, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    ClassVar,
+    ContextManager,
+    Deque,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import numpy as np
 import torch
@@ -139,6 +151,7 @@ class OfflineExecutor(Executor):
         max_batch_size: int = 32,
         collate_prefetch: bool = True,
         decode_overlap: bool = True,
+        defer_captures_when_backlogged: bool = True,
         metrics: Optional[m.EngineMetrics] = None,
     ) -> None:
         if metrics is not None:
@@ -164,6 +177,7 @@ class OfflineExecutor(Executor):
         # :meth:`_batch_wide_enough`).  ``0`` disables.
         self._decode_admit_window_ms = float(decode_admit_window_ms)
         self._max_batch_size = int(max_batch_size)
+        self._defer_captures = bool(defer_captures_when_backlogged)
         self._pending: Dict[str, Request] = {}
         # Avoid prefill after a fully spent decode budget, but force admission
         # after a bounded number of skips to prevent starvation.
@@ -186,6 +200,9 @@ class OfflineExecutor(Executor):
         self._decode_overlap = bool(decode_overlap) and self._prefetch
         #: The micro-batch whose decode read-back is queued but not yet read.
         self._inflight: Optional[_InflightDecode] = None
+        #: Rows of the batch whose read-back waits on the forward being issued:
+        #: :meth:`_step_prefetched` has taken it off ``_inflight`` by then.
+        self._rows_behind = 0
 
     # ------------------------------------------------------------------
     # Executor ABC
@@ -619,7 +636,12 @@ class OfflineExecutor(Executor):
         staged, self._staged = self._staged, None
         inflight, self._inflight = self._inflight, None
         if staged is not None:
-            outputs.extend(self._run_staged(staged))
+            # Read back only after this forward is issued, so it waits on it.
+            self._rows_behind = len(inflight.staged.chunk) if inflight is not None else 0
+            try:
+                outputs.extend(self._run_staged(staged))
+            finally:
+                self._rows_behind = 0
         if inflight is not None:
             # After this tick's forward and decode are queued, never before: the
             # previous batch's host tail then runs while the GPU works on this one.
@@ -1087,6 +1109,48 @@ class OfflineExecutor(Executor):
         hook = getattr(self._mr, "encoder_conditioning", None)
         conditioning = None if hook is None else hook(chunk, features.device)
         extra = () if conditioning is None else (conditioning,)
+        with self._capture_deferral():
+            enc_out, output_lengths = self._forward_for(consumes, features, lengths, extra)
+        nvtx_pop()
+        self._metrics.observe_stage("offline.encode", time.perf_counter() - t0)
+        return enc_out, output_lengths
+
+    def _capture_deferral(self) -> ContextManager[None]:
+        """Defer new offline-graph captures while a full batch waits behind this one.
+
+        A capture holds this step for ~100 ms, and every request waiting behind
+        it with it; see ``oasr/engine/offline_graph.py``, "Not while a backlog
+        waits".  What waits is the scheduler's queue, the rows already selected
+        but not yet collated, and the previous batch, whose read-back is issued
+        behind this forward.  Not counting that last one, 256 closed-loop clients
+        reached a full batch at a third of the forwards: the pipeline holds the
+        rest.
+
+        So do the requests a front-end has accepted and not yet submitted
+        (:attr:`upstream_waiting`).  The first request of a burst reaches an idle
+        engine on its own, while the other 999 are still uploading.  Its shape
+        captured, and the capture held the GIL that their intake needs.
+        """
+        defer = getattr(self._mr, "deferring_offline_captures", None)
+        if defer is None or not self._defer_captures:
+            return contextlib.nullcontext()
+        waiting = (
+            self._scheduler.num_waiting_offline
+            + sum(len(c) for c, _ in self._queued)
+            + self._rows_behind
+            + self.upstream_waiting
+        )
+        backlogged: ContextManager[None] = defer(waiting >= self._max_batch_size)
+        return backlogged
+
+    def _forward_for(
+        self,
+        consumes: str,
+        features: torch.Tensor,
+        lengths: torch.Tensor,
+        extra: Tuple[Any, ...],
+    ) -> Tuple[Any, torch.Tensor]:
+        """The forward ``consumes`` names, without the stage's timing around it."""
         if consumes == "hidden":
             # Autoregressive families (transducer/AED/LLM) consume raw encoder
             # hidden states and own their decoder; CTC consumes the fused-head
@@ -1103,8 +1167,6 @@ class OfflineExecutor(Executor):
             enc_out, output_lengths = self._mr.forward_offline_packed(features, lengths)
         else:
             enc_out, output_lengths = self._mr.forward_offline(features, lengths, *extra)
-        nvtx_pop()
-        self._metrics.observe_stage("offline.encode", time.perf_counter() - t0)
         return enc_out, output_lengths
 
     def _prefill_stage(
