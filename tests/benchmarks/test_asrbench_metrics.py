@@ -98,3 +98,54 @@ def test_every_metric_has_unit_and_description():
         assert d.description and d.better in (m.LOWER, m.HIGHER, m.INFO), d.pattern
     assert m.unit("latency_ms.p50") == "ms"
     assert m.unit("bucket.short.latency_ms.p50") == "ms"
+
+
+def test_offline_graph_window_decomposes_the_padding():
+    """Rows of mixed length cost 1.5x, bucketing another 1.25x: 1.875x in all."""
+    before = {
+        m.OFFLINE_VALID_FRAMES: 1000.0,
+        m.OFFLINE_BATCHED_FRAMES: 1500.0,
+        m.OFFLINE_ENCODED_FRAMES: 2000.0,
+        m.OFFLINE_GRAPH_REPLAYS: 5.0,
+        m.OFFLINE_GRAPH_FALLBACKS: 1.0,
+    }
+    after = {
+        m.OFFLINE_VALID_FRAMES: 1800.0,
+        m.OFFLINE_BATCHED_FRAMES: 2700.0,
+        m.OFFLINE_ENCODED_FRAMES: 3500.0,
+        m.OFFLINE_GRAPH_REPLAYS: 8.0,
+        m.OFFLINE_GRAPH_FALLBACKS: 2.0,
+    }
+    out = m.offline_graph_window(before, after, {"budget": 1.0, "cold": 0.0})
+    assert out["offline_pad.length_mix"] == pytest.approx(1.5)
+    assert out["offline_pad.bucket"] == pytest.approx(1.25)
+    assert out["offline_pad.total"] == pytest.approx(1.875)
+    assert out["offline_graph.replays"] == 3 and out["offline_graph.fallbacks"] == 1
+    assert out["offline_graph.replay_ratio"] == pytest.approx(0.75)
+    # A reason that did not fire in the window adds no key.
+    assert out["offline_graph.fallbacks.budget"] == 1
+    assert "offline_graph.fallbacks.cold" not in out
+
+
+def test_offline_graph_window_is_empty_without_offline_forwards():
+    """A streaming window, or a backend without the counters, reports nothing
+    rather than a ratio of zeros."""
+    assert m.offline_graph_window({}, {}) == {}
+    same = {m.OFFLINE_VALID_FRAMES: 10.0, m.OFFLINE_GRAPH_REPLAYS: 2.0}
+    assert m.offline_graph_window(same, same) == {}
+
+
+@pytest.mark.parametrize(
+    "key,unit",
+    [
+        ("offline_pad.total", "ratio"),
+        ("offline_graph.replay_ratio", "ratio"),
+        ("offline_graph.pool_mib", "MiB"),
+        ("offline_graph.fallbacks.budget", "count"),
+    ],
+)
+def test_offline_graph_keys_are_informational_with_their_units(key, unit):
+    """Padding moves with the arrival pattern, so it informs a comparison and
+    never fails one."""
+    assert m.direction(key) == m.INFO
+    assert m.unit(key) == unit

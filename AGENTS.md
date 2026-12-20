@@ -396,8 +396,9 @@ extension cookbook for each axis.
   everything, including the overlap that may be the actual bug.
 
 ### CUDA graphs & kernels
-- **Reusing a CUDA-graph replay buffer's output.** One buffer per shape key; a returned tensor
-  is live only until the next replay *or capture*. Copy when a step can hit the same key twice.
+- **Reusing a CUDA-graph replay buffer's output.** One buffer per shape key — or, in the
+  offline cache, one shared by every key — so a returned tensor is live only until the next
+  replay *or capture* that writes it. Copy when a step can hit the same buffer twice.
 - **Keying a graph on how old a stream is rather than on what it holds.** The streaming
   `cache_t1` is the attention key extent and a graph-key axis, so it must be the cached
   length (`AttentionCacheManager.cached_frames`), not `req.offset`: they agree until

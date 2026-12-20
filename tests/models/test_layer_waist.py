@@ -1138,6 +1138,68 @@ class TestKernelAndTorchPathsAgree:
         tol = 1e-5 if dtype == torch.float32 else 2e-2
         torch.testing.assert_close(got, ref, rtol=tol, atol=tol)
 
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+    def test_ctc_projection_writes_into_out(self, dtype):
+        """``out=`` is an offline graph's static output: the same numbers, at its address.
+
+        Bit-equal, not close: the graph cache relies on a replay that writes in
+        place being identical to the eager forward that allocates.  fp32 takes
+        the torch path, which copies into ``out``.
+        """
+        from oasr.layers.ctc import CtcProjection
+
+        m = CtcProjection(64, 128).cuda().to(dtype)
+        x = torch.randn(3, 5, 64, device="cuda", dtype=dtype)
+        out = torch.empty(3, 5, 128, device="cuda", dtype=dtype)
+        with torch.no_grad():
+            want = m(x)
+            got = m(x, out=out)
+        assert got.data_ptr() == out.data_ptr()
+        assert torch.equal(got, want)
+
+    @pytest.mark.parametrize("arch", ["conformer", "zipformer"])
+    def test_forward_offline_writes_the_log_probs_into_out(self, arch):
+        """Through the whole model, as the offline graph cache calls it."""
+        model = _build(arch).eval().cuda().half()
+        features, lengths = _cpu_features(arch)
+        features, lengths = features.cuda().half(), lengths.cuda()
+        with torch.no_grad():
+            want, want_lens = model.forward_offline(features, lengths)
+            out = torch.empty_like(want)
+            got, got_lens = model.forward_offline(features, lengths, out=out)
+        assert got.data_ptr() == out.data_ptr()
+        assert torch.equal(got, want) and torch.equal(got_lens, want_lens)
+
+    def test_a_head_without_out_keeps_serving_forward_offline(self):
+        """A head written before ``out=`` existed is never handed it.
+
+        ``BaseHead`` is public, so a head out of the tree may have only
+        ``forward(hidden_states)``.  Handed ``out`` it would raise on every
+        offline forward; instead it returns its own tensor, which the offline
+        graph cache copies.
+        """
+        from oasr.models.base import BaseHead
+
+        class _OldHead(BaseHead):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, hidden_states):
+                return self.inner(hidden_states)
+
+        model = _build("conformer").eval().cuda().half()
+        features, lengths = _cpu_features("conformer")
+        features, lengths = features.cuda().half(), lengths.cuda()
+        with torch.no_grad():
+            want, _ = model.forward_offline(features, lengths)
+            model.ctc = _OldHead(model.ctc)  # ``head`` aliases ``ctc``
+            assert not model.head.takes_out
+            out = torch.full_like(want, float("nan"))
+            got, _ = model.forward_offline(features, lengths, out=out)
+        assert got.data_ptr() != out.data_ptr() and torch.equal(got, want)
+        assert out.isnan().all(), "the head wrote into an out it does not take"
+
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("stride", [1, 2])
     def test_dense_conv1d(self, dtype, stride):

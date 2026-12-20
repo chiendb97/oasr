@@ -99,6 +99,53 @@ def low_sample_percentiles(summary: Mapping[str, float]) -> List[str]:
     return sorted(flagged)
 
 
+#: The OASR engine's offline counters this module reads, by their exported
+#: names (``oasr/engine/metrics.py``).  Restated rather than imported: importing
+#: ``oasr`` pulls in torch, and ``report`` / ``compare`` must run without it.
+OFFLINE_VALID_FRAMES = "oasr_engine_offline_valid_frames_total"
+OFFLINE_BATCHED_FRAMES = "oasr_engine_offline_batched_frames_total"
+OFFLINE_ENCODED_FRAMES = "oasr_engine_offline_encoded_frames_total"
+OFFLINE_GRAPH_REPLAYS = "oasr_engine_offline_graph_replays_total"
+OFFLINE_GRAPH_FALLBACKS = "oasr_engine_offline_graph_fallbacks_total"
+
+
+def offline_graph_window(
+    before: Mapping[str, float],
+    after: Mapping[str, float],
+    fallbacks_by_reason: Optional[Mapping[str, float]] = None,
+) -> Dict[str, float]:
+    """Padding and graph coverage of the offline forwards between two counter readings.
+
+    ``before`` / ``after`` map counter names to absolute totals, with the
+    fallback counter summed over its reasons.  ``fallbacks_by_reason`` is the
+    window's per-reason delta when the backend can see it.  Empty when no
+    offline forward ran in the window.
+    """
+
+    def delta(name: str) -> float:
+        return float(after.get(name, 0.0)) - float(before.get(name, 0.0))
+
+    out: Dict[str, float] = {}
+    valid, batched, encoded = (
+        delta(OFFLINE_VALID_FRAMES),
+        delta(OFFLINE_BATCHED_FRAMES),
+        delta(OFFLINE_ENCODED_FRAMES),
+    )
+    if valid > 0 and batched > 0:
+        out["offline_pad.length_mix"] = batched / valid
+        out["offline_pad.bucket"] = encoded / batched
+        out["offline_pad.total"] = encoded / valid
+    replays, fallbacks = delta(OFFLINE_GRAPH_REPLAYS), delta(OFFLINE_GRAPH_FALLBACKS)
+    if replays + fallbacks > 0:
+        out["offline_graph.replays"] = replays
+        out["offline_graph.fallbacks"] = fallbacks
+        out["offline_graph.replay_ratio"] = replays / (replays + fallbacks)
+        for reason, n in sorted((fallbacks_by_reason or {}).items()):
+            if n > 0:
+                out[f"offline_graph.fallbacks.{reason}"] = float(n)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # The vocabulary
 # ---------------------------------------------------------------------------
@@ -201,6 +248,35 @@ METRICS: List[MetricDef] = [
         "ratio",
         INFO,
         "OASR engine: mean padded fraction of the batches it actually formed.",
+    ),
+    MetricDef(
+        "offline_pad.*",
+        "ratio",
+        INFO,
+        "OASR engine, offline: frame-weighted padding over the window.  length_mix = "
+        "batched / valid frames (rows of mixed length in one batch), bucket = encoded / "
+        "batched (padding to a captured graph shape), total = encoded / valid.",
+    ),
+    MetricDef(
+        "offline_graph.replay_ratio",
+        "ratio",
+        INFO,
+        "OASR engine, offline: forwards served by a CUDA-graph replay over all forwards "
+        "the graph cache saw in the window.",
+    ),
+    MetricDef(
+        "offline_graph.*_mib",
+        "MiB",
+        INFO,
+        "OASR engine, offline: graph memory at the window's end -- pool_mib is what "
+        "the captures' shared pool added, io_mib their static input/output buffers.",
+    ),
+    MetricDef(
+        "offline_graph.*",
+        "count",
+        INFO,
+        "OASR engine, offline: graph replays and eager fallbacks in the window, the "
+        "latter by reason when the backend can see it.",
     ),
     MetricDef(
         "server_samples_dropped",

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 from oasr.layers.ctc import CtcProjection
@@ -37,6 +39,14 @@ class CTCHead(BaseHead):
         # map straight onto the projection's ``weight`` / ``bias`` parameters.
         self.ctc_lo = CtcProjection(encoder_output_size, vocab_size)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Project + log-softmax encoder hidden states ``(B, T, D)`` → ``(B, T, V)``."""
-        return self.ctc_lo(hidden_states)
+    #: The fused GEMM + log-softmax writes straight into ``out``.
+    takes_out = True
+
+    def forward(
+        self, hidden_states: torch.Tensor, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """Project + log-softmax encoder hidden states ``(B, T, D)`` → ``(B, T, V)``.
+
+        ``out``, when given, receives them and is returned.
+        """
+        return self.ctc_lo(hidden_states, out=out)

@@ -641,6 +641,7 @@ where `.n` is the sample count.
 | `client_cpu_pct.max`, `client_loop_lag_ms.*` (network backends) | %, ms | Informational |
 | `achieved_ratio` | ratio | Higher |
 | `queue_wait_ms.*`, `batch_size_observed.*` | ms, count | Lower / informational |
+| `offline_pad.{length_mix,bucket,total}`, `offline_graph.*` (OASR backends, offline) | ratio, count, MiB | Informational |
 | `first_partial_ms.*`, `final_latency_ms.*`, `emission_delay_ms.*`, `late_chunk_pct` | ms, % | Lower |
 | `cpu_pct.*`, `gpu_util_pct.*`, `gpu_power_w.*` | %, W | Informational |
 | `rss_mb.*`, `gpu_mem_mb.*`, `gpu_alloc_mb.max`, `energy_j`, `energy_j_per_audio_h` | MiB, J | Lower |

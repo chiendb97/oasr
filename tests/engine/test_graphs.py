@@ -22,6 +22,7 @@ gated by the module-level ``cuda`` marker.
 from __future__ import annotations
 
 import gc
+import weakref
 
 import pytest
 import torch
@@ -880,6 +881,335 @@ class TestTheGraphPoolLeavesRoomForEager:
         gc.collect()
         torch.cuda.empty_cache()
         assert before - _free_gib(dev) < 0.05, "the released captures kept their pool"
+
+
+class _WideHead(_Encoder):
+    """A vocabulary-wide output, so outputs dominate a capture the way log-probs do.
+
+    U2++'s are 98 % of a pool whose captures each hold their own: 7.34 of
+    7.47 GiB over 55 lengths at B=32.
+    """
+
+    def __init__(self, vocab=4096, **kw):
+        super().__init__(**kw)
+        self.head = torch.nn.Linear(self.out.out_features, vocab)
+
+    def forward_offline(self, features, lengths):
+        x, out_lengths = super().forward_offline(features, lengths)
+        return torch.log_softmax(self.head(x), dim=-1), out_lengths
+
+
+class _InPlaceHead(_WideHead):
+    """Takes ``out=`` and builds its log-probs there, as ``BaseAsrModel.forward_offline`` does.
+
+    ``outs`` records the address each call was handed (``None`` when eager).
+    """
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.outs = []
+
+    def forward_offline(self, features, lengths, out=None):
+        x, out_lengths = _Encoder.forward_offline(self, features, lengths)
+        self.outs.append(None if out is None else out.data_ptr())
+        rows = x.reshape(-1, x.size(-1))
+        flat = None if out is None else out.view(-1, out.size(-1))
+        logits = torch.addmm(self.head.bias, rows, self.head.weight.t(), out=flat)
+        logits.sub_(logits.logsumexp(dim=-1, keepdim=True))
+        return logits.view(x.size(0), x.size(1), -1), out_lengths
+
+
+class _IgnoresOut(_WideHead):
+    """Takes ``out=`` and returns a tensor of its own anyway."""
+
+    def forward_offline(self, features, lengths, out=None):
+        return super().forward_offline(features, lengths)
+
+
+def _padded_oracle(enc, feats, lens, b_bucket, t_bucket):
+    """Eager at the captured shape: the replay's exact input, rows past ``B`` at length 1."""
+    b, t, f = feats.shape
+    padded = torch.zeros(b_bucket, t_bucket, f, device=feats.device, dtype=feats.dtype)
+    padded[:b, :t] = feats
+    plens = torch.ones(b_bucket, device=feats.device, dtype=lens.dtype)
+    plens[:b] = lens
+    out, out_lens = enc.forward_offline(padded, plens)
+    return out[:b], out_lens[:b]
+
+
+def _pool_live_bytes(pool) -> int:
+    """Bytes allocated -- live, not merely cached -- in one private graph pool."""
+    return sum(
+        block["size"]
+        for segment in torch.cuda.memory_snapshot()
+        if tuple(segment["segment_pool_id"]) == tuple(pool)
+        for block in segment["blocks"]
+        if block["state"] == "active_allocated"
+    )
+
+
+def _poison(cache: GraphedOfflineForward) -> None:
+    """Fill every byte of every shared buffer with what a stale replay could leave."""
+    for buf in cache._buffers.values():
+        if buf.buf is not None:
+            buf.buf.fill_(float("nan") if buf.buf.is_floating_point() else 7919)
+
+
+@pytest.mark.cuda
+class TestSharedStaticBuffers:
+    """Every capture views one buffer per role, and the pool keeps no outputs.
+
+    Per-shape buffers made the pool the sum of every capture's outputs: U2++'s
+    330-shape start-up plan held 14.6 GiB of pool and 0.9 GiB of inputs, against
+    a largest forward of 1.6 GiB.  Sharing is only sound because :meth:`run`
+    rewrites a capture's whole input view before each replay and the graph
+    writes its whole output view, so these tests check both against eager, with
+    shapes interleaved and with the buffers poisoned between replays.
+    """
+
+    _SHAPES = [(1, 100), (3, 64), (4, 200), (2, 128), (4, 70)]
+
+    def _startup(self, enc, **kw):
+        kw.setdefault("batch_buckets", [1, 2, 4])
+        kw.setdefault("frame_buckets", [64, 128, 192, 256])
+        c = _cache(capture_mode="startup", **kw)
+        with torch.no_grad():
+            taken = c.prewarm(FUSED, enc.forward_offline, 16, torch.float32, c.plan())
+        assert taken == c.planned == len(c.plan())
+        return c
+
+    def test_every_shape_views_one_buffer_per_role(self):
+        dev = torch.device("cuda")
+        c = self._startup(_WideHead().to(dev).eval())
+        states = list(c._captured.values())
+        for field in ("features", "lengths", "out", "out_lengths"):
+            views = [getattr(s, field) for s in states]
+            ptrs = {v.untyped_storage().data_ptr() for v in views}
+            assert len(ptrs) == 1, f"{field}: {len(ptrs)} buffers for {len(states)} captures"
+            # At offset 0, so as aligned as a buffer of its own would have been.
+            assert all(v.data_ptr() == v.untyped_storage().data_ptr() for v in views), field
+        # The plan's widest batch sized each buffer once: one generation apiece.
+        assert {b.generation for b in c._buffers.values()} == {1}
+        assert c.io_bytes == sum(int(b.buf.nbytes) for b in c._buffers.values())
+        assert c.stats()["io_bytes"] == float(c.io_bytes)
+
+    def test_shapes_replayed_alternately_match_eager(self):
+        """Interleaved, so every replay follows a *different* shape's use of the buffers."""
+        torch.manual_seed(0)
+        dev = torch.device("cuda")
+        enc = _WideHead().to(dev).eval()
+        c = self._startup(enc)
+        hits = c.hits
+        with torch.no_grad():
+            for _ in range(2):
+                for b, t in self._SHAPES:
+                    feats = torch.randn(b, t, 16, device=dev)
+                    lens = torch.randint(1, t + 1, (b,), device=dev, dtype=torch.int32)
+                    got = c.run(FUSED, enc.forward_offline, feats, lens)
+                    assert got is not None, (b, t)
+                    want = _padded_oracle(
+                        enc, feats, lens, c.pick_batch_bucket(b), c.frame_bucket(t)
+                    )
+                    assert torch.equal(got[0], want[0]), (b, t)
+                    assert torch.equal(got[1], want[1]), (b, t)
+        assert c.hits - hits == 2 * len(self._SHAPES)
+
+    def test_poisoned_buffers_never_reach_a_replay(self):
+        """NaN everywhere in the shared buffers between replays changes nothing.
+
+        A replay that read one stale element -- a padded row, a tail frame, a
+        length -- would turn it into NaN or a different number here.
+        """
+        torch.manual_seed(1)
+        dev = torch.device("cuda")
+        enc = _WideHead().to(dev).eval()
+        c = self._startup(enc)
+        with torch.no_grad():
+            for b, t in self._SHAPES:
+                feats = torch.randn(b, t, 16, device=dev)
+                lens = torch.full((b,), t, device=dev, dtype=torch.int32)
+                _poison(c)
+                got = c.run(FUSED, enc.forward_offline, feats, lens)
+                assert got is not None
+                want = _padded_oracle(enc, feats, lens, c.pick_batch_bucket(b), c.frame_bucket(t))
+                assert torch.isfinite(got[0]).all(), (b, t)
+                assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1]), (b, t)
+
+    def test_a_forward_that_takes_out_writes_the_shared_buffer_itself(self):
+        """The CTC head's route: the graph holds no copy, and the numbers are the same."""
+        torch.manual_seed(4)
+        dev = torch.device("cuda")
+        enc = _InPlaceHead().to(dev).eval()
+        c = self._startup(enc)
+        handed = c._buffers[f"{FUSED}.out"].buf.data_ptr()
+        # Every capture was handed the shared buffer; every warm-up, nothing.
+        assert set(enc.outs) == {None, handed}
+        assert enc.outs.count(handed) == c.num_captured == 12
+        with torch.no_grad():
+            for b, t in self._SHAPES:
+                feats = torch.randn(b, t, 16, device=dev)
+                lens = torch.full((b,), t, device=dev, dtype=torch.int32)
+                got = c.run(FUSED, enc.forward_offline, feats, lens)
+                want = _padded_oracle(enc, feats, lens, c.pick_batch_bucket(b), c.frame_bucket(t))
+                assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1]), (b, t)
+
+    def test_a_forward_that_ignores_out_is_still_copied(self):
+        """Taking ``out=`` is a promise the cache checks, not one it trusts.
+
+        Poisoned between replays, an output buffer nothing wrote would come
+        back as NaN.
+        """
+        torch.manual_seed(5)
+        dev = torch.device("cuda")
+        enc = _IgnoresOut().to(dev).eval()
+        c = self._startup(enc)
+        with torch.no_grad():
+            for b, t in self._SHAPES:
+                feats = torch.randn(b, t, 16, device=dev)
+                lens = torch.full((b,), t, device=dev, dtype=torch.int32)
+                _poison(c)
+                got = c.run(FUSED, enc.forward_offline, feats, lens)
+                want = _padded_oracle(enc, feats, lens, c.pick_batch_bucket(b), c.frame_bucket(t))
+                assert torch.equal(got[0], want[0]), (b, t)
+
+    def test_a_returned_output_survives_the_next_replay(self):
+        """The shared output buffer is rewritten by every replay; what ``run``
+        returned must not be a view of it."""
+        torch.manual_seed(2)
+        dev = torch.device("cuda")
+        enc = _WideHead().to(dev).eval()
+        c = self._startup(enc)
+        with torch.no_grad():
+            first = c.run(FUSED, enc.forward_offline, *_batch(2, 128, dev))
+            held = first[0].clone()
+            c.run(FUSED, enc.forward_offline, *_batch(4, 256, dev))
+        assert torch.equal(first[0], held)
+
+    def test_the_pool_keeps_one_forward_not_every_output(self):
+        """Longest first, every later capture fits in what the first one left.
+
+        Holding its own output, each would add that output's bytes: here
+        4 x T/2 x 8192 fp32, 32 MiB at T=512 and 112 MiB over the seven
+        shorter lengths.
+        """
+        dev = torch.device("cuda")
+        enc = _WideHead(vocab=8192).to(dev).eval()
+        torch.cuda.empty_cache()
+        c = self._startup(enc, batch_buckets=[4], frame_buckets=list(range(64, 513, 64)))
+        states = [c._captured[(FUSED, 4, t)] for t in range(512, 63, -64)]
+        outputs = [s.out.nbytes for s in states]
+        assert sum(outputs[1:]) > 100 * _MIB, "the outputs are too small to tell anything"
+        later = sum(s.nbytes for s in states[1:])
+        assert later <= 8 * _MIB, f"later captures added {later / _MIB:.0f} MiB to the pool"
+        largest = int(c.stats()["largest_forward_gib"] * 1024**3)
+        assert c.pool_bytes <= largest + 64 * _MIB
+        # One output buffer, sized for the largest output, not their sum.
+        assert c.io_bytes < outputs[0] + 4 * _MIB
+        c.release()
+
+    def test_a_longer_shape_grows_a_new_generation_the_old_captures_keep(self):
+        """A lazy cache cannot size for shapes it has not seen.  A capture that
+        does not fit takes a new buffer; the captures viewing the old one keep it
+        alive and still replay correctly, and it is dropped with the last of them."""
+        torch.manual_seed(3)
+        dev = torch.device("cuda")
+        enc = _WideHead().to(dev).eval()
+        c = _cache(frame_granularity=64, batch_buckets=[2], max_captures=2, evict_lru=True)
+        with torch.no_grad():
+            short = _batch(2, 64, dev)
+            assert c.run(FUSED, enc.forward_offline, *short) is not None
+            first = weakref.ref(c._buffers[f"{FUSED}.out"].buf)
+            long_ = _batch(2, 320, dev)
+            assert c.run(FUSED, enc.forward_offline, *long_) is not None
+            assert c._buffers[f"{FUSED}.out"].generation == 2
+            assert first() is not None, "the short capture's view should hold its buffer"
+            # The short capture's buffer is still held, and still counted.
+            assert (f"{FUSED}.out", 1) in c._io_sizes and (f"{FUSED}.out", 2) in c._io_sizes
+            assert c.io_bytes == sum(c._io_sizes.values())
+            # The old generation still serves its capture, bit-exactly.
+            for feats, lens in (short, long_, short):
+                got = c.run(FUSED, enc.forward_offline, feats, lens)
+                want = _padded_oracle(enc, feats, lens, 2, c.frame_bucket(feats.size(1)))
+                assert torch.equal(got[0], want[0])
+            # Evicting the short capture's slot drops its generation from the count.
+            assert c.run(FUSED, enc.forward_offline, *_batch(2, 192, dev)) is not None
+            assert c.run(FUSED, enc.forward_offline, *_batch(2, 128, dev)) is not None
+        assert c.evictions == 2
+        gc.collect()
+        assert first() is None, "the last capture viewing it is gone, so must it be"
+        assert (f"{FUSED}.out", 1) not in c._io_sizes, "a dead generation is still counted"
+        live = {k for s in c._captured.values() for k in s.io_keys}
+        assert all(gen == c._buffers[role].generation for role, gen in live)
+        assert c.io_bytes == sum(int(b.buf.nbytes) for b in c._buffers.values())
+
+    def test_no_capture_keeps_a_block_of_the_pool_live(self):
+        """Live bytes, not reserved ones: what a capture returns is outside the pool.
+
+        Twelve captures leave as much allocated in the pool as one does -- the
+        cuBLASLt workspace the capture stream took there, 32 MiB on sm_90 --
+        and nothing per capture.  Holding their own outputs, these twelve kept
+        another 37 MiB live in it.
+        """
+        dev = torch.device("cuda")
+        enc = _WideHead().to(dev).eval()
+        one = _cache(capture_mode="startup", batch_buckets=[4], frame_buckets=[256])
+        with torch.no_grad():
+            assert one.prewarm(FUSED, enc.forward_offline, 16, torch.float32, one.plan()) == 1
+        floor = _pool_live_bytes(one._pool)
+        one.release()
+        c = self._startup(enc)
+        assert c.num_captured == 12
+        assert _pool_live_bytes(c._pool) == floor
+        c.release()
+
+    def test_release_drops_the_buffers(self):
+        """Weakly referenced, so nothing else -- a view a capture leaked -- can hold one."""
+        dev = torch.device("cuda")
+        enc = _WideHead().to(dev).eval()
+        c = self._startup(enc)
+        refs = [weakref.ref(b.buf) for b in c._buffers.values()]
+        assert len(refs) == 4 and c.io_bytes > 0
+        c.release()
+        gc.collect()
+        assert c.io_bytes == 0 and c._buffers == {}
+        assert all(r() is None for r in refs), "a shared buffer outlived release"
+
+    def test_what_the_output_buffer_grows_by_counts_against_the_reserve(self, monkeypatch):
+        """Once, when it grows: a capture that fits the buffer as it is pays nothing."""
+        import oasr.engine.offline_graph as offline_graph
+
+        dev = torch.device("cuda")
+        enc = _WideHead(vocab=16384).to(dev).eval()
+        out_bytes = 4 * 256 * 16384 * 4  # (4, 512 // 2, V) fp32: 64 MiB
+
+        def leaves_half_the_growth(c):
+            # Free enough for the forward, the reserve, and half of the growth.
+            def read(device):
+                largest = c._largest_forward_bytes
+                floor = max(
+                    offline_graph.MIN_ACTIVATION_RESERVE_BYTES,
+                    int(c._eager_reserve_factor * largest),
+                )
+                return floor + largest + out_bytes // 2, 0
+
+            return read
+
+        c = _cache(frame_granularity=64, batch_buckets=[4])
+        monkeypatch.setattr(offline_graph, "read_device_memory", leaves_half_the_growth(c))
+        with torch.no_grad():
+            assert c.run(FUSED, enc.forward_offline, *_batch(4, 512, dev)) is None
+        assert c.fallback_budget == 1 and c.captures == 0
+        assert f"{FUSED}.out" not in c._buffers, "a refused capture grew the output buffer"
+
+        c = _cache(frame_granularity=64, batch_buckets=[4])
+        monkeypatch.undo()
+        with torch.no_grad():
+            assert c.run(FUSED, enc.forward_offline, *_batch(4, 512, dev)) is not None
+            monkeypatch.setattr(offline_graph, "read_device_memory", leaves_half_the_growth(c))
+            assert c.run(FUSED, enc.forward_offline, *_batch(4, 448, dev)) is not None
+        assert c.captures == 2 and c.fallback_budget == 0
+        assert c._buffers[f"{FUSED}.out"].generation == 1
+        c.release()
 
 
 # --------------------------------------------------------------------------

@@ -489,6 +489,13 @@ impl PyEngine {
         };
         Some(EngineSnapshot {
             counters: get_f64("counters"),
+            // Absent from an engine that predates keyed counters: empty, not an error.
+            keyed_counters: dict
+                .get_item("keyed_counters")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok())
+                .unwrap_or_default(),
             gauges: get_f64("gauges"),
             hist: dict
                 .get_item("hist")

@@ -398,6 +398,12 @@ class BaseHead(nn.Module, ABC):
     """
 
     decode_type: DecodeType = "ctc"
+    #: Whether :meth:`forward` also takes ``out=``, a tensor to write its output
+    #: into and return.  :meth:`BaseAsrModel.forward_offline` passes it only to
+    #: a head that declares it, so a head written without it keeps working; the
+    #: offline graph cache then copies that head's output into its static
+    #: buffer instead, which costs ~1.5 % of a wide forward (U2++, B=32).
+    takes_out: ClassVar[bool] = False
 
     @abstractmethod
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -913,10 +919,22 @@ class BaseAsrModel(nn.Module, ABC):
 
     # -- encoder + head fused (CTC fast path; CUDA-graph captured) -------------
     def forward_offline(
-        self, features: torch.Tensor, lengths: torch.Tensor
+        self,
+        features: torch.Tensor,
+        lengths: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Batched offline forward → ``(log_probs (B, T, V), out_lengths (B,))``."""
+        """Batched offline forward → ``(log_probs (B, T, V), out_lengths (B,))``.
+
+        ``out`` is where a head that declares :attr:`BaseHead.takes_out` writes
+        the log-probs: the offline graph cache passes its shared output buffer
+        so that the graph does not copy them there
+        (:class:`~oasr.engine.offline_graph.GraphedOfflineForward`).  Any other
+        head returns a tensor of its own, which that cache copies.
+        """
         hidden, out_lengths = self.encode_offline(features, lengths)
+        if out is not None and getattr(self.head, "takes_out", False):
+            return self.head(hidden, out=out), out_lengths
         return self.head(hidden), out_lengths
 
     def forward_offline_packed(

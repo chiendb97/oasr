@@ -529,19 +529,25 @@ class OfflineExecutor(Executor):
         return self._scheduler.num_waiting_offline
 
     def record_gauges(self, metrics) -> None:
-        """Report decode-slot occupancy.
+        """Report decode-slot occupancy and the offline graph cache's counters.
 
         A capacity of ``0`` means "no ceiling applies" — either the family is
         one-shot and parks nothing, or no ceiling was configured.  Reported as
         zero rather than omitted so the series exists from startup: a missing
         series and a scrape failure look identical on a dashboard, and a flat
         zero does not.
+
+        The graph cache counts for itself, so its totals are read here, at
+        drain time, rather than recorded per forward.
         """
         capacity = 0.0
         if self._op.strategy.incremental and self._max_decode_slots is not None:
             capacity = float(self._max_decode_slots)
         metrics.set_gauge(m.DECODE_SLOTS_IN_USE, float(len(self._pending)))
         metrics.set_gauge(m.DECODE_SLOTS_CAPACITY, capacity)
+        graphs = getattr(self._mr, "offline_graphs", None)
+        if graphs is not None:
+            metrics.record_offline_graphs(graphs.stats())
 
     def find_request(self, request_id: str) -> Optional[Request]:
         req = self._pending.get(request_id)
@@ -1109,11 +1115,42 @@ class OfflineExecutor(Executor):
         hook = getattr(self._mr, "encoder_conditioning", None)
         conditioning = None if hook is None else hook(chunk, features.device)
         extra = () if conditioning is None else (conditioning,)
+        encoded_before = getattr(self._mr, "offline_encoded_frames", 0)
         with self._capture_deferral():
             enc_out, output_lengths = self._forward_for(consumes, features, lengths, extra)
         nvtx_pop()
         self._metrics.observe_stage("offline.encode", time.perf_counter() - t0)
+        self._count_frames(chunk, features, consumes, encoded_before)
         return enc_out, output_lengths
+
+    def _count_frames(
+        self,
+        chunk: List[Request],
+        features: torch.Tensor,
+        consumes: str,
+        encoded_before: int,
+    ) -> None:
+        """Count this forward's valid, batched and encoded frames.
+
+        Host integers only: ``num_frames`` is stamped at admission and the rest
+        are tensor shapes, so this adds no device read.  A row's valid frames
+        are capped at the batch width, which they can only pass when
+        ``num_frames`` is an estimate (``snip_edges=False``) that ran one long.
+        """
+        if not self._metrics.enabled:
+            return
+        rows, frames = int(features.size(0)), int(features.size(1))
+        valid = sum(min(int(r.num_frames), frames) for r in chunk)
+        if self._packed(consumes):
+            # Gapless: the packed row holds the valid frames and nothing else.
+            encoded = valid
+        else:
+            encoded = getattr(self._mr, "offline_encoded_frames", 0) - encoded_before
+        self._metrics.observe_offline_frames(valid, rows * frames, encoded)
+
+    def _packed(self, consumes: str) -> bool:
+        """Whether :meth:`_forward_for` takes the packed forward for ``consumes``."""
+        return self._enable_packing and consumes not in ("hidden", "both")
 
     def _capture_deferral(self) -> ContextManager[None]:
         """Defer new offline-graph captures while a full batch waits behind this one.
@@ -1162,7 +1199,7 @@ class OfflineExecutor(Executor):
             # hidden states (decoder cross-attention memory).
             hidden, output_lengths = self._mr.encode_offline(features, lengths, *extra)
             enc_out = EncodeOutput(hidden=hidden, log_probs=self._mr.apply_head(hidden))
-        elif self._enable_packing:
+        elif self._packed(consumes):
             # The engine refuses packing for a model that conditions its encoder.
             enc_out, output_lengths = self._mr.forward_offline_packed(features, lengths)
         else:

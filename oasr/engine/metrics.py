@@ -41,7 +41,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +85,47 @@ AUDIO_SECONDS_SKIPPED = "oasr_engine_audio_seconds_skipped_total"
 #: (``RequestOutput.search_overflow``): the transcript may be missing words.
 SEARCH_OVERFLOW = "oasr_engine_search_overflow_total"
 SAMPLES_DROPPED = "oasr_engine_metric_samples_dropped_total"
+
+#: Offline encoder work in feature frames, counted at three points.  ``valid``
+#: is real audio.  ``batched`` is what the scheduler's micro-batch spans (rows x
+#: its longest row), so ``batched / valid`` is the padding that mixing lengths in
+#: one batch costs.  ``encoded`` is what the encoder actually ran: the batch
+#: after the offline graph cache padded it to a captured shape on both axes, or
+#: the valid frames alone for a packed batch.  ``encoded / batched`` is then what
+#: bucketing costs.  Totals rather than a per-batch histogram, so that a ratio
+#: of two rates is the frame-weighted padding over any window and any number of
+#: replicas.
+OFFLINE_VALID_FRAMES = "oasr_engine_offline_valid_frames_total"
+OFFLINE_BATCHED_FRAMES = "oasr_engine_offline_batched_frames_total"
+OFFLINE_ENCODED_FRAMES = "oasr_engine_offline_encoded_frames_total"
+
+#: The offline forward graph cache (``oasr/engine/offline_graph.py``).  Every
+#: forward it does not replay is counted under one ``reason``, so a cache that
+#: has quietly stopped serving shows up as fallbacks rather than as a slowdown
+#: nobody can attribute.
+OFFLINE_GRAPH_REPLAYS = "oasr_engine_offline_graph_replays_total"
+OFFLINE_GRAPH_FALLBACKS = "oasr_engine_offline_graph_fallbacks_total"
+OFFLINE_GRAPH_CAPTURES = "oasr_engine_offline_graph_captures_total"
+OFFLINE_GRAPH_EVICTIONS = "oasr_engine_offline_graph_evictions_total"
+OFFLINE_GRAPH_SHAPES = "oasr_engine_offline_graph_shapes"
+OFFLINE_GRAPH_PLANNED_SHAPES = "oasr_engine_offline_graph_planned_shapes"
+OFFLINE_GRAPH_POOL_BYTES = "oasr_engine_offline_graph_pool_bytes"
+OFFLINE_GRAPH_IO_BYTES = "oasr_engine_offline_graph_io_bytes"
+OFFLINE_GRAPH_STARTUP_SECONDS = "oasr_engine_offline_graph_startup_capture_seconds"
+
+#: The ``reason`` values of :data:`OFFLINE_GRAPH_FALLBACKS`, one per
+#: ``fallback_<reason>`` counter of ``GraphedOfflineForward``.  A closed set,
+#: because a label value is a time series.
+OFFLINE_GRAPH_FALLBACK_REASONS = (
+    "oversized",
+    "saturated",
+    "failed",
+    "disabled",
+    "budget",
+    "cold",
+    "deferred",
+    "unplanned",
+)
 
 GPU_MEMORY_USED = "oasr_gpu_memory_used_bytes"
 GPU_MEMORY_TOTAL = "oasr_gpu_memory_total_bytes"
@@ -131,6 +172,7 @@ class EngineMetrics:
 
     __slots__ = (
         "_counters",
+        "_keyed_counters",
         "_gauges",
         "_hist",
         "_keyed_hist",
@@ -142,6 +184,7 @@ class EngineMetrics:
 
     def __init__(self, device: Any = None) -> None:
         self._counters: Dict[str, float] = {}
+        self._keyed_counters: Dict[str, Dict[str, float]] = {}
         self._gauges: Dict[str, float] = {}
         self._hist: Dict[str, List[float]] = {}
         self._keyed_hist: Dict[str, Dict[str, List[float]]] = {}
@@ -162,6 +205,26 @@ class EngineMetrics:
     def incr(self, name: str, value: float = 1.0) -> None:
         """Add to a monotonic counter."""
         self._counters[name] = self._counters.get(name, 0.0) + value
+
+    def set_counter(self, name: str, total: float, key: Optional[str] = None) -> None:
+        """Set a monotonic counter to a total some other object keeps.
+
+        For a component that already counts for itself (the offline graph
+        cache does, for its debug log) and is read at drain time, so the hot
+        path pays nothing for being exported.  The drain protocol carries
+        absolute totals anyway; this only says the total was not summed here.
+
+        ``key`` is the value of the one extra label the counter carries, which
+        ``oasr_metrics::keyed_label_for`` names on the Rust side, as it does
+        for keyed histograms.
+        """
+        if key is None:
+            self._counters[name] = float(total)
+            return
+        by_key = self._keyed_counters.get(name)
+        if by_key is None:
+            by_key = self._keyed_counters[name] = {}
+        by_key[key] = float(total)
 
     def set_gauge(self, name: str, value: float) -> None:
         """Set a gauge to its current value."""
@@ -240,6 +303,35 @@ class EngineMetrics:
         padded = longest * n
         self.observe(BATCH_PADDING_RATIO, 1.0 - (sum(lengths) / padded))
 
+    def observe_offline_frames(self, valid: int, batched: int, encoded: int) -> None:
+        """Count one offline encoder forward's frames at the three points.
+
+        All three are host integers: the requests' frame counts and two tensor
+        *shapes*.  See :data:`OFFLINE_VALID_FRAMES` for what each one is.
+        """
+        self.incr(OFFLINE_VALID_FRAMES, float(valid))
+        self.incr(OFFLINE_BATCHED_FRAMES, float(batched))
+        self.incr(OFFLINE_ENCODED_FRAMES, float(encoded))
+
+    def record_offline_graphs(self, stats: Mapping[str, float]) -> None:
+        """Export ``GraphedOfflineForward.stats()``, read at drain time.
+
+        The cache keeps its own totals, so they are set here rather than
+        summed: replaying a drain twice still double-counts nothing.
+        """
+        self.set_counter(OFFLINE_GRAPH_REPLAYS, stats.get("hits", 0.0))
+        self.set_counter(OFFLINE_GRAPH_CAPTURES, stats.get("captures", 0.0))
+        self.set_counter(OFFLINE_GRAPH_EVICTIONS, stats.get("evictions", 0.0))
+        for reason in OFFLINE_GRAPH_FALLBACK_REASONS:
+            self.set_counter(
+                OFFLINE_GRAPH_FALLBACKS, stats.get(f"fallback_{reason}", 0.0), key=reason
+            )
+        self.set_gauge(OFFLINE_GRAPH_SHAPES, stats.get("captured_shapes", 0.0))
+        self.set_gauge(OFFLINE_GRAPH_PLANNED_SHAPES, stats.get("planned_shapes", 0.0))
+        self.set_gauge(OFFLINE_GRAPH_POOL_BYTES, stats.get("pool_bytes", 0.0))
+        self.set_gauge(OFFLINE_GRAPH_IO_BYTES, stats.get("io_bytes", 0.0))
+        self.set_gauge(OFFLINE_GRAPH_STARTUP_SECONDS, stats.get("startup_capture_s", 0.0))
+
     def observe_queue_wait(self, mode: str, requests: Any) -> None:
         """Record how long each request in ``requests`` waited for admission."""
         now = time.monotonic()
@@ -283,7 +375,8 @@ class EngineMetrics:
 
         Counters and gauges are returned as **absolute** values and are not
         cleared; the front-end replays them with ``Counter::absolute`` /
-        ``Gauge::set``, so the protocol is idempotent.
+        ``Gauge::set``, so the protocol is idempotent.  ``keyed_counters`` are
+        counters with one extra label, ``{metric: {label value: total}}``.
         """
         with self._lock:
             hist = self._hist
@@ -292,6 +385,7 @@ class EngineMetrics:
             self._keyed_hist = {}
             return {
                 "counters": dict(self._counters),
+                "keyed_counters": {k: dict(v) for k, v in self._keyed_counters.items()},
                 "gauges": dict(self._gauges),
                 "hist": hist,
                 "keyed_hist": keyed,
@@ -315,6 +409,9 @@ class NullMetrics(EngineMetrics):
     def incr(self, name: str, value: float = 1.0) -> None:
         pass
 
+    def set_counter(self, name: str, total: float, key: Optional[str] = None) -> None:
+        pass
+
     def set_gauge(self, name: str, value: float) -> None:
         pass
 
@@ -333,6 +430,12 @@ class NullMetrics(EngineMetrics):
     def observe_padding(self, lengths: List[int]) -> None:
         pass
 
+    def observe_offline_frames(self, valid: int, batched: int, encoded: int) -> None:
+        pass
+
+    def record_offline_graphs(self, stats: Mapping[str, float]) -> None:
+        pass
+
     def observe_queue_wait(self, mode: str, requests: Any) -> None:
         pass
 
@@ -340,7 +443,7 @@ class NullMetrics(EngineMetrics):
         pass
 
     def snapshot(self) -> Dict[str, Any]:
-        return {"counters": {}, "gauges": {}, "hist": {}, "keyed_hist": {}}
+        return {"counters": {}, "keyed_counters": {}, "gauges": {}, "hist": {}, "keyed_hist": {}}
 
 
 def build_metrics(device: Any = None, enabled: Optional[bool] = None) -> EngineMetrics:
