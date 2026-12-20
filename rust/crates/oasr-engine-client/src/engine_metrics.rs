@@ -142,6 +142,8 @@ impl TickHandles {
 pub struct EngineSnapshot {
     /// Monotonic totals, absolute.
     pub counters: HashMap<String, f64>,
+    /// Monotonic totals carrying one extra label, keyed by that label's value.
+    pub keyed_counters: HashMap<String, HashMap<String, f64>>,
     pub gauges: HashMap<String, f64>,
     /// Histogram samples since the previous drain.
     pub hist: HashMap<String, Vec<f64>>,
@@ -152,6 +154,7 @@ pub struct EngineSnapshot {
 impl EngineSnapshot {
     pub fn is_empty(&self) -> bool {
         self.counters.is_empty()
+            && self.keyed_counters.is_empty()
             && self.gauges.is_empty()
             && self.hist.is_empty()
             && self.keyed_hist.is_empty()
@@ -166,6 +169,15 @@ pub(crate) fn replay(snapshot: &EngineSnapshot, labels: &EngineLabels) {
         // Truncation is against the running total, so it never accumulates.
         metrics::counter!(clone_name(name), labels.iter()).absolute(*value as u64);
     }
+    for (name, by_key) in &snapshot.keyed_counters {
+        let Some(label_key) = keyed_label(name) else {
+            continue;
+        };
+        for (key, value) in by_key {
+            metrics::counter!(clone_name(name), labels.with(label_key, key.clone()))
+                .absolute(*value as u64);
+        }
+    }
     for (name, value) in &snapshot.gauges {
         metrics::gauge!(clone_name(name), labels.iter()).set(*value);
     }
@@ -176,16 +188,7 @@ pub(crate) fn replay(snapshot: &EngineSnapshot, labels: &EngineLabels) {
         }
     }
     for (name, by_key) in &snapshot.keyed_hist {
-        let Some(label_key) = om::keyed_label_for(name) else {
-            // Recording it unlabelled would merge every key into one series —
-            // a plausible number that is not any key's distribution.  Drop it
-            // and say so; a missing series with a warning is diagnosable, a
-            // silently-merged one is not.
-            warn!(
-                metric = %name,
-                "engine reported a keyed histogram with no declared label in oasr-metrics; \
-                 dropping it rather than merging its keys into one series"
-            );
+        let Some(label_key) = keyed_label(name) else {
             continue;
         };
         for (key, samples) in by_key {
@@ -195,6 +198,24 @@ pub(crate) fn replay(snapshot: &EngineSnapshot, labels: &EngineLabels) {
             }
         }
     }
+}
+
+/// The label a keyed engine series carries, or `None` (with a warning) when
+/// `oasr-metrics` declares none for it.
+///
+/// Recording it unlabelled would merge every key into one series — a
+/// plausible number that is not any key's value.  Drop it and say so; a
+/// missing series with a warning is diagnosable, a silently-merged one is not.
+fn keyed_label(name: &str) -> Option<&'static str> {
+    let label = om::keyed_label_for(name);
+    if label.is_none() {
+        warn!(
+            metric = %name,
+            "engine reported a keyed metric with no declared label in oasr-metrics; \
+             dropping it rather than merging its keys into one series"
+        );
+    }
+    label
 }
 
 /// The metric macros want an owned name when it is not a literal.
@@ -240,6 +261,50 @@ mod tests {
             .map(|l| l.value().to_owned())
             .collect();
         assert_eq!(values, vec!["e0", om::UNKNOWN, om::UNKNOWN]);
+    }
+
+    /// A keyed counter reaches the exporter under the label `oasr-metrics`
+    /// declares for it, as an absolute total: replaying one snapshot twice
+    /// changes nothing.  One with no declared label is dropped, not merged
+    /// into an unlabelled series.
+    #[test]
+    fn keyed_counters_replay_under_their_declared_label() {
+        let recorder = om::builder().unwrap().build_recorder();
+        let handle = recorder.handle();
+        let mut snapshot = EngineSnapshot::default();
+        snapshot.keyed_counters.insert(
+            om::ENGINE_OFFLINE_GRAPH_FALLBACKS.to_string(),
+            HashMap::from([("budget".to_string(), 3.0), ("deferred".to_string(), 0.0)]),
+        );
+        snapshot.keyed_counters.insert(
+            "oasr_engine_undeclared_total".to_string(),
+            HashMap::from([("x".to_string(), 1.0)]),
+        );
+        let labels = EngineLabels::new("e0", None);
+        metrics::with_local_recorder(&recorder, || {
+            replay(&snapshot, &labels);
+            replay(&snapshot, &labels);
+        });
+        let body = handle.render();
+        let line = |reason: &str| {
+            body.lines()
+                .find(|l| {
+                    l.starts_with(om::ENGINE_OFFLINE_GRAPH_FALLBACKS)
+                        && l.contains(&format!("reason=\"{reason}\""))
+                })
+                .map(str::to_owned)
+        };
+        let budget = line("budget").unwrap_or_else(|| panic!("no reason=budget series:\n{body}"));
+        assert!(budget.contains("engine=\"e0\""), "{budget}");
+        assert!(
+            budget.ends_with(" 3"),
+            "replayed twice, the total doubled: {budget}"
+        );
+        assert!(
+            line("deferred").is_some(),
+            "a zero total must still render:\n{body}"
+        );
+        assert!(!body.contains("oasr_engine_undeclared_total"), "{body}");
     }
 
     #[test]

@@ -25,6 +25,7 @@ import pytest
 import torch
 from helpers.audio import waveform, waveforms
 
+from oasr.engine import metrics as m
 from oasr.engine.decode import Detokenizer, build_decode_strategy
 from oasr.engine.decode.base import _REGISTRY as DECODE_REGISTRY
 
@@ -217,6 +218,26 @@ class TestOfflineTranscribe:
         assert cache.hits > hits
         assert cache.fallback_unplanned == 0
         assert cache.fallback_oversized >= 1
+
+        # What the exporter is handed is what the cache did.  Every forward is a
+        # replay or a fallback under its reason, and the only reason here is the
+        # batch wider than any bucket: a planned shape that quietly ran eager
+        # would add another and fail this, the way SGLang's tests catch a silent
+        # fallback off its graph-pass counter.
+        snap = engine.metrics_snapshot()
+        fallbacks = snap["keyed_counters"][m.OFFLINE_GRAPH_FALLBACKS]
+        assert snap["counters"][m.OFFLINE_GRAPH_REPLAYS] == cache.hits
+        assert {r: n for r, n in fallbacks.items() if n} == {"oversized": cache.fallback_oversized}
+        assert snap["gauges"][m.OFFLINE_GRAPH_SHAPES] == 9
+        assert snap["gauges"][m.OFFLINE_GRAPH_PLANNED_SHAPES] == 9
+        assert snap["gauges"][m.OFFLINE_GRAPH_POOL_BYTES] == cache.pool_bytes > 0
+        valid, batched, encoded = (
+            snap["counters"][k]
+            for k in (m.OFFLINE_VALID_FRAMES, m.OFFLINE_BATCHED_FRAMES, m.OFFLINE_ENCODED_FRAMES)
+        )
+        # Bucketing only ever pads, and so does putting rows of mixed length
+        # in one batch; the B=3 batch padded to 4 rows makes the last strict.
+        assert 0 < valid <= batched < encoded
         del engine, cache
         gc.collect()
 

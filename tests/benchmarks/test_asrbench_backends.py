@@ -96,6 +96,38 @@ def test_parse_prometheus_sums_series():
     assert m["oasr_engine_queue_wait_seconds_count"] == 4.0
 
 
+def test_a_scraped_window_reports_the_offline_graph_figures(monkeypatch):
+    """Two scrapes of an ``oasr-server`` give the window's padding and graph
+    coverage; the fallbacks arrive summed over their reasons."""
+    import benchmarks.asrbench.backends.openai_http as http
+
+    labels = 'engine="0",model="u2pp",decode_method="ctc_gpu"'
+
+    def scrape(valid, batched, encoded, replays, budget, oversized, pool):
+        fallbacks = "oasr_engine_offline_graph_fallbacks_total"
+        return (
+            f"oasr_engine_offline_valid_frames_total{{{labels}}} {valid}\n"
+            f"oasr_engine_offline_batched_frames_total{{{labels}}} {batched}\n"
+            f"oasr_engine_offline_encoded_frames_total{{{labels}}} {encoded}\n"
+            f"oasr_engine_offline_graph_replays_total{{{labels}}} {replays}\n"
+            f'{fallbacks}{{{labels},reason="budget"}} {budget}\n'
+            f'{fallbacks}{{{labels},reason="oversized"}} {oversized}\n'
+            f"oasr_engine_offline_graph_pool_bytes{{{labels}}} {pool}\n"
+        )
+
+    texts = iter([scrape(0, 0, 0, 0, 0, 0, 0), scrape(100, 150, 200, 9, 2, 1, 2**30)])
+    backend = http.OpenAIHttpBackend({"metrics_url": "http://127.0.0.1:1/metrics"})
+    monkeypatch.setattr(backend, "_scrape", lambda: http.parse_prometheus(next(texts)))
+    monkeypatch.setattr(http, "METRICS_SETTLE_S", 0.0)
+
+    backend.server_metrics_begin()
+    out = backend.server_metrics_end()
+    assert out["offline_pad.length_mix"] == 1.5 and out["offline_pad.total"] == 2.0
+    assert out["offline_graph.replays"] == 9 and out["offline_graph.fallbacks"] == 3
+    assert out["offline_graph.replay_ratio"] == 0.75
+    assert out["offline_graph.pool_mib"] == 1024
+
+
 def test_openai_http_maps_responses_and_encodes_wav():
     httpx = pytest.importorskip("httpx")
     from benchmarks.asrbench.backends.openai_http import OpenAIHttpBackend
@@ -423,6 +455,33 @@ def test_engine_helpers_without_a_gpu(tmp_path, monkeypatch):
     )._engine_kwargs()
     assert kw["service_mode"] == "streaming" and kw["max_wait_time"] == 0.01
     assert kw["block_size_frames"] >= 32  # one paged block holds one encoder chunk
+
+
+def test_engine_window_splits_fallbacks_by_reason(monkeypatch):
+    """In process, the snapshot keeps the reason a scrape sums away."""
+    pytest.importorskip("torch")
+    from benchmarks.asrbench.backends.oasr_engine import OasrEngineBackend
+
+    fallbacks = "oasr_engine_offline_graph_fallbacks_total"
+
+    def snap(replays, budget, deferred):
+        return {
+            "counters": {"oasr_engine_offline_graph_replays_total": replays},
+            "keyed_counters": {fallbacks: {"budget": budget, "deferred": deferred}},
+            "gauges": {"oasr_engine_offline_graph_io_bytes": 2.0 * 2**20},
+            "hist": {},
+            "keyed_hist": {},
+        }
+
+    snaps = iter([snap(4, 1, 0), snap(10, 1, 2)])
+    backend = OasrEngineBackend({}, "offline")
+    backend.engine = type("E", (), {"metrics_snapshot": lambda self: next(snaps)})()
+    backend.server_metrics_begin()
+    out = backend.server_metrics_end()
+    assert out["offline_graph.replays"] == 6 and out["offline_graph.fallbacks"] == 2
+    assert out["offline_graph.fallbacks.deferred"] == 2
+    assert "offline_graph.fallbacks.budget" not in out, "a reason outside the window leaked in"
+    assert out["offline_graph.io_mib"] == 2.0
 
 
 def test_engine_backend_forwards_and_records_quantization(tmp_path):

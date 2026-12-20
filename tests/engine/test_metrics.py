@@ -59,10 +59,42 @@ def test_histogram_samples_are_handed_over_and_cleared(collector):
     assert first["hist"][m.BATCH_PADDING_RATIO] == [0.25]
 
 
-def test_snapshot_always_has_the_four_sections(collector):
-    """The Rust side reads four fixed keys; a missing one would silently
+def test_snapshot_always_has_the_five_sections(collector):
+    """The Rust side reads five fixed keys; a missing one would silently
     extract as empty rather than fail."""
-    assert set(collector.snapshot()) == {"counters", "gauges", "hist", "keyed_hist"}
+    assert set(collector.snapshot()) == {
+        "counters",
+        "keyed_counters",
+        "gauges",
+        "hist",
+        "keyed_hist",
+    }
+
+
+def test_a_counter_kept_elsewhere_is_set_not_summed(collector):
+    """``set_counter`` takes a total another object keeps (the graph cache's).
+
+    Reading it at every drain must report that total, not the sum of every
+    reading, and a keyed one must keep each label value apart.
+    """
+    for _ in range(3):
+        collector.set_counter(m.OFFLINE_GRAPH_REPLAYS, 7)
+        collector.set_counter(m.OFFLINE_GRAPH_FALLBACKS, 2, key="budget")
+        collector.set_counter(m.OFFLINE_GRAPH_FALLBACKS, 0, key="deferred")
+        snap = collector.snapshot()
+    assert snap["counters"][m.OFFLINE_GRAPH_REPLAYS] == 7
+    assert snap["keyed_counters"][m.OFFLINE_GRAPH_FALLBACKS] == {"budget": 2, "deferred": 0}
+    # Absolute, like every counter: a drain does not clear them.
+    assert collector.snapshot()["keyed_counters"] == snap["keyed_counters"]
+
+
+def test_the_snapshot_hands_out_copies_of_the_keyed_counters(collector):
+    """The drain thread reads what it was handed after the GIL is released;
+    a later ``set_counter`` must not change it under that reader."""
+    collector.set_counter(m.OFFLINE_GRAPH_FALLBACKS, 1, key="cold")
+    snap = collector.snapshot()
+    collector.set_counter(m.OFFLINE_GRAPH_FALLBACKS, 5, key="cold")
+    assert snap["keyed_counters"][m.OFFLINE_GRAPH_FALLBACKS] == {"cold": 1}
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +183,36 @@ def test_padding_ratio_skips_batches_it_cannot_divide(collector, lengths):
     assert m.BATCH_PADDING_RATIO not in collector.snapshot()["hist"]
 
 
+def test_offline_frames_accumulate_at_each_point(collector):
+    collector.observe_offline_frames(valid=250, batched=300, encoded=512)
+    collector.observe_offline_frames(valid=100, batched=100, encoded=128)
+    counters = collector.snapshot()["counters"]
+    assert counters[m.OFFLINE_VALID_FRAMES] == 350
+    assert counters[m.OFFLINE_BATCHED_FRAMES] == 400
+    assert counters[m.OFFLINE_ENCODED_FRAMES] == 640
+
+
+def test_the_graph_cache_stats_map_onto_every_declared_series(collector):
+    """Every ``fallback_<reason>`` counter of the cache becomes one ``reason``
+    value, and a reason the cache never hit still exports as zero: a series
+    that only appears once something goes wrong cannot be alerted on before."""
+    from oasr.engine.offline_graph import GraphedOfflineForward
+
+    stats = GraphedOfflineForward(device=torch.device("cpu"), batch_buckets=[1]).stats()
+    stats.update(hits=11.0, captures=4.0, fallback_budget=2.0, pool_bytes=3.0 * 1024**3)
+    collector.record_offline_graphs(stats)
+    snap = collector.snapshot()
+    fallbacks = snap["keyed_counters"][m.OFFLINE_GRAPH_FALLBACKS]
+    assert set(fallbacks) == set(m.OFFLINE_GRAPH_FALLBACK_REASONS)
+    assert fallbacks["budget"] == 2 and sum(fallbacks.values()) == 2
+    # Each reason is a counter the cache keeps under exactly that name.
+    assert all(f"fallback_{r}" in stats for r in m.OFFLINE_GRAPH_FALLBACK_REASONS)
+    assert snap["counters"][m.OFFLINE_GRAPH_REPLAYS] == 11
+    assert snap["counters"][m.OFFLINE_GRAPH_CAPTURES] == 4
+    assert snap["gauges"][m.OFFLINE_GRAPH_POOL_BYTES] == 3.0 * 1024**3
+    assert snap["gauges"][m.OFFLINE_GRAPH_IO_BYTES] == 0.0
+
+
 def test_queue_wait_is_measured_from_arrival(collector):
     class FakeRequest:
         def __init__(self, arrival_time):
@@ -183,8 +245,17 @@ def test_null_metrics_records_nothing_but_accepts_everything():
     null.observe_padding([1, 2])
     null.observe_queue_wait(m.MODE_OFFLINE, [])
     null.observe_gpu()
+    null.set_counter(m.OFFLINE_GRAPH_FALLBACKS, 1, key="cold")
+    null.observe_offline_frames(1, 2, 3)
+    null.record_offline_graphs({"hits": 1.0})
     snap = null.snapshot()
-    assert snap == {"counters": {}, "gauges": {}, "hist": {}, "keyed_hist": {}}
+    assert snap == {
+        "counters": {},
+        "keyed_counters": {},
+        "gauges": {},
+        "hist": {},
+        "keyed_hist": {},
+    }
 
 
 def test_null_metrics_does_not_reject_an_undeclared_stage():
@@ -236,6 +307,7 @@ def test_recording_does_not_synchronise_the_device():
         collector.observe_padding([16000, 32000, 48000])
         collector.observe_stage("offline.collate", 0.001)
         collector.incr(m.TOKENS_GENERATED, 12)
+        collector.observe_offline_frames(250, 300, 512)
         assert not done.query(), "a recording path synchronised on the device"
     torch.cuda.synchronize()
 

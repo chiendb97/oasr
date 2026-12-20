@@ -829,6 +829,26 @@ holds counts as waiting and can be aborted.
    AR family's decoder-KV budget has promised but not yet allocated therefore
    looks free to it.
 
+   **Captures share their static inputs and outputs.** A graph replays the
+   addresses it was captured with, so its inputs and outputs cannot move. They
+   need not be its own, though. Replays run one at a time on one stream, each
+   one rewrites its whole input view first, and its outputs are cloned out
+   right after. So every capture views the same buffer per role, from offset
+   0: the features, the lengths, and each forward's two outputs. The graph
+   writes the forward's outputs into those buffers. The CTC head puts its
+   log-probs there itself (`forward_offline(..., out=)`, declared by
+   `BaseHead.takes_out`), and any other forward's outputs are copied. The
+   blocks the forward allocated are then free once its capture ends, and the
+   next capture reuses them. When each capture kept its own outputs, they were
+   98 % of the pool: U2++'s 330-shape start-up plan held a 14.6 GiB pool and
+   0.9 GiB of per-shape inputs, for a largest forward of 1.6 GiB. Shared, the
+   same plan holds a 1.6 GiB pool and 0.3 GiB of buffers. Transcripts were
+   identical on dev-clean and on 1000 LJSpeech clips at 1–4096 clients.
+   Throughput was unchanged: within 1 % on dev-clean, and within run-to-run
+   spread on LJSpeech. The buffers are sized at start-up for the plan's widest
+   batch at its longest length. A lazy cache at least doubles them when a
+   longer shape arrives, and that growth counts against the memory bound.
+
    **Captures wait out a backlog** (`offline_graph_defer_when_backlogged`). A
    capture holds the step it lands on for ~100 ms (20–218 ms by shape on U2++,
    H100) against 1–27 ms for the forward it replaces, and every request waiting
@@ -900,7 +920,7 @@ holds counts as waiting and can be aborted.
    Measured on U2++ / H100 under `oasr-server`, two start-up runs against one
    lazy run, all three interleaved. The start-up plan was widths 1–32 by the
    64-frame ladder to 35.2 s: 330 shapes, captured in 9.5 s, with a 14.6 GiB
-   pool. Against lazy capture:
+   pool, 1.6 GiB since the captures share their outputs. Against lazy capture:
 
    * 64 clients: 15.3k/15.2k RTFx against 12.1k, p99 46 ms against 127 ms.
    * 128 clients: 18.2k/17.3k against 16.4k.
@@ -911,13 +931,21 @@ holds counts as waiting and can be aborted.
 
    The 1000 transcripts were identical in every run.
 
-   Width 64 is not worth capturing on this model. A batch of about 40 rows
-   padded to 64 costs 60 % more rows, so 64 clients fell to 13.4k, and the
-   pool doubles.
+   Width 64 was not worth capturing on this model when it was measured under
+   `oasr-server`. A batch of about 40 rows padded to 64 costs 60 % more rows,
+   so 64 clients fell to 13.4k, and the pool doubled. With shared outputs,
+   width 64 adds 1.6 GiB rather than 15 GiB, which leaves the padding as the
+   only trade. In process, where a closed loop fills batches to about 59 rows,
+   width 64 gained 14 % at 256 clients and 35 % at 4096, and was within 1 % at
+   16–64 clients. The default stays at 32 until width 64 is measured under
+   `oasr-server` again.
 
-   Fewer frame buckets are a trade. Nine buckets (`256,512,768,1024,1536,2048,
-   2560,3072,3520`, 54 shapes) took 2.1 s and a 2.8 GiB pool. They matched
-   the ladder at 1–16 clients but lost 5–7 % at 32–64, 9 % on the burst, and
+   Fewer frame buckets now save only start-up time. Nine buckets
+   (`256,512,768,1024,1536,2048,2560,3072,3520`, 54 shapes) took 2.1 s, and a
+   2.8 GiB pool while each capture kept its own outputs. Shared, their pool is
+   1.6 GiB, the same as the full ladder's, because a pool holds about one
+   forward however many shapes reuse it. They matched the ladder at 1–16
+   clients but lost 5–7 % at 32–64, 9 % on the burst, and
    13 % at 256 (19.0k against 22.0k). Padding to a bucket applies on the eager
    path too. That is the likely reason the 256-client case lost most: nearly
    all of its batches are wider than 32 and run eager.

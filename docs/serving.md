@@ -872,7 +872,8 @@ encoder's graphs before it reports ready, and never while it serves
 up to 35 s of audio (`offline_graph_prewarm_seconds` in `--engine-config`, and
 never past `--offline-graph-max-frames`). A batch pads up
 to the nearest captured shape; one wider or longer than any runs eager. On U2++
-that is 330 graphs, about 10 s of start-up and a 14.6 GiB graph pool. With
+that is 330 graphs, about 10 s of start-up, a 1.6 GiB graph pool and 0.3 GiB of
+buffers the graphs share. With
 nothing left to capture under load, the backlog deferral and the front-end's
 intake count have nothing to do for this cache. `--offline-graph-capture lazy`
 captures each shape the first time traffic brings it instead. See
@@ -1157,6 +1158,13 @@ loses nothing and a repeated one double-counts nothing.
 | `oasr_engine_stage_host_seconds{stage}` | histogram | **Host** wall time per engine stage — see the warning below. `stage` is one of `offline.{collate,encode,prefill,decode,advance}` or `streaming.{schedule,allocate,features,encode,decode,finalize}`. |
 | `oasr_engine_batch_size{mode}` | histogram | Rows in one executed batch. |
 | `oasr_engine_batch_padding_ratio` | histogram | Fraction of a padded offline batch that is padding — whether the bucketing policy is working, which is otherwise pure guesswork. Derived from host-side waveform lengths so the collate path gains no device-to-host sync. |
+| `oasr_engine_offline_{valid,batched,encoded}_frames_total` | counter | Offline encoder work in feature frames, at three points: the real audio, what the micro-batch spanned (rows × its longest row), and what the encoder ran after padding to a captured graph shape (the valid frames alone when packed). `rate(…batched…) / rate(…valid…)` is what mixing lengths in one batch costs, and `rate(…encoded…) / rate(…batched…)` what bucketing costs. Frame-weighted, unlike the histogram above, so the ratios hold over any window and any number of replicas. |
+| `oasr_engine_offline_graph_replays_total` | counter | Offline forwards served by replaying a captured CUDA graph. |
+| `oasr_engine_offline_graph_fallbacks_total{reason}` | counter | Offline forwards the graph cache ran eager, by cause: `oversized` (wider or longer than any captured shape), `unplanned` (start-up capture: outside the plan), `budget` (capturing it would leave too little memory for eager forwards), `deferred` (a backlog was waiting), `cold`, `saturated`, `failed` and `disabled`. A rising rate here next to a flat replay rate is a cache that has stopped serving. |
+| `oasr_engine_offline_graph_{captures,evictions}_total` | counter | Graphs captured, at start-up or under traffic, and graphs released to make room. A capture under traffic holds the step it lands on for ~100 ms. |
+| `oasr_engine_offline_graph_{shapes,planned_shapes}` | gauge | Graphs held, and how many the start-up plan asked for. Fewer held than planned means the plan was cut, usually for memory, and those shapes run eager for the life of the process. |
+| `oasr_engine_offline_graph_{pool,io}_bytes` | gauge | Device memory the offline graphs hold: what their shared pool added, and their static input and output buffers, which live outside it. |
+| `oasr_engine_offline_graph_startup_capture_seconds` | gauge | Time the start-up plan took to capture. |
 | `oasr_engine_queue_wait_seconds{mode}` | histogram | Admission to first scheduled. A rising tail with a flat tick time means saturated, not slow. |
 | `oasr_engine_kv_blocks_{used,capacity}` | gauge | Paged streaming-encoder pool occupancy. Absent on the slot and stateful runtimes, which have no block pool. |
 | `oasr_engine_kv_exhausted_total` | counter | Streams finalized early because their encoder cache filled — a **truncated transcript**, ending with `finish_reason="length"`. Not "evictions": the pool does not evict, and its capacity gate means it is never asked for a block it cannot give. |

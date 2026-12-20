@@ -48,6 +48,7 @@ from benchmarks.asrbench.backends.base import (
     Transcript,
     Unsupported,
 )
+from benchmarks.asrbench.metrics import offline_graph_window
 from benchmarks.asrbench.workloads import WorkItem
 
 #: The dispatcher drains engine metrics into the exporter every 250 ms.
@@ -427,6 +428,15 @@ class OpenAIHttpBackend(Backend):
         if b > 0:
             out["batch_size_observed.mean"] = delta("oasr_engine_batch_size_sum") / b
             out["batch_size_observed.n"] = b
+        # The scrape sums each metric over its labels, so fallbacks arrive as
+        # one total here; the in-process backend splits them by reason.
+        out.update(offline_graph_window(m0, m1))
+        for key, name in (
+            ("offline_graph.pool_mib", "oasr_engine_offline_graph_pool_bytes"),
+            ("offline_graph.io_mib", "oasr_engine_offline_graph_io_bytes"),
+        ):
+            if name in m1:
+                out[key] = m1[name] / 2**20
         return out
 
 

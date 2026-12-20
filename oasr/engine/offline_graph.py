@@ -88,15 +88,19 @@ everything that misses falls back to eager and is counted -- never silently.
 
 Capture constraints
 -------------------
-* Input buffers are allocated per shape and never reallocated -- the graph
-  captures their addresses.  The caller's features are copied in.
+* Static inputs and outputs never move -- a graph replays the addresses it
+  was captured with -- but they are not per shape: every capture views one
+  shared buffer per role (:class:`_SharedBuffer`).  The caller's features are
+  copied in.  The forward's outputs are written to the shared output buffer
+  inside the graph -- directly by a forward that takes ``out=``, as the CTC
+  head does, else by a copy -- so the pool keeps none of them.
 * The region outside ``[:B_active, :T]`` is zeroed on every replay.  Stale
   activations there are not merely discarded output: a NaN parked in a padded
   row's ``V`` can reach a *valid* row through the attention epilogue.
-* Outputs are **cloned** before returning.  Captures share one memory pool, so a
-  returned buffer is invalidated by the next replay at the same key *and* by the
-  next capture at any key -- and an AR family holds the encoder hidden as
-  cross-attention memory for the whole decode, many ticks later.
+* Outputs are **cloned** before returning.  Every capture writes the same
+  output buffer, so a returned view would be overwritten by the next replay at
+  *any* key -- and an AR family holds the encoder hidden as cross-attention
+  memory for the whole decode, many ticks later.
 * A capture that fails is remembered and never retried.  Retrying costs a
   warm-up forward every call and then runs eager anyway, which is strictly worse
   than never having tried (the ``DecoderStepGraphCache`` lesson).
@@ -125,6 +129,20 @@ as long, without another warm-up.
 A capture that *does* run out of memory turns the cache off.  A cache that is
 off never replays, so it also releases what it had already captured instead of
 holding the memory for nothing.
+
+Nothing a capture returns stays in the pool.  Its static inputs and outputs
+are views of buffers every capture shares (:class:`_SharedBuffer`), and the graph
+writes the forward's outputs into them -- the CTC head in place, any other
+forward by a copy -- so the blocks the forward allocated are free again when the
+capture ends and the next capture reuses them.  While each capture kept its own
+outputs, those were nearly all of the pool: U2++'s start-up plan (330 shapes)
+held a 14.6 GiB pool and 0.9 GiB of per-shape inputs, for a largest forward of
+1.6 GiB.  Shared, the same plan holds a 1.6 GiB pool and 0.3 GiB of buffers --
+about one forward, whatever the number of shapes -- with the same transcripts.
+The buffers are sized once at start-up, for the plan's widest batch at its
+longest length, and a lazy cache at least doubles them when a longer shape
+arrives; what they grow by counts against the reserve along with the capture's
+own bytes.
 
 The bound reads free VRAM when it captures.  Memory that another budget has
 promised but not yet allocated therefore looks free to it.  The one such budget
@@ -166,9 +184,10 @@ by the frame ladder up to ``offline_graph_prewarm_seconds`` of audio.  It is
 one-file transcription would pay for the whole plan.
 
 Measured on U2++ / H100 under ``oasr-server`` against the lazy cache, with
-widths 1-32 and frame buckets to 35 s (330 shapes, 9.5 s at start-up, 14.6 GiB
-pool): equal or better at every load, +26 % at 64 clients with p99 cut from 127
-to 46 ms, and the same transcripts.
+widths 1-32 and frame buckets to 35 s (330 shapes, 9.5 s at start-up): equal or
+better at every load, +26 % at 64 clients with p99 cut from 127 to 46 ms, and
+the same transcripts.  The plan's pool was 14.6 GiB then; it is 1.6 GiB, plus
+0.3 GiB of shared buffers, since the captures share their inputs and outputs.
 
 The capture order is narrowest width first, and longest first within a width,
 so that when memory runs out it is the wide batches -- which gain least from a
@@ -181,11 +200,25 @@ from __future__ import annotations
 import bisect
 import contextlib
 import gc
+import inspect
 import logging
+import math
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    cast,
+)
 
 import torch
 import tvm_ffi
@@ -220,9 +253,11 @@ ForwardFn = Callable[[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Ten
 
 
 #: Widest batch the startup plan captures when no width is configured.  On
-#: U2++ / H100 a B=64 graph doubled the pool (+15.8 GiB) and lost 13 % at 64
-#: clients, where batches of ~40 rows padded up to it; batches wider than 32 are
-#: GPU-bound enough that eager costs little.
+#: U2++ / H100 under ``oasr-server`` a B=64 graph lost 13 % at 64 clients, where
+#: batches of ~40 rows padded up to it, and doubled the pool (+15.8 GiB) while
+#: each capture kept its own outputs.  Shared, those add 1.6 GiB; in process,
+#: where a closed loop fills batches to ~59 rows, B=64 gained 14 % / 35 % at
+#: 256 / 4096 clients.  Padding is the trade left.
 STARTUP_WIDEST_BUCKET = 32
 
 
@@ -263,9 +298,18 @@ def resolve_batch_buckets(config: "EngineConfig", widest: Optional[int] = None) 
     return sorted(set(buckets))
 
 
+#: A tensor's shape and dtype, as a warm-up forward produced it.
+_Meta = Tuple[Tuple[int, ...], torch.dtype]
+
+
 @dataclass
 class _Captured:
-    """One captured graph plus the static buffers its addresses are baked to."""
+    """One captured graph plus the static buffers its addresses are baked to.
+
+    The four tensors are views of the cache's shared buffers
+    (:class:`_SharedBuffer`), at offset 0 of the generation of each that was
+    current at capture.
+    """
 
     graph: "torch.cuda.CUDAGraph"
     features: torch.Tensor  # (B_bucket, T_bucket, F)
@@ -274,6 +318,79 @@ class _Captured:
     out_lengths: torch.Tensor  # (B_bucket,)
     #: What this capture added to the pool, as measured; returned on eviction.
     nbytes: int = 0
+    #: ``(buffer, generation)`` of each view, for the byte accounting.
+    io_keys: Tuple[Tuple[str, int], ...] = ()
+
+
+class _SharedBuffer:
+    """One flat device buffer that every capture views from offset 0.
+
+    A graph replays the addresses it was captured with, so a capture's static
+    inputs and outputs cannot move.  They need not be its own, though: replays
+    run one at a time on one stream, :meth:`GraphedOfflineForward.run` rewrites
+    a capture's whole input view before it replays, and copies the output out
+    right after.  So every capture can view the same bytes, and the cache holds
+    its largest shape's buffers rather than the sum of every shape's.
+
+    A view at offset 0 is as aligned as a buffer of its own would be, which is
+    what keeps a replay bit-identical to one that had its own.
+
+    Growing allocates a new buffer, a new *generation*.  The captures taken
+    against the old one keep it alive through their views, and it is freed
+    with the last of them.
+    """
+
+    __slots__ = ("_device", "buf", "generation")
+
+    def __init__(self, device: torch.device) -> None:
+        self._device = device
+        self.buf: Optional[torch.Tensor] = None
+        self.generation = 0
+
+    def fits(self, numel: int, dtype: torch.dtype) -> bool:
+        return self.buf is not None and self.buf.dtype == dtype and self.buf.numel() >= numel
+
+    def grown_numel(self, numel: int, dtype: torch.dtype, hint: int = 0) -> int:
+        """Elements a new generation would hold for a view of ``numel``.
+
+        ``hint`` (the plan's widest batch at this shape) sizes it for every
+        capture to come; without one it at least doubles, so a cache whose
+        shapes keep growing allocates a geometric series rather than one
+        generation per shape.
+        """
+        old = self.buf.numel() if self.buf is not None and self.buf.dtype == dtype else 0
+        return max(int(numel), int(hint), 2 * old)
+
+    def grow(self, numel: int, dtype: torch.dtype, hint: int = 0) -> None:
+        """Start a new generation that holds a view of ``numel``."""
+        size = self.grown_numel(numel, dtype, hint)
+        # The captures viewing the old generation keep it; this need not.
+        self.buf = None
+        if self._device.type == "cuda":
+            # A segment of its own.  Carved out of a block a warm-up forward left
+            # cached, it would pin that block's whole segment for as long as any
+            # capture views it, and the next warm-up would then fit into the
+            # rest and under-read what its capture adds to the pool.
+            torch.cuda.empty_cache()
+        self.buf = torch.empty(size, dtype=dtype, device=self._device)
+        self.generation += 1
+
+    def view(self, shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
+        numel = math.prod(shape)
+        assert self.buf is not None and self.fits(numel, dtype)
+        return self.buf[:numel].view(tuple(shape))
+
+
+def _takes_out(fn: ForwardFn) -> bool:
+    """Does ``fn`` take ``out=``, a tensor to write its first output into?
+
+    ``BaseAsrModel.forward_offline`` does (the CTC head's fused GEMM +
+    log-softmax writes straight into it); a forward that does not is copied.
+    """
+    try:
+        return "out" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):  # a builtin or C callable: no signature to read
+        return False
 
 
 class GraphedOfflineForward:
@@ -413,6 +530,14 @@ class GraphedOfflineForward:
         self.evictions = 0  # captures released to make room (``evict_lru``)
         #: Bytes the live captures added to the graph pool, as measured.
         self.pool_bytes = 0
+        #: The static inputs and outputs every capture views (see
+        #: :class:`_SharedBuffer`), by role: ``features`` and ``lengths``, and
+        #: ``<name>.out`` / ``<name>.out_lengths`` per forward name.
+        self._buffers: Dict[str, _SharedBuffer] = {}
+        #: Bytes of each buffer generation still held, current or viewed.
+        self._io_sizes: Dict[Tuple[str, int], int] = {}
+        #: Bytes of those buffers, which live outside the pool.
+        self.io_bytes = 0
         self._useful_frames = 0
         self._padded_frames = 0
 
@@ -466,9 +591,11 @@ class GraphedOfflineForward:
         host-bound, which is the narrow batches, so when memory runs out
         partway it is the wide ones that run eager.  Longest first within a
         width: the pool is shared, so each shorter capture reuses blocks the
-        longest one left.  The pool then holds every capture's outputs plus
-        about one forward's working memory per width -- a geometric sum over
-        power-of-two widths, under twice the widest one's.
+        longest one left.  The first capture, the narrowest width's longest,
+        also sizes the static buffers every capture shares for the whole plan.
+        The pool then holds about one forward's working memory per width -- a
+        geometric sum over power-of-two widths, under twice the widest one's --
+        and no outputs: the graphs write those to the shared buffers.
         """
         sizes = self._buckets if batch_sizes is None else batch_sizes
         widths = sorted({b for b in (self.pick_batch_bucket(int(s)) for s in sizes) if b})
@@ -495,6 +622,14 @@ class GraphedOfflineForward:
         if self._useful_frames == 0:
             return 0.0
         return self._padded_frames / self._useful_frames
+
+    def replayed_frames(self, rows: int, frames: int) -> int:
+        """Frame-rows a replay of a ``(rows, frames)`` batch runs: its captured shape.
+
+        Only meaningful for a batch :meth:`run` served; the caller counts the
+        eager fallback off the tensor :meth:`pad_time` hands it.
+        """
+        return int(self.pick_batch_bucket(rows) or rows) * self.frame_bucket(frames)
 
     def recover_after_failed_capture(self) -> None:
         """Undo an aborted capture's process-global damage, from outside ``_capture``.
@@ -547,7 +682,11 @@ class GraphedOfflineForward:
         self._not_captured.clear()
 
     def _release_captures(self) -> int:
-        """Reset every live capture and return how many there were."""
+        """Reset every live capture, drop the buffers they share; return how many.
+
+        The buffers go with the graphs: nothing else reads them, and the next
+        capture, if there is one, allocates its own.
+        """
         n = len(self._captured)
         for state in self._captured.values():
             try:
@@ -556,7 +695,46 @@ class GraphedOfflineForward:
                 logger.debug("offline graph reset failed", exc_info=True)
         self._captured.clear()
         self.pool_bytes = 0
+        self._buffers.clear()
+        self._io_sizes.clear()
+        self.io_bytes = 0
         return n
+
+    def _io_view(
+        self, role: str, shape: Sequence[int], dtype: torch.dtype, hint: int = 0
+    ) -> Tuple[torch.Tensor, Tuple[str, int]]:
+        """A view of the ``role`` buffer, growing it if it must; and its generation."""
+        buf = self._buffers.get(role)
+        if buf is None:
+            buf = self._buffers[role] = _SharedBuffer(self._device)
+        numel = math.prod(shape)
+        if not buf.fits(numel, dtype):
+            buf.grow(numel, dtype, hint)
+            assert buf.buf is not None
+            self._io_sizes[(role, buf.generation)] = int(buf.buf.nbytes)
+            self._refresh_io_bytes()
+        return buf.view(shape, dtype), (role, buf.generation)
+
+    def _io_growth(self, role: str, meta: _Meta, hint: int) -> int:
+        """Bytes :meth:`_io_view` would allocate for ``meta``; ``0`` if it fits."""
+        shape, dtype = meta
+        numel = math.prod(shape)
+        buf = self._buffers.get(role) or _SharedBuffer(self._device)
+        if buf.fits(numel, dtype):
+            return 0
+        return buf.grown_numel(numel, dtype, hint) * dtype.itemsize
+
+    def _refresh_io_bytes(self) -> None:
+        """Forget generations no capture views any more, and total the rest.
+
+        Run when one can have died: a buffer grew past it, or the last capture
+        viewing it was evicted.  Python frees the memory itself, with the last
+        view; this only keeps the count honest.
+        """
+        live = {k for state in self._captured.values() for k in state.io_keys}
+        live.update((role, b.generation) for role, b in self._buffers.items() if b.buf is not None)
+        self._io_sizes = {k: v for k, v in self._io_sizes.items() if k in live}
+        self.io_bytes = sum(self._io_sizes.values())
 
     def stats(self) -> Dict[str, float]:
         """Counters for the engine's debug log and the benchmark harness."""
@@ -575,6 +753,9 @@ class GraphedOfflineForward:
             "evictions": float(self.evictions),
             "capture_failures": float(self.capture_failures),
             "pool_gib": self.pool_bytes / float(1024**3),
+            "pool_bytes": float(self.pool_bytes),
+            "io_gib": self.io_bytes / float(1024**3),
+            "io_bytes": float(self.io_bytes),
             "largest_forward_gib": self._largest_forward_bytes / float(1024**3),
             "pad_overhead": self.pad_overhead,
             "planned_shapes": float(self.planned),
@@ -875,26 +1056,48 @@ class GraphedOfflineForward:
         fn: ForwardFn,
         features: torch.Tensor,
         lengths: torch.Tensor,
+        widest: int = 0,
     ) -> Optional[_Captured]:
+        """Capture ``fn`` at ``key``'s shape; ``None`` when it was not captured.
+
+        ``widest`` is the widest batch the caller will capture.  The buffers a
+        capture grows are sized for it at this length, so a plan that starts at
+        its longest length, as :meth:`plan` orders one, sizes them once.
+        """
         name, b_bucket, t_bucket = key
         feat_dim = int(features.size(2))
-        feats_buf = torch.zeros(
-            b_bucket, t_bucket, feat_dim, dtype=features.dtype, device=self._device
+        rows = max(b_bucket, int(widest))
+        feats_buf, feats_key = self._io_view(
+            "features",
+            (b_bucket, t_bucket, feat_dim),
+            features.dtype,
+            hint=rows * t_bucket * feat_dim,
         )
-        # Capture at the full bucket width so the warm-up hits the same kernel
-        # tiles the replays will.  Real lengths arrive with the first replay.
-        lens_buf = torch.full((b_bucket,), t_bucket, dtype=lengths.dtype, device=self._device)
+        lens_buf, lens_key = self._io_view("lengths", (b_bucket,), lengths.dtype, hint=rows)
+        # What a buffer of its own would start from: zeros, and every row at
+        # the full bucket width, so the warm-up hits the same kernel tiles the
+        # replays will.  Real lengths arrive with the first replay.
+        feats_buf.zero_()
         feats_buf[: features.size(0), : features.size(1)].copy_(features)
+        lens_buf.fill_(t_bucket)
 
         oom: Optional[str] = None
         try:
-            # Warms up workspaces outside the capture, and measures the bytes the
-            # capture is about to add to the pool.
-            need = self._forward_bytes(fn, feats_buf, lens_buf)
-            if not self._fits(key, need):
+            # Warms up workspaces outside the capture, measures the bytes the
+            # capture is about to add to the pool, and says what it returns.
+            need, (out_meta, len_meta) = self._forward_bytes(fn, feats_buf, lens_buf)
+            out_role, len_role = f"{name}.out", f"{name}.out_lengths"
+            out_hint = math.prod(out_meta[0]) * rows // b_bucket
+            len_hint = math.prod(len_meta[0]) * rows // b_bucket
+            growth = self._io_growth(out_role, out_meta, out_hint) + self._io_growth(
+                len_role, len_meta, len_hint
+            )
+            if not self._fits(key, need, growth):
                 return None
+            out_buf, out_key = self._io_view(out_role, *out_meta, hint=out_hint)
+            out_len_buf, out_len_key = self._io_view(len_role, *len_meta, hint=len_hint)
             reserved = torch.cuda.memory_reserved(self._device)
-            graph, out, out_lengths = self._record(fn, feats_buf, lens_buf)
+            graph = self._record(fn, feats_buf, lens_buf, out_buf, out_len_buf)
             grown = max(0, int(torch.cuda.memory_reserved(self._device)) - int(reserved))
         except torch.cuda.OutOfMemoryError as exc:
             # Kept as text only: the traceback holds the failed graph and every
@@ -941,21 +1144,24 @@ class GraphedOfflineForward:
         self.captures += 1
         self.pool_bytes += grown
         logger.info(
-            "captured offline forward: %s B=%d T=%d (+%.2f GiB; %d shapes live, %.2f GiB)",
+            "captured offline forward: %s B=%d T=%d (+%.2f GiB; %d shapes live, %.2f GiB "
+            "pool, %.2f GiB static I/O)",
             name,
             b_bucket,
             t_bucket,
             grown / float(1024**3),
             len(self._captured) + 1,
             self.pool_bytes / float(1024**3),
+            self.io_bytes / float(1024**3),
         )
         return _Captured(
             graph=graph,
             features=feats_buf,
             lengths=lens_buf,
-            out=out,
-            out_lengths=out_lengths,
+            out=out_buf,
+            out_lengths=out_len_buf,
             nbytes=grown,
+            io_keys=(feats_key, lens_key, out_key, out_len_key),
         )
 
     def _evict_one(self) -> bool:
@@ -974,14 +1180,29 @@ class GraphedOfflineForward:
         except Exception:  # pragma: no cover - teardown must not raise
             logger.debug("offline graph reset failed during eviction", exc_info=True)
         self.pool_bytes = max(0, self.pool_bytes - int(state.nbytes))
+        del state
+        self._refresh_io_bytes()
         self.evictions += 1
         logger.debug("evicted offline forward graph %s B=%d T=%d", *key)
         return True
 
     def _record(
-        self, fn: ForwardFn, features: torch.Tensor, lengths: torch.Tensor
-    ) -> Tuple["torch.cuda.CUDAGraph", torch.Tensor, torch.Tensor]:
-        """Capture one forward into the cache's pool.
+        self,
+        fn: ForwardFn,
+        features: torch.Tensor,
+        lengths: torch.Tensor,
+        out: torch.Tensor,
+        out_lengths: torch.Tensor,
+    ) -> "torch.cuda.CUDAGraph":
+        """Capture one forward into the cache's pool, writing into ``out`` / ``out_lengths``.
+
+        The outputs land in the shared buffers inside the graph: written there
+        by a forward that takes ``out=``, copied there otherwise.  Either way
+        the forward's own outputs are ordinary pool blocks, which the next
+        capture reuses once this one ends; held instead, they were 98 % of the
+        pool (U2++: 7.34 of 7.47 GiB at B=32 over 55 lengths).  The copy costs
+        what it moves -- 0.22 ms of a 14.7 ms U2++ forward at B=32, 35 s --
+        which is why the CTC head writes its log-probs in place instead.
 
         Its own frame, so that when the capture raises, the graph and its
         context are referenced only by the traceback and die with it.
@@ -993,9 +1214,24 @@ class GraphedOfflineForward:
         # passes the ``(int, int)`` tuple it actually is.
         ctx = torch.cuda.graph(graph, pool=self._pool)  # type: ignore[arg-type]
         with capture_guard(), tvm_ffi.use_torch_stream(ctx):
-            out, out_lengths = fn(features, lengths)
+            if _takes_out(fn):
+                got, got_lengths = cast(Callable[..., Any], fn)(features, lengths, out=out)
+            else:
+                got, got_lengths = fn(features, lengths)
+            # ``copy_`` broadcasts and casts without a word, so a forward whose
+            # output differs from its warm-up's must fail here, not replay.
+            for src, dst in ((got, out), (got_lengths, out_lengths)):
+                if src.shape != dst.shape or src.dtype != dst.dtype:
+                    raise RuntimeError(
+                        f"offline forward returned {tuple(src.shape)} {src.dtype} under "
+                        f"capture, {tuple(dst.shape)} {dst.dtype} in its warm-up"
+                    )
+            if got.data_ptr() != out.data_ptr() or got.stride() != out.stride():
+                out.copy_(got)  # it did not take ``out=``, or did not honour it
+            out_lengths.copy_(got_lengths)
+            del got, got_lengths
         torch.cuda.synchronize(self._device)
-        return graph, out, out_lengths
+        return graph
 
     def _disable_after_oom(self, key: Tuple[str, int, int], reason: str) -> None:
         """Turn the cache off after a capture ran out of memory, and free its pool.
@@ -1030,8 +1266,11 @@ class GraphedOfflineForward:
     # Memory bound
     # ------------------------------------------------------------------
 
-    def _forward_bytes(self, fn: ForwardFn, features: torch.Tensor, lengths: torch.Tensor) -> int:
-        """Run ``fn`` once eagerly; return the bytes it took from the driver.
+    def _forward_bytes(
+        self, fn: ForwardFn, features: torch.Tensor, lengths: torch.Tensor
+    ) -> Tuple[int, Tuple[_Meta, _Meta]]:
+        """Run ``fn`` once eagerly; return the bytes it took from the driver, and
+        the shape and dtype of each of its two outputs.
 
         The cache is emptied first, so the forward cannot reuse blocks an earlier
         one left cached and has to reserve all of its working memory.  A capture
@@ -1041,24 +1280,29 @@ class GraphedOfflineForward:
         part of itself into segments that still hold live tensors, so the figure
         reads low.  A forward that is the first user of a library workspace (say,
         cuBLAS on a stream) pays for it here, and the capture then reuses it, so
-        the figure reads high.  :data:`MIN_ACTIVATION_RESERVE_BYTES` covers the
-        low side, and reading high only refuses a capture early.
+        the figure reads high.  So does a forward that writes its output in
+        place under capture (``out=``): the warm-up allocates that output, the
+        capture does not.  :data:`MIN_ACTIVATION_RESERVE_BYTES` covers the low
+        side, and reading high only refuses a capture early.
         """
         torch.cuda.synchronize(self._device)
         torch.cuda.empty_cache()
         before = int(torch.cuda.memory_reserved(self._device))
-        fn(features, lengths)
+        out, out_lengths = fn(features, lengths)
         torch.cuda.synchronize(self._device)
-        return max(0, int(torch.cuda.memory_reserved(self._device)) - before)
+        need = max(0, int(torch.cuda.memory_reserved(self._device)) - before)
+        return need, ((tuple(out.shape), out.dtype), (tuple(out_lengths.shape), out_lengths.dtype))
 
-    def _fits(self, key: Tuple[str, int, int], need: int) -> bool:
+    def _fits(self, key: Tuple[str, int, int], need: int, io_growth: int = 0) -> bool:
         """Keep a capture only if the eager forwards keep room to run.
 
         ``need`` is what the capture adds to the pool (see
-        :meth:`_forward_bytes`).  Any shape the cache does not serve runs eager at
-        up to the size of the largest forward measured so far.  That includes
-        this one, and every shape refused before it.  The reserve is that size
-        times ``eager_reserve_factor``, the same margin
+        :meth:`_forward_bytes`), and ``io_growth`` what the shared output
+        buffers must grow by to hold it -- counted once, when they grow, not per
+        capture.  Any shape the cache does not serve runs eager at up to the size
+        of the largest forward measured so far.  That includes this one, and
+        every shape refused before it.  The reserve is that size times
+        ``eager_reserve_factor``, the same margin
         :class:`~oasr.engine.memory.MemoryProfile` keeps above its probe.
         """
         name, b_bucket, t_bucket = key
@@ -1069,6 +1313,7 @@ class GraphedOfflineForward:
         )
         reserve += self._keep_free_bytes
         free, _ = read_device_memory(self._device)
+        need += int(io_growth)
         if free - need >= reserve:
             return True
         self._over_budget.setdefault(name, []).append((b_bucket, t_bucket, time.monotonic()))
@@ -1157,6 +1402,9 @@ class GraphedOfflineForward:
             if key not in keys:
                 keys.append(key)
         taken = 0
+        # The plan's widest batch sizes the shared buffers.  Its longest shape
+        # comes first, so they are allocated once, for every capture to come.
+        widest = max((k[1] for k in keys), default=0)
         try:
             # Ask "can this forward be captured at all" once, at the narrowest
             # width, before any production-width attempt can strand its warm-up.
@@ -1189,7 +1437,7 @@ class GraphedOfflineForward:
                     b_bucket, t_bucket, int(feat_dim), dtype=dtype, device=self._device
                 )
                 lens = torch.full((b_bucket,), t_bucket, dtype=torch.int32, device=self._device)
-                state = self._capture(key, fn, probe, lens)
+                state = self._capture(key, fn, probe, lens, widest=widest)
                 del probe, lens
                 if state is None:
                     if not self.enabled:
@@ -1230,7 +1478,8 @@ class GraphedOfflineForward:
         summary = (
             f"offline graphs ({self.capture_mode}, {name}): captured {taken} of {len(keys)} "
             f"planned shapes (B {widths}, T {lengths[0]}-{lengths[-1]} frames) in "
-            f"{elapsed:.1f} s; pool {self.pool_bytes / float(1024**3):.2f} GiB"
+            f"{elapsed:.1f} s; pool {self.pool_bytes / float(1024**3):.2f} GiB, "
+            f"static I/O {self.io_bytes / float(1024**3):.2f} GiB"
         )
         if not missing:
             logger.info(summary)

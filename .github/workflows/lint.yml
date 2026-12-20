@@ -72,10 +72,11 @@ jobs:
       # mypy needs torch's stubs to say anything useful about this codebase;
       # the CPU wheel is enough and avoids pulling the CUDA runtime.  The rest
       # of the environment is pinned because the baseline counts errors that
-      # come out of those stubs — see ci/mypy-requirements.txt.
+      # come out of those stubs — see ci/mypy-requirements.txt.  torch is held to
+      # the minor pyproject.toml's dependencies require; change the two together.
       - name: Install tooling + torch (CPU)
         run: |
-          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.12,<2.13"
           pip install -r ci/mypy-requirements.txt -r requirements-dev.txt
 
       # Not "zero errors" — several hundred exist today, nearly all untyped-torch

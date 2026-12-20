@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -48,14 +49,22 @@ class CtcProjection(nn.Module):
         else:
             self.bias = None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """``(*, in_features)`` → ``log_softmax`` over ``(*, out_features)``."""
+    def forward(self, x: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """``(*, in_features)`` → ``log_softmax`` over ``(*, out_features)``.
+
+        ``out``, when given, receives the result and is returned: ``(*,
+        out_features)``, contiguous, in ``x``'s dtype.  A caller that needs the
+        log-probs at a fixed address -- a CUDA graph's static output -- passes
+        it rather than copying them there, which costs ~1.5 % of a wide offline
+        forward (U2++, B=32).
+        """
         if not use_gemm_log_softmax_kernel(x):
             # Out of scope for the kernel (a CPU tensor, fp32 -- the calibration
             # master runs fp32 on CUDA -- or the torch override): the torch path,
             # so a CTC model runs wherever every other waist layer does.
-            return F.log_softmax(F.linear(x, self.weight, self.bias), dim=-1)
-        return oasr.gemm_log_softmax(x, self.weight, self.bias)
+            y = F.log_softmax(F.linear(x, self.weight, self.bias), dim=-1)
+            return y if out is None else out.copy_(y)
+        return oasr.gemm_log_softmax(x, self.weight, self.bias, out=out)
 
 
 __all__ = ["CtcProjection"]

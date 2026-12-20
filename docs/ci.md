@@ -498,10 +498,13 @@ count *rises* fails the job and names the file. Fix the new error or narrow it
 with a targeted `# type: ignore[code]` — do not raise the baseline.
 
 Because the baseline counts errors coming out of *third-party stubs*, the
-environment is part of it and is pinned in `ci/mypy-requirements.txt`:
+environment is part of it and is pinned in `ci/mypy-requirements.txt`. torch comes
+from its CPU index and is held to the minor `pyproject.toml` requires. Its stubs
+change between minors: 2.16's `torch.jit` no longer exports `load`, and an
+unpinned install failed the ratchet on a file no one had touched.
 
 ```bash
-pip install --index-url https://download.pytorch.org/whl/cpu torch
+pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.12,<2.13"
 pip install -r ci/mypy-requirements.txt -r requirements-dev.txt
 ```
 

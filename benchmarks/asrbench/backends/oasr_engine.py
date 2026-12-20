@@ -202,6 +202,26 @@ def _words(out: Any) -> Optional[List[Dict[str, Any]]]:
     ]
 
 
+def _flat_counters(snap: Dict[str, Any]) -> Dict[str, float]:
+    """A metrics snapshot's counter totals, each keyed counter summed over its keys.
+
+    The form a Prometheus scrape takes after ``parse_prometheus``, so both
+    backends hand :func:`~benchmarks.asrbench.metrics.offline_graph_window` the same thing.
+    """
+    out = {k: float(v) for k, v in (snap.get("counters") or {}).items()}
+    for name, by_key in (snap.get("keyed_counters") or {}).items():
+        out[name] = sum(float(v) for v in by_key.values())
+    return out
+
+
+def _fallbacks_by_reason(snap: Dict[str, Any]) -> Dict[str, float]:
+    keyed = snap.get("keyed_counters") or {}
+    return {
+        str(k): float(v)
+        for k, v in (keyed.get("oasr_engine_offline_graph_fallbacks_total") or {}).items()
+    }
+
+
 class _EngineStream(StreamSession):
     def __init__(self, backend: "OasrEngineBackend", rid: str) -> None:
         super().__init__()
@@ -514,17 +534,31 @@ class OasrEngineBackend(Backend):
     def server_metrics_begin(self) -> None:
         if self.engine is not None:
             # Draining restarts the histograms at the window; counters are
-            # absolute, so remember the drop counter to diff it at the end.
+            # absolute, so remember them to diff at the end.
             snap = self.engine.metrics_snapshot()
             self._dropped0 = float(
                 (snap.get("counters") or {}).get("oasr_engine_metric_samples_dropped_total", 0.0)
             )
+            self._counters0 = _flat_counters(snap)
+            self._fallbacks0 = _fallbacks_by_reason(snap)
 
     def server_metrics_end(self) -> Dict[str, Any]:
-        from benchmarks.asrbench.metrics import summarize
+        from benchmarks.asrbench.metrics import offline_graph_window, summarize
 
         snap = self.engine.metrics_snapshot()
         out: Dict[str, Any] = {}
+        before = getattr(self, "_fallbacks0", {})
+        by_reason = {r: n - before.get(r, 0.0) for r, n in _fallbacks_by_reason(snap).items()}
+        out.update(
+            offline_graph_window(getattr(self, "_counters0", {}), _flat_counters(snap), by_reason)
+        )
+        gauges = snap.get("gauges") or {}
+        for key, name in (
+            ("offline_graph.pool_mib", "oasr_engine_offline_graph_pool_bytes"),
+            ("offline_graph.io_mib", "oasr_engine_offline_graph_io_bytes"),
+        ):
+            if name in gauges:
+                out[key] = float(gauges[name]) / 2**20
         hist = snap.get("hist", {}) or {}
         keyed = snap.get("keyed_hist", {}) or {}
 

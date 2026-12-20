@@ -6,13 +6,16 @@
 # stubs, and numpy's `.pyi` moves fast enough to change both the counts and
 # whether mypy runs at all (>= 2.5 triggers an INTERNAL ERROR on the
 # `np.lexsort` in oasr/decoder/wfst/lattice.py, which is excluded in
-# pyproject.toml for exactly that reason).  torch is *not* pinned here: the
-# count was verified identical on 2.12.0+cpu and 2.13.0+cpu.
+# pyproject.toml for exactly that reason).  torch is installed from its CPU
+# index by the command below, not from this file, and held to the minor
+# pyproject.toml's dependencies require.  Unpinned, it changed the counts at
+# 2.16: `torch.jit` no longer exports `load`, so the ratchet failed on a file
+# nobody had touched.
 #
-# Bumping numpy is a deliberate act: bump, re-run
+# Bumping numpy or torch is a deliberate act: bump, re-run
 # `python scripts/mypy_ratchet.py --update`, and commit both changes together.
 #
-#     pip install --index-url https://download.pytorch.org/whl/cpu torch
+#     pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.12,<2.13"
 #     pip install -r ci/mypy-requirements.txt -r requirements-dev.txt
 
 numpy==2.5.1

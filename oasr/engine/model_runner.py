@@ -66,6 +66,12 @@ class ModelRunner:
         self._model = model
         self._config = config
         self._cache_config = cache_config
+        #: Feature frames the padded offline forwards ran, padding included:
+        #: rows x the time axis each one was actually issued at, after the
+        #: graph cache bucketed it (a replay also pads the batch axis).  Host
+        #: integers from tensor shapes, never a device read.  The packed
+        #: forward is not counted here; its caller knows its valid frames.
+        self.offline_encoded_frames = 0
 
         # Pick the streaming runtime from the encoder's declared cache model.
         # ``consumes`` (the active decode strategy's declared input) routes the
@@ -211,18 +217,24 @@ class ModelRunner:
         one would replay the values it was captured with.
         """
         cache = self._offline_graphs
+        rows, frames = int(features.size(0)), int(features.size(1))
         if conditioning:
             if cache is not None:
                 features, lengths = cache.pad_time(features, lengths)
+            self.offline_encoded_frames += rows * int(features.size(1))
             return fn(features, lengths, **conditioning)
         if cache is None:
+            self.offline_encoded_frames += rows * frames
             return fn(features, lengths)
         served = cache.run(name, fn, features, lengths)
         if served is not None:
             # The captured path pads inside its own static buffer, so the
             # bucket-width tensor is never materialised twice.
+            self.offline_encoded_frames += cache.replayed_frames(rows, frames)
             return served
-        return fn(*cache.pad_time(features, lengths))
+        features, lengths = cache.pad_time(features, lengths)
+        self.offline_encoded_frames += rows * int(features.size(1))
+        return fn(features, lengths)
 
     @torch.no_grad()
     def forward_offline(

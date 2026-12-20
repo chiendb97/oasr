@@ -331,6 +331,44 @@ metrics_table! {
     ENGINE_SAMPLES_DROPPED = "oasr_engine_metric_samples_dropped_total", Counter, None, None,
         "Histogram samples the engine-side collector discarded because its buffer was full";
 
+    // -- Engine scope: offline encoder padding --------------------------------
+    // Feature frames at three points of an offline forward.  Their rate ratios
+    // are the frame-weighted padding over any window: batched / valid is what
+    // mixing lengths in one micro-batch costs, encoded / batched what bucketing
+    // to a captured graph shape costs, and encoded / valid the whole tax.
+    ENGINE_OFFLINE_VALID_FRAMES = "oasr_engine_offline_valid_frames_total", Counter, None, None,
+        "Feature frames of real audio in offline encoder forwards";
+    ENGINE_OFFLINE_BATCHED_FRAMES = "oasr_engine_offline_batched_frames_total", Counter, None, None,
+        "Feature frames the offline micro-batches spanned (rows x longest row)";
+    ENGINE_OFFLINE_ENCODED_FRAMES = "oasr_engine_offline_encoded_frames_total", Counter, None, None,
+        "Feature frames the offline encoder ran, after bucket padding (valid frames alone when packed)";
+
+    // -- Engine scope: the offline forward graph cache --------------------------
+    ENGINE_OFFLINE_GRAPH_REPLAYS = "oasr_engine_offline_graph_replays_total", Counter, None, None,
+        "Offline encoder forwards served by replaying a captured CUDA graph";
+    /// `{reason}` — one of the cache's `fallback_*` causes (`oversized`,
+    /// `saturated`, `failed`, `disabled`, `budget`, `cold`, `deferred`,
+    /// `unplanned`).  A cache that stops serving shows up here, by cause,
+    /// rather than as a slowdown nobody can attribute.
+    ENGINE_OFFLINE_GRAPH_FALLBACKS = "oasr_engine_offline_graph_fallbacks_total", Counter, None, None,
+        "Offline encoder forwards the graph cache did not serve and ran eager, by reason";
+    ENGINE_OFFLINE_GRAPH_CAPTURES = "oasr_engine_offline_graph_captures_total", Counter, None, None,
+        "Offline forward CUDA graphs captured, at start-up or under traffic";
+    ENGINE_OFFLINE_GRAPH_EVICTIONS = "oasr_engine_offline_graph_evictions_total", Counter, None, None,
+        "Offline forward CUDA graphs released to make room for another shape";
+    ENGINE_OFFLINE_GRAPH_SHAPES = "oasr_engine_offline_graph_shapes", Gauge, None, None,
+        "Offline forward CUDA graphs currently captured";
+    /// Below `..._shapes` after start-up means the plan was cut, usually for
+    /// memory, and those shapes run eager for the life of the process.
+    ENGINE_OFFLINE_GRAPH_PLANNED = "oasr_engine_offline_graph_planned_shapes", Gauge, None, None,
+        "Offline forward graph shapes the start-up capture plan asked for";
+    ENGINE_OFFLINE_GRAPH_POOL = "oasr_engine_offline_graph_pool_bytes", Gauge, Some(Unit::Bytes), None,
+        "Device memory the offline forward graphs' shared pool added, as measured at capture";
+    ENGINE_OFFLINE_GRAPH_IO = "oasr_engine_offline_graph_io_bytes", Gauge, Some(Unit::Bytes), None,
+        "Device memory the offline forward graphs' static input and output buffers hold outside the pool";
+    ENGINE_OFFLINE_GRAPH_STARTUP = "oasr_engine_offline_graph_startup_capture_seconds", Gauge, Some(Unit::Seconds), None,
+        "Wall time spent capturing the offline forward graph plan at start-up";
+
     // -- Device -------------------------------------------------------------
     GPU_MEMORY_USED = "oasr_gpu_memory_used_bytes", Gauge, Some(Unit::Bytes), None,
         "Device memory in use on the engine's GPU, process-wide (NVML view)";
@@ -410,16 +448,18 @@ pub mod label {
 
 /// The label key an engine-scope series carries *besides* `engine`, if any.
 ///
-/// The engine drains its histograms as `{metric: {key: [samples]}}` without
-/// saying what the key means; this is where that is declared, once. A metric
-/// with no entry here is **skipped** rather than recorded unlabelled — merging
-/// `stage="encode"` into `stage="decode"` would produce a plausible number that
-/// is not any stage's latency, and a dropped series with a warning is the
-/// failure an operator can see.
+/// The engine drains its keyed histograms as `{metric: {key: [samples]}}`, and
+/// its keyed counters as `{metric: {key: total}}`, without saying what the key
+/// means; this is where that is declared, once. A metric with no entry here is
+/// **skipped** rather than recorded unlabelled — merging `stage="encode"` into
+/// `stage="decode"` would produce a plausible number that is not any stage's
+/// latency, and a dropped series with a warning is the failure an operator can
+/// see.
 pub fn keyed_label_for(metric: &str) -> Option<&'static str> {
     match metric {
         ENGINE_STAGE_HOST => Some(label::STAGE),
         ENGINE_BATCH_SIZE | ENGINE_QUEUE_WAIT => Some(label::MODE),
+        ENGINE_OFFLINE_GRAPH_FALLBACKS => Some(label::REASON),
         _ => None,
     }
 }
@@ -675,16 +715,17 @@ mod tests {
         }
     }
 
-    /// Every keyed metric must be a declared one, and must be a histogram —
-    /// the drain protocol only carries samples for keyed series.
+    /// Every keyed metric must be a declared one, and a histogram or a counter:
+    /// the drain protocol carries keyed samples and keyed totals, and nothing
+    /// for a keyed gauge.
     #[test]
-    fn keyed_labels_point_at_declared_histograms() {
+    fn keyed_labels_point_at_declared_histograms_or_counters() {
         for def in METRICS {
             if let Some(key) = keyed_label_for(def.name) {
-                assert_eq!(
+                assert_ne!(
                     def.kind,
-                    Kind::Histogram,
-                    "{:?} declares the {key:?} label but is not a histogram",
+                    Kind::Gauge,
+                    "{:?} declares the {key:?} label, but the drain carries no keyed gauges",
                     def.name
                 );
             }
