@@ -62,6 +62,32 @@ Each has a default that keeps a family that ignores it exactly as it was.
 | `finalize_batch(requests)` | a loop over `finalize` | `ctc_cuda` | Every stream that ends in one tick is read back together — one batched kernel and one device→host copy instead of three synchronising copies per stream. |
 | `prewarm_streaming(batch_sizes, frames)` | nothing | `transducer` | Captures per-width decode graphs at construction, so none lands on a live tick. |
 
+### The offline CTC beam search runs beside the next forward
+
+`CtcGpuOptions.side_stream` (default on; `--decode-option side_stream=false`
+turns it off). `decode_offline_async` issues the beam search and its read-back
+on a side stream that waits for the main one. The search keeps one 256-thread
+CTA per row resident while it walks the frames, and under a backlog the
+offline padding guard keeps batches narrow -- about 14 rows at 64 clients on
+U2++ -- so on the main stream most of an H100 idled behind it. On the side
+stream the executor's next forward, queued a tick later, runs on those SMs; the
+fp16 → fp32 widening of the log-probs moves across with the search.
+
+The side stream reads the log-probs and lengths after the call returns, so both
+are `record_stream`-ed. They are always fresh tensors: the offline graph returns
+clones of its static outputs, so nothing the main stream rewrites in place is
+read. `tests/decoders/test_ctc_gpu.py::TestCtcStrategySideStream` congests the
+main stream on purpose to keep both orderings honest, and fails without either.
+
+Transcripts are bit-identical -- the search reads the same fp32 log-probs.
+Measured on U2++ on H100 (LibriSpeech dev-clean, in process, closed loop):
+**1.13×** at 64 clients and **1.06–1.10×** at 256 (Zipformer CR-CTC: 1.15× and
+1.07×); neutral at 4 and 16, and 1–1.5 % slower at one client, where one batch
+is in flight and nothing waits to run beside it -- the stream switch and the
+cross-stream wait, about 40 µs a batch, are all it adds there. The
+transducer's fused greedy decode does the same (`TransducerOptions.side_stream`,
+below).
+
 ### The transducer greedy loop is replayed, not issued
 
 `TransducerOptions.loop_graphs` (default on; gated by

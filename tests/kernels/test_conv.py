@@ -641,6 +641,11 @@ class TestSmallChannelConv2D:
         (1, 17, 23, 1, 64, 1, 9, 0, 4, 1, 1),  # a 1x9 window
         (2, 15, 21, 3, 32, 1, 3, 0, 1, 1, 2),  # three channels: taps walk (r, s, c)
         (1, 9, 7, 1, 2048, 3, 3, 1, 1, 1, 1),  # the widest output it serves
+        # The 3x3 stems' tiled kernel at real lengths: more tiles than resident
+        # CTAs (grid-stride), a ragged last tile, padding at both ends.
+        (14, 833, 80, 1, 256, 3, 3, 0, 0, 2, 2),
+        (5, 601, 128, 1, 256, 3, 3, 1, 1, 2, 2),
+        (6, 413, 80, 1, 8, 3, 3, 0, 1, 1, 1),
     ]
 
     @staticmethod
@@ -703,9 +708,36 @@ class TestSmallChannelConv2D:
         generic = self._run(x, weight, bias, 0, ph, pw, sh, sw, backing[1:].view(shape))
         assert torch.equal(fast, generic)
 
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize(
+        "case",
+        [(3, 61, 40, 1, 64, 3, 3, 2, 2, 1, 1, 2, 2), (2, 50, 33, 1, 16, 3, 3, 1, 0, 2, 1, 3, 1)],
+        ids=["dilated", "dilated-strided"],
+    )
+    def test_a_dilated_window_is_bit_identical_too(self, dtype, case):
+        """The tiled 3x3 kernel reads dilated taps out of its shared-memory patch."""
+        from oasr.functionals.conv import _get_grouped_conv2d_module
+
+        N, H, W, IC, K, R, S, ph, pw, sh, sw, dh, dw = case
+        torch.manual_seed(2)
+        x = torch.randn(N, H, W, IC, device="cuda", dtype=dtype)
+        weight = torch.randn(K, R, S, IC, device="cuda", dtype=dtype)
+        bias = torch.randn(K, device="cuda", dtype=dtype)
+        P = (H + 2 * ph - dh * (R - 1) - 1) // sh + 1
+        Q = (W + 2 * pw - dw * (S - 1) - 1) // sw + 1
+        mod = _get_grouped_conv2d_module()
+        fast = torch.empty(N, P, Q, K, device="cuda", dtype=dtype)
+        backing = torch.empty(fast.numel() + 1, device="cuda", dtype=dtype)
+        generic = backing[1:].view(fast.shape)
+        for out in (fast, generic):
+            mod.grouped_conv2d_activation(out, x, weight, bias, 0, ph, pw, sh, sw, dh, dw, 1)
+        assert torch.equal(fast, generic)
+
     def test_dispatch_takes_it_only_where_measured(self, monkeypatch):
-        """Zipformer's 1 -> 8 stem on a measured SM; not the 1 -> 256 stems (no
-        consistent win), not 18 taps, not another SM family."""
+        """The one-channel 3x3 stems on a measured SM, Zipformer's 1 -> 8 and the
+        1 -> 256 of U2++ and Nemotron; not a wider 3x3 (unmeasured), not a wide
+        output from another window (the general schedule lost there), not 18
+        taps, not another SM family."""
         import oasr.functionals.conv as fc
 
         def half(*shape):
@@ -715,7 +747,10 @@ class TestSmallChannelConv2D:
         k8, out8 = half(8, 3, 3, 1), half(2, 39, 78, 8)
         monkeypatch.setattr(fc, "_SMALL_CHANNEL_SMS", frozenset({_get_target_sm()}))
         assert fc._small_channel_eligible(x, k8, out8)
-        assert not fc._small_channel_eligible(x, half(256, 3, 3, 1), half(2, 20, 39, 256))
+        assert fc._small_channel_eligible(x, half(256, 3, 3, 1), half(2, 20, 39, 256))
+        assert not fc._small_channel_eligible(x, half(512, 3, 3, 1), half(2, 20, 39, 512))
+        assert not fc._small_channel_eligible(x, half(64, 1, 9, 1), half(2, 41, 72, 64))
+        assert fc._small_channel_eligible(x, half(8, 1, 9, 1), half(2, 41, 72, 8))
         assert not fc._small_channel_eligible(x, half(12, 3, 3, 1), half(2, 39, 78, 12))
         assert not fc._small_channel_eligible(half(2, 41, 80, 2), half(8, 3, 3, 2), out8)
         monkeypatch.setattr(fc, "_SMALL_CHANNEL_SMS", frozenset())

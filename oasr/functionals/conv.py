@@ -233,16 +233,21 @@ def _dispatch_conv1d_activation(
 _CUDNN_IC_THRESHOLD = 8
 
 #: SM families on which a dense convolution with at most
-#: ``_SMALL_CHANNEL_MAX_TAPS`` input taps (``IC * R * S``) and at most
-#: ``_SMALL_CHANNEL_MAX_K`` output channels -- Zipformer's 1 -> 8 stem -- takes
-#: the in-tree direct kernel (``smallChannelConv2dKernel``) instead of cuDNN.
-#: Data, not a rule: at 64 x 10 s on H100 it ran that stem in 206 us against
-#: cuDNN's 610.  The wide stems (1 -> 256: U2++, Nemotron) were measured too and
-#: stay on cuDNN: -12 % at batch 64 but +11 % at batch 16, so no win to declare.
+#: ``_SMALL_CHANNEL_MAX_TAPS`` input taps (``IC * R * S``) takes the in-tree
+#: direct kernels instead of cuDNN: a one-channel 3x3 window -- the stem every
+#: in-tree subsampling front end opens with -- up to
+#: ``_SMALL_CHANNEL_3X3_MAX_K`` output channels (``smallChannelConv2d3x3Kernel``),
+#: any other window up to ``_SMALL_CHANNEL_MAX_K`` (``smallChannelConv2dKernel``).
+#: Data, not a rule, measured on H100 in fp16: the 3x3 kernel ran U2++'s
+#: 1 -> 256 stem in 0.29-0.47x of cuDNN's time at every shape from one row of
+#: 2.6 s to 64 rows of 16 s, Nemotron's 1 -> 256 in 0.31x and Zipformer's 1 -> 8
+#: in 0.22x.  The general schedule lost to cuDNN on the wide stems (+11 % at
+#: batch 16), hence its narrower bound; 3x3 widths past 256 were not measured.
 #: Measured on sm_90 only; another family joins when it has been measured there.
 _SMALL_CHANNEL_SMS = frozenset({90})
 _SMALL_CHANNEL_MAX_TAPS = 9  # SmallChannelConv2d::kMaxTaps
 _SMALL_CHANNEL_MAX_K = 8
+_SMALL_CHANNEL_3X3_MAX_K = 256
 _SMALL_CHANNEL_VEC = 8  # SmallChannelConv2d::kVec
 
 
@@ -255,13 +260,14 @@ def _small_channel_eligible(
     the grouped launcher's contiguity checks.  Anything else keeps cuDNN.
     """
     K, R, S, IC = filter.shape
+    max_k = _SMALL_CHANNEL_3X3_MAX_K if (IC, R, S) == (1, 3, 3) else _SMALL_CHANNEL_MAX_K
     return (
         groups == 1
         and _target_sm() in _SMALL_CHANNEL_SMS
         and input.dtype in (torch.float16, torch.bfloat16)
         and IC * R * S <= _SMALL_CHANNEL_MAX_TAPS
         and K % _SMALL_CHANNEL_VEC == 0
-        and K <= _SMALL_CHANNEL_MAX_K
+        and K <= max_k
         and out.data_ptr() % 16 == 0
         and input.is_contiguous()
         and out.is_contiguous()
