@@ -301,6 +301,107 @@ class TestCtcStrategyDeclaresTheCap:
         assert out.tokens[0] == path[: max_seq_len or frames]
 
 
+@pytest.mark.cuda
+class TestCtcStrategySideStream:
+    """The queued offline search on a side stream: the same tokens, in the right order.
+
+    Every row spells a token per frame, so no frame is skipped and the search
+    reads the log-probs for its whole run -- a window a wrong ordering lands in.
+    """
+
+    V = 7
+    FRAMES = (2000, 1500, 1800, 900)
+
+    @staticmethod
+    def _strategy(tmp_path, **options):
+        from types import SimpleNamespace
+
+        from oasr.engine.config import EngineConfig
+        from oasr.engine.decode.ctc_gpu import CtcGpuDecodeStrategy
+        from oasr.engine.decode.detokenize import Detokenizer
+
+        cfg = EngineConfig(
+            ckpt_dir=str(tmp_path),
+            service_mode="offline",
+            ctc_decoder_config=GpuDecoderConfig(beam_size=4),
+            decode_options=options,
+        )
+        cfg._model_config = SimpleNamespace(vocab_size=TestCtcStrategySideStream.V)
+        model = SimpleNamespace(head=object(), forward_offline=lambda *a, **k: None)
+        return CtcGpuDecodeStrategy(cfg, Detokenizer(None, None), model)
+
+    def _paths(self, shift: int):
+        return [
+            [1 + (t * (r + 1) + shift) % (self.V - 1) for t in range(n)]
+            for r, n in enumerate(self.FRAMES)
+        ]
+
+    def _batch(self, device, shift: int = 0, dtype=torch.float32):
+        logp, lens = _make_batched_logp_gpu(self._paths(shift), self.V, device)
+        # The helper's -1e9 is -inf in fp16, which the search cannot rank.
+        return logp.clamp_min(-1e4).to(dtype), lens
+
+    def _expected(self, shift: int = 0):
+        return [_dedupe(p) for p in self._paths(shift)]
+
+    @staticmethod
+    def _tokens(outputs):
+        return [o.tokens[0] for o in outputs]
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16], ids=["fp32", "fp16"])
+    def test_side_stream_equals_main_stream(self, device, tmp_path, dtype):
+        logp, lens = self._batch(device, dtype=dtype)
+        got = {}
+        for side in (True, False):
+            strat = self._strategy(tmp_path, side_stream=side)
+            got[side] = self._tokens(strat.decode_offline_async(logp, lens)())
+            assert (strat._side_stream is not None) == side
+        assert got[True] == got[False] == self._expected()
+
+    def test_side_stream_waits_for_the_forward(self, device, tmp_path):
+        """The search reads log-probs the main stream has only queued.
+
+        The main stream is held back on purpose: a side stream that did not wait
+        for it would decode what the buffer held before -- here another valid
+        batch, so the error is a wrong transcript rather than noise.  The same
+        shapes are decoded once first: a first call can load a JIT module, which
+        synchronizes the device and hides the window.
+        """
+        strat = self._strategy(tmp_path)
+        other, lens = self._batch(device, shift=3)
+        strat.decode_offline_async(other, lens)()
+        logp, _ = self._batch(device)
+        enc = other.clone()
+        torch.cuda._sleep(50_000_000)
+        enc.copy_(logp)
+        assert self._tokens(strat.decode_offline_async(enc, lens)()) == self._expected()
+
+    def test_side_stream_keeps_its_inputs_alive(self, device, tmp_path):
+        """The caller's log-probs and lengths die before the search has read them.
+
+        The allocator would hand their blocks to the next main-stream allocation,
+        and the main stream -- held back here, so the side search has not run yet
+        -- would overwrite them.  ``record_stream`` is what defers the reuse.
+        """
+        strat = self._strategy(tmp_path)
+        other, other_lens = self._batch(device, shift=3)
+        strat.decode_offline_async(other, other_lens)()
+        logp, lens = self._batch(device)
+        enc, enc_lens = logp.clone(), lens.clone()
+        torch.cuda._sleep(50_000_000)
+        collect = strat.decode_offline_async(enc, enc_lens)
+        del enc, enc_lens
+        scribbles = [other.clone() for _ in range(8)] + [torch.ones_like(lens) for _ in range(8)]
+        got = self._tokens(collect())
+        del scribbles
+        assert got == self._expected()
+
+
+def _dedupe(path: list) -> list:
+    """The CTC collapse of a blank-free path: drop each token equal to its predecessor."""
+    return [tok for i, tok in enumerate(path) if i == 0 or tok != path[i - 1]]
+
+
 # ---------------------------------------------------------------------------
 # Streaming decode tests
 # ---------------------------------------------------------------------------

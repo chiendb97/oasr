@@ -334,6 +334,172 @@ __global__ void smallChannelConv2dKernel(const T* __restrict__ input, const T* _
     }
 }
 
+// The one-channel 3x3 stem every in-tree subsampling front end opens with
+// (U2++ / WeNet, Nemotron, Zipformer).  smallChannelConv2dKernel's schedule --
+// each tap's window offsets in registers, a global load per tap and a pixel
+// divmod per output -- takes 149 registers, so one 256-thread CTA fits an SM
+// and its eight warps cannot keep the stores in flight: 0.12-0.6 TB/s on H100,
+// where writing the output is the whole cost.  Here the window is compile-time,
+// the input rows a tile of output rows reads sit in shared memory (as float),
+// and a CTA loads its threads' taps once and then walks tiles grid-stride, so
+// two CTAs fit an SM (117 registers).  What then bounds it is instructions per
+// byte stored, so a pixel whose window lies inside the image -- all of them at
+// U2++'s zero padding -- takes a path with no per-tap bounds test, and pixel
+// coordinates are stepped, not divided out: nine shared-memory loads, 72 FMAs
+// and one 16-byte store per thread and pixel.  Measured on H100, fp16, against
+// cuDNN: U2++'s stem 0.29-0.32x at 4-64 rows of 8.3 s (1.5-1.8 TB/s),
+// Nemotron's 0.31x, Zipformer's 1 -> 8 0.22x (113 us at 64 x 10 s, where the
+// schedule above took 206).  Four channels per thread (half the registers,
+// twice the CTAs) was slower: occupancy was not what it lacked.
+//
+// Bit-identical to smallChannelConv2dKernel (and so to groupedConv2dKernel):
+// the same nine taps from the bias, in the same (r, s) row-major fmaf order,
+// out-of-bounds taps skipped rather than read as zero.
+struct SmallChannelConv2d3x3 {
+    static constexpr int kR = 3;
+    static constexpr int kS = 3;
+    static constexpr int kTaps = kR * kS;
+    static constexpr int kVec = SmallChannelConv2d::kVec;
+    static constexpr int kThreads = SmallChannelConv2d::kThreads;
+    static constexpr int kMinBlocksPerSm = 2;
+    // Pixel visits per thread per tile: what a tile's two barriers and its
+    // patch load are spread over.
+    static constexpr int kVisitsPerTile = 16;
+    static constexpr int kMaxPatchBytes = 48 * 1024;  // no opt-in needed
+
+    // Input rows a tile of `rows` output rows reads.
+    __host__ __device__ static int patchRows(int rows, int stride_h, int dilation_h) {
+        return (rows - 1) * stride_h + (kR - 1) * dilation_h + 1;
+    }
+};
+
+template <typename T, typename Activation>
+__global__ __launch_bounds__(SmallChannelConv2d3x3::kThreads,
+                             SmallChannelConv2d3x3::kMinBlocksPerSm) void
+smallChannelConv2d3x3Kernel(const T* __restrict__ input, const T* __restrict__ filter,
+                            const T* __restrict__ bias, T* __restrict__ output, int H, int W,
+                            int K, int P, int Q, int pad_h, int pad_w, int stride_h, int stride_w,
+                            int dilation_h, int dilation_w, int rows_per_tile,
+                            int tiles_per_image, int num_tiles) {
+    using Cfg = SmallChannelConv2d3x3;
+    constexpr int kVec = Cfg::kVec;
+    extern __shared__ float patch[];
+    const int c0 = threadIdx.x * kVec;
+    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    const int nthreads = blockDim.x * blockDim.y;
+
+    // The thread's taps (KRSC with C == 1: tap t of channel k is filter[k * 9 + t]), once.
+    float wt[Cfg::kTaps][kVec];
+#pragma unroll
+    for (int t = 0; t < Cfg::kTaps; ++t) {
+#pragma unroll
+        for (int v = 0; v < kVec; ++v) {
+            wt[t][v] = static_cast<float>(filter[(c0 + v) * Cfg::kTaps + t]);
+        }
+    }
+    float b[kVec];
+#pragma unroll
+    for (int v = 0; v < kVec; ++v) {
+        b[v] = bias == nullptr ? 0.0f : static_cast<float>(bias[c0 + v]);
+    }
+
+    for (int tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+        const int n = tile / tiles_per_image;
+        const int p0 = (tile - n * tiles_per_image) * rows_per_tile;
+        const int rows = min(rows_per_tile, P - p0);
+        const int h_begin = p0 * stride_h - pad_h;
+        const int patch_len = Cfg::patchRows(rows, stride_h, dilation_h) * W;
+        const T* input_n = input + static_cast<int64_t>(n) * H * W;
+
+        __syncthreads();  // the previous tile's readers are done with the patch
+        for (int i = tid; i < patch_len; i += nthreads) {
+            const int hr = i / W;
+            const int h = h_begin + hr;
+            patch[i] = (h >= 0 && h < H) ? static_cast<float>(input_n[h * W + (i - hr * W)])
+                                         : 0.0f;
+        }
+        __syncthreads();
+
+        T* output_tile = output + (static_cast<int64_t>(n) * P + p0) * Q * K;
+        const int pixels = rows * Q;
+        // (pr, q) of pixel i, stepped rather than divided out: lanes may exceed Q.
+        int pr = threadIdx.y / Q;
+        int q = threadIdx.y - pr * Q;
+        const int lane_rows = blockDim.y / Q;
+        const int lane_cols = blockDim.y - lane_rows * Q;
+        for (int i = threadIdx.y; i < pixels; i += blockDim.y) {
+            const int hl = pr * stride_h;  // patch row of tap r = 0
+            const int h0 = h_begin + hl;
+            const int w0 = q * stride_w - pad_w;
+
+            float acc[kVec];
+#pragma unroll
+            for (int v = 0; v < kVec; ++v) acc[v] = b[v];
+            if (h0 >= 0 && h0 + (Cfg::kR - 1) * dilation_h < H && w0 >= 0 &&
+                w0 + (Cfg::kS - 1) * dilation_w < W) {
+                // The whole window is inside the image: no tap to skip.
+                const float* window = patch + hl * W + w0;
+#pragma unroll
+                for (int r = 0; r < Cfg::kR; ++r) {
+#pragma unroll
+                    for (int s = 0; s < Cfg::kS; ++s) {
+                        const float x = window[r * dilation_h * W + s * dilation_w];
+#pragma unroll
+                        for (int v = 0; v < kVec; ++v)
+                            acc[v] = fmaf(x, wt[r * Cfg::kS + s][v], acc[v]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < Cfg::kR; ++r) {
+                    const int h = h0 + r * dilation_h;
+                    const float* patch_row = patch + (hl + r * dilation_h) * W;
+#pragma unroll
+                    for (int s = 0; s < Cfg::kS; ++s) {
+                        const int w = w0 + s * dilation_w;
+                        if (h >= 0 && h < H && w >= 0 && w < W) {
+                            const float x = patch_row[w];
+#pragma unroll
+                            for (int v = 0; v < kVec; ++v)
+                                acc[v] = fmaf(x, wt[r * Cfg::kS + s][v], acc[v]);
+                        }
+                    }
+                }
+            }
+
+            alignas(16) T vals[kVec];
+#pragma unroll
+            for (int v = 0; v < kVec; ++v) {
+                vals[v] = static_cast<T>(groupedConv2dActivate<Activation>(acc[v]));
+            }
+            *reinterpret_cast<uint4*>(output_tile + static_cast<int64_t>(i) * K + c0) =
+                *reinterpret_cast<const uint4*>(vals);
+            pr += lane_rows;
+            q += lane_cols;
+            if (q >= Q) {
+                q -= Q;
+                ++pr;
+            }
+        }
+    }
+}
+
+// Rows per tile for smallChannelConv2d3x3Kernel, or 0 when even one output row's
+// input does not fit the shared-memory patch.
+inline int smallChannelConv2d3x3RowsPerTile(int K, int P, int Q, int W, int stride_h,
+                                            int dilation_h) {
+    using Cfg = SmallChannelConv2d3x3;
+    const int lanes = Cfg::kThreads / (K / Cfg::kVec);
+    int rows = (Cfg::kVisitsPerTile * lanes + Q - 1) / Q;
+    rows = rows < P ? rows : P;
+    while (rows > 0 && static_cast<int64_t>(Cfg::patchRows(rows, stride_h, dilation_h)) * W *
+                               static_cast<int64_t>(sizeof(float)) >
+                           Cfg::kMaxPatchBytes) {
+        --rows;
+    }
+    return rows;
+}
+
 // Whether smallChannelConv2dKernel serves this problem.  The Python dispatch
 // asks the same question (`oasr.functionals.conv._small_channel_eligible`).
 template <typename T>
@@ -355,6 +521,31 @@ cudaError_t launchSmallChannelConv2d(const T* input, const T* filter, const T* b
     using Cfg = SmallChannelConv2d;
     const int groups_per_pixel = K / Cfg::kVec;
     const int pixels_per_block = Cfg::kThreads / groups_per_pixel;
+    if (IC == 1 && R == SmallChannelConv2d3x3::kR && S == SmallChannelConv2d3x3::kS) {
+        const int rows = smallChannelConv2d3x3RowsPerTile(K, P, Q, W, stride_h, dilation_h);
+        const int tiles_per_image = rows > 0 ? (P + rows - 1) / rows : 0;
+        const int64_t num_tiles = static_cast<int64_t>(N) * tiles_per_image;
+        if (rows > 0 && num_tiles <= 0x7fffffff) {
+            int device = 0;
+            int sms = 0;
+            cudaError_t err = cudaGetDevice(&device);
+            if (err == cudaSuccess)
+                err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+            if (err != cudaSuccess)
+                return err;
+            const int64_t resident =
+                static_cast<int64_t>(sms) * SmallChannelConv2d3x3::kMinBlocksPerSm;
+            const int grid = static_cast<int>(num_tiles < resident ? num_tiles : resident);
+            const size_t smem = static_cast<size_t>(SmallChannelConv2d3x3::patchRows(
+                                    rows, stride_h, dilation_h)) *
+                                W * sizeof(float);
+            smallChannelConv2d3x3Kernel<T, Activation>
+                <<<grid, dim3(groups_per_pixel, pixels_per_block), smem, stream>>>(
+                    input, filter, bias, output, H, W, K, P, Q, pad_h, pad_w, stride_h, stride_w,
+                    dilation_h, dilation_w, rows, tiles_per_image, static_cast<int>(num_tiles));
+            return cudaGetLastError();
+        }
+    }
     const uint32_t pixels = static_cast<uint32_t>(static_cast<int64_t>(N) * P * Q);
     const int64_t blocks = (static_cast<int64_t>(pixels) + pixels_per_block - 1) / pixels_per_block;
     dim3 block(groups_per_pixel, pixels_per_block);

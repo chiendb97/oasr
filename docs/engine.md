@@ -759,6 +759,14 @@ holds counts as waiting and can be aborted.
    with nothing staged behind it is collected in its own tick — otherwise a lone
    request's result would wait a tick and an issue-only tick would read as idle
    to the serving dispatcher.
+   The GPU CTC family also *issues* the beam search on a side stream
+   (`CtcGpuOptions.side_stream`, default on): it keeps one CTA per row while it
+   walks the frames, and with the narrow batches a backlog forms it held the
+   next forward back from most of the GPU. Beside it, that forward fills the
+   idle SMs: **1.13×** at 64 clients and **1.06–1.10×** at 256 (U2++, H100,
+   dev-clean in process), neutral at 4 and 16 and 1–1.5 % slower at one
+   client, transcripts bit-identical.
+   See [decoding.md](decoding.md#the-offline-ctc-beam-search-runs-beside-the-next-forward).
 4c. **The Python heap is frozen after construction** (`gc_freeze`). A full
    garbage collection over the constructed engine's ~440k tracked objects stops
    the step loop for **162–170 ms**, a tick in which every stream stalls; frozen,

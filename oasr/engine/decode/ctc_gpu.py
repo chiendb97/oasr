@@ -22,6 +22,7 @@ from oasr.cache.ctc_state import CtcStateCacheManager
 from oasr.functionals.ctc_decode import (
     GpuDecoderConfig,
     GpuDecoderResult,
+    PendingCtcDecode,
     ctc_beam_search_decode,
     ctc_beam_search_decode_async,
 )
@@ -31,7 +32,7 @@ from ..request import Request, RequestOutput
 from .alignment import wants_word_timings
 from .base import DecodeStrategy, register_decode_strategy
 from .ctc_align import attach_emission_timings
-from .options import option_factory
+from .options import option, option_factory
 
 if TYPE_CHECKING:
     from ..config import EngineConfig
@@ -94,6 +95,16 @@ class CtcGpuOptions:
         GpuDecoderConfig,
         legacy="ctc_decoder_config",
         doc="GPU prefix-beam-search config (beam_size, blank_id, ...).",
+    )
+
+    side_stream: bool = option(
+        True,
+        doc=(
+            "Issue a queued offline beam search on a side stream, so it runs beside "
+            "the next batch's encoder rather than in front of it: the search keeps "
+            "one CTA per row for the whole decode and leaves the rest of the GPU "
+            "idle.  False keeps it on the forward's stream."
+        ),
     )
 
 
@@ -164,6 +175,9 @@ class CtcGpuDecodeStrategy(DecodeStrategy):
             and bool(getattr(config, "use_ctc_cuda_graphs", False))
             and self._device.type == "cuda"
         )
+        #: Where :meth:`decode_offline_async` issues the beam search; created on
+        #: first use, once.
+        self._side_stream: Optional[torch.cuda.Stream] = None
         # Per-request beam state, built lazily on first streaming admission so
         # the offline path (which decodes via ``ctc_beam_search_decode``) never
         # constructs a streaming decoder.
@@ -247,11 +261,49 @@ class CtcGpuDecodeStrategy(DecodeStrategy):
         (``requests is None`` — the facade drops it when nothing asked): both
         read the log-probs *after* the read-back, which is the part this defers.
         Such a batch takes :meth:`decode_offline` instead, unchanged.
+
+        With ``side_stream`` the search and its read-back are issued on a side
+        stream.  It keeps one CTA per row resident while it walks the frames, so
+        at the narrow batches a backlog forms (~14 rows) most of the GPU idles
+        behind it; on the side stream the executor's next forward, queued on the
+        main stream a tick later, runs beside it instead.  The side stream waits
+        for everything the main stream has queued, and the allocator is told it
+        reads ``enc_out`` and ``enc_lengths``, so the next forward cannot be
+        handed their blocks while the search still reads them.  Both are fresh
+        tensors here -- the offline graph returns clones of its static outputs --
+        so nothing the main stream rewrites in place is read.
         """
         if requests is not None or enc_out.device.type != "cuda":
             return None
+        side = self._decode_stream(enc_out.device)
+        if side is None:
+            pending = self._issue_async(enc_out, enc_lengths)
+        else:
+            side.wait_stream(torch.cuda.current_stream(enc_out.device))
+            with torch.cuda.stream(side):
+                pending = self._issue_async(enc_out, enc_lengths)
+            enc_out.record_stream(side)
+            enc_lengths.record_stream(side)
+        batch = int(enc_out.size(0))
+
+        def collect() -> List[RequestOutput]:
+            result = pending.result()
+            return self._offline_outputs(result, pending.host_scores(), batch)
+
+        return collect
+
+    def _decode_stream(self, device: torch.device) -> Optional[torch.cuda.Stream]:
+        """The side stream :meth:`decode_offline_async` issues on, or ``None`` when off."""
+        if not self.options.side_stream:
+            return None
+        if self._side_stream is None:
+            self._side_stream = torch.cuda.Stream(device=device)
+        return self._side_stream
+
+    def _issue_async(self, enc_out: torch.Tensor, enc_lengths: torch.Tensor) -> PendingCtcDecode:
+        """Queue the beam search and its read-back on the current stream."""
         cfg = self.options.decoder_config
-        pending = ctc_beam_search_decode_async(
+        pending: PendingCtcDecode = ctc_beam_search_decode_async(
             enc_out,
             enc_lengths,
             beam_size=cfg.beam_size,
@@ -261,13 +313,7 @@ class CtcGpuDecodeStrategy(DecodeStrategy):
             use_paged_memory=cfg.use_paged_memory,
             page_size=cfg.page_size,
         )
-        batch = int(enc_out.size(0))
-
-        def collect() -> List[RequestOutput]:
-            result = pending.result()
-            return self._offline_outputs(result, pending.host_scores(), batch)
-
-        return collect
+        return pending
 
     # ------------------------------------------------------------------
     # Streaming session lifecycle
