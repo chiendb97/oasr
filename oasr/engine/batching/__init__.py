@@ -13,6 +13,7 @@ decorating it with :func:`register_batching_policy` /
 from . import partition, policies  # noqa: E402,F401
 from .base import (
     BatchingPolicy,
+    PadGuard,
     PartitionPolicy,
     build_batching_policy,
     build_partition_policy,
@@ -26,6 +27,7 @@ from .base import (
 
 __all__ = [
     "BatchingPolicy",
+    "PadGuard",
     "PartitionPolicy",
     "build_batching_policy",
     "build_partition_policy",

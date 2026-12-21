@@ -348,7 +348,7 @@ metrics_table! {
         "Offline encoder forwards served by replaying a captured CUDA graph";
     /// `{reason}` — one of the cache's `fallback_*` causes (`oversized`,
     /// `saturated`, `failed`, `disabled`, `budget`, `cold`, `deferred`,
-    /// `unplanned`).  A cache that stops serving shows up here, by cause,
+    /// `unplanned`, `padding`).  A cache that stops serving shows up here, by cause,
     /// rather than as a slowdown nobody can attribute.
     ENGINE_OFFLINE_GRAPH_FALLBACKS = "oasr_engine_offline_graph_fallbacks_total", Counter, None, None,
         "Offline encoder forwards the graph cache did not serve and ran eager, by reason";

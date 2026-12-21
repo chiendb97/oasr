@@ -32,7 +32,8 @@ holds for one backlog, not for a server: single requests, a backlog and closed-l
 clients at 1/4/16 on LibriSpeech test-clean together touched 63 keys of the 448
 the default ladder allows, and a cap of 64 then sent every later small batch eager
 (U2++ at 4 clients: 323 req/s at cap 64, 1,026 at 512).  The engine therefore caps
-at 512 and evicts the least recently replayed capture when full.
+at 1024 -- above the start-up plan's 660 shapes -- and evicts the least recently
+replayed capture when full.
 
 That reframes the three levers, two of them against expectation:
 
@@ -178,8 +179,12 @@ whose planned shape could not be captured, runs eager and is counted.  Nothing
 is left to defer, no live request ever waits on a capture, and the graph pool is
 a fixed size from the first request on.
 
-Unless configured, the plan is powers of two up to 32 (``STARTUP_WIDEST_BUCKET``)
-by the frame ladder up to ``offline_graph_prewarm_seconds`` of audio.  It is
+Unless configured, the plan is powers of two and the widths half-way between
+them (1, 2, 3, 4, 6, 8, ... 48, 64), up to ``STARTUP_WIDEST_BUCKET``, by the
+frame ladder up to ``offline_graph_prewarm_seconds`` of audio (660 shapes at
+``max_batch_size`` 64).  A
+width costs start-up time here, not a capture on live traffic, so the ladder is
+dense: a batch of 33 pads to 48 rather than 64.  It is
 ``oasr-server``'s default in offline mode; in process the default stays lazy, where a
 one-file transcription would pay for the whole plan.
 
@@ -252,16 +257,19 @@ CAPTURE_MODES = ("lazy", "startup")
 ForwardFn = Callable[[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]
 
 
-#: Widest batch the startup plan captures when no width is configured.  On
-#: U2++ / H100 under ``oasr-server`` a B=64 graph lost 13 % at 64 clients, where
-#: batches of ~40 rows padded up to it, and doubled the pool (+15.8 GiB) while
-#: each capture kept its own outputs.  Shared, those add 1.6 GiB; in process,
-#: where a closed loop fills batches to ~59 rows, B=64 gained 14 % / 35 % at
-#: 256 / 4096 clients.  Padding is the trade left.
-STARTUP_WIDEST_BUCKET = 32
+#: Widest batch the startup plan captures when no width is configured.  Width
+#: 64 once lost 13 % at 64 clients, where batches of ~40 rows padded up to it;
+#: the dense ladder now pads them to 48.  Under the backlogged padding guard
+#: (``EngineConfig.max_offline_pad_ratio_backlogged``) 256 closed-loop clients
+#: form batches of ~41 rows, which past width 32 ran eager: on U2++ / H100 the
+#: guard gained 4 % there with widths to 32 and 40 % with widths to 64.  It
+#: costs the plan 1.6 GiB of pool and ~11 s of start-up.
+STARTUP_WIDEST_BUCKET = 64
 
 
-def resolve_batch_buckets(config: "EngineConfig", widest: Optional[int] = None) -> List[int]:
+def resolve_batch_buckets(
+    config: "EngineConfig", widest: Optional[int] = None, dense: bool = False
+) -> List[int]:
     """Batch widths to capture at, in ascending order.
 
     Precedence, and the reason for it:
@@ -278,7 +286,10 @@ def resolve_batch_buckets(config: "EngineConfig", widest: Optional[int] = None) 
        partial batch up to the next power of two is nearly free at small ``B``
        (the encoder is host-bound there, so the extra rows ride along in launches
        that were already being paid for) and is why the ladder is acceptable at
-       all.  ``widest`` caps this ladder, not the two settings above it.
+       all.  ``widest`` caps this ladder, not the two settings above it, and
+       ``dense`` adds the half-way widths (3, 6, 12, 24, 48, ...) -- the
+       start-up plan's ladder, where a width costs start-up time rather than a
+       capture on live traffic.
     """
     explicit = getattr(config, "offline_graph_batch_buckets", None)
     if explicit:
@@ -293,6 +304,8 @@ def resolve_batch_buckets(config: "EngineConfig", widest: Optional[int] = None) 
     b = 1
     while b < cap:
         buckets.append(b)
+        if dense and b >= 2 and b * 3 // 2 < cap:
+            buckets.append(b * 3 // 2)
         b *= 2
     buckets.append(cap)
     return sorted(set(buckets))
@@ -462,6 +475,7 @@ class GraphedOfflineForward:
         pool: Optional[Tuple[int, int]] = None,
         frame_buckets: Optional[Sequence[int]] = None,
         capture_mode: str = "lazy",
+        max_padded_frames: Optional[int] = None,
     ) -> None:
         if capture_mode not in CAPTURE_MODES:
             raise ValueError(f"capture_mode must be one of {CAPTURE_MODES}, got {capture_mode!r}")
@@ -471,6 +485,9 @@ class GraphedOfflineForward:
         self._frame_buckets = sorted({int(t) for t in frame_buckets or () if int(t) >= 1})
         self._max_frames = self._frame_buckets[-1] if self._frame_buckets else int(max_frames)
         self._startup = capture_mode == "startup"
+        #: A batch narrower than its bucket replays it only up to this many
+        #: padded frames (bucket width x frame bucket); see :meth:`run`.
+        self._max_padded_frames = int(max_padded_frames) if max_padded_frames else None
         #: Startup mode: why each planned shape has no capture ("budget",
         #: "failed", "saturated", "disabled"), so a replay miss is counted
         #: under its cause rather than as unplanned.
@@ -527,6 +544,7 @@ class GraphedOfflineForward:
         self.fallback_cold = 0  # seen fewer than ``capture_after`` times so far
         self.fallback_deferred = 0  # not captured yet, and a backlog was waiting
         self.fallback_unplanned = 0  # startup mode: a shape outside the captured plan
+        self.fallback_padding = 0  # padding its bucket would cost more than eager saves
         self.evictions = 0  # captures released to make room (``evict_lru``)
         #: Bytes the live captures added to the graph pool, as measured.
         self.pool_bytes = 0
@@ -744,6 +762,7 @@ class GraphedOfflineForward:
             "hits": float(self.hits),
             "fallback_oversized": float(self.fallback_oversized),
             "fallback_saturated": float(self.fallback_saturated),
+            "fallback_padding": float(self.fallback_padding),
             "fallback_failed": float(self.fallback_failed),
             "fallback_disabled": float(self.fallback_disabled),
             "fallback_budget": float(self.fallback_budget),
@@ -882,6 +901,16 @@ class GraphedOfflineForward:
         t_bucket = self.frame_bucket(t_active)
         if b_bucket is None or t_bucket > self._max_frames:
             self.fallback_oversized += 1
+            return None
+        cap = self._max_padded_frames
+        if cap is not None and b_bucket > b_active and b_bucket * t_bucket > cap:
+            # Past ``cap`` the forward is GPU-bound: a padded row costs its full
+            # share, while eager at the batch's own width costs no more than the
+            # graph saves it.  Measured on U2++ / H100: replaying 49 rows at 64
+            # (3520 frames) took 1.26x eager at 49, where at the bucket's own
+            # width a replay is never slower.  The time axis is padded either
+            # way (``pad_time``), so only the batch axis is weighed here.
+            self.fallback_padding += 1
             return None
 
         key = (name, b_bucket, t_bucket)

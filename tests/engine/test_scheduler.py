@@ -949,6 +949,113 @@ class TestWindowPolicy:
 
 
 # ---------------------------------------------------------------------------
+# The padding guard under a backlog
+# ---------------------------------------------------------------------------
+
+
+def _guarded(policy: str, frames: Sequence[int], **kw) -> Scheduler:
+    """A scheduler at ``max_offline_pad_ratio`` 4 that tightens to 1.25 from 8
+    waiting, whatever the batch's padded width unless ``kw`` says otherwise."""
+    cfg = _make_config(max_batch_size=4, schedule_policy=policy, max_offline_pad_ratio=4.0)
+    cfg.max_offline_pad_ratio_backlogged = 1.25
+    cfg.offline_backlog_requests = 8
+    cfg.offline_backlog_pad_free_frames = None
+    for k, v in kw.items():
+        setattr(cfg, k, v)
+    sched = Scheduler(cfg)
+    for r in _make_requests(list(frames)):
+        sched.add_request(r)
+    return sched
+
+
+def _pad_ratio(batch: List[Request]) -> float:
+    return max(r.num_frames for r in batch) * len(batch) / sum(r.num_frames for r in batch)
+
+
+class TestBackloggedPadGuard:
+    """Padding is free while the host is the bottleneck and costs throughput once
+    the GPU is, so ``max_offline_pad_ratio_backlogged`` applies only from
+    ``offline_backlog_requests`` held -- a count the executor passes in."""
+
+    # Together they pad 1.33x: inside 4, outside 1.25.
+    FRAMES = [1000, 500, 1000, 500]
+
+    @pytest.mark.parametrize("policy", ["bucket", "sjf", "window"])
+    def test_a_backlog_tightens_the_guard(self, policy):
+        light = _guarded(policy, self.FRAMES).schedule_offline(backlog=7)
+        assert len(light) == 4, "below the threshold the configured ratio holds"
+
+        loaded = _guarded(policy, self.FRAMES).schedule_offline(backlog=8)
+        assert len(loaded) < 4
+        assert _pad_ratio(loaded) <= 1.25
+
+    def test_none_keeps_one_ratio_at_every_load(self):
+        sched = _guarded("bucket", self.FRAMES, max_offline_pad_ratio_backlogged=None)
+        assert len(sched.schedule_offline(backlog=10_000)) == 4
+
+    def test_a_tighter_configured_ratio_is_kept(self):
+        """The backlog tightens the guard; it never loosens one set tighter."""
+        sched = _guarded("bucket", [1000, 850, 820], max_offline_pad_ratio=1.1)
+        # Under 1.25 all three fit (1.12x); under 1.1 the third does not.
+        assert [r.num_frames for r in sched.schedule_offline(backlog=8)] == [1000, 850]
+
+    def test_a_disabled_configured_ratio_is_still_tightened(self):
+        sched = _guarded("bucket", self.FRAMES, max_offline_pad_ratio=0.0)
+        assert _pad_ratio(sched.schedule_offline(backlog=8)) <= 1.25
+
+    @pytest.mark.parametrize("policy", ["bucket", "sjf", "window"])
+    def test_a_batch_within_the_free_frames_keeps_the_configured_ratio(self, policy):
+        """A forward that small is host-bound: its padding costs no GPU time, so
+        narrowing it would only add steps.  The line is the padded width of
+        the batch the configured ratio forms."""
+        # 4 rows x 1000 frames: 4000 padded.
+        at = _guarded(policy, self.FRAMES, offline_backlog_pad_free_frames=4000)
+        assert len(at.schedule_offline(backlog=8)) == 4
+
+        past = _guarded(policy, self.FRAMES, offline_backlog_pad_free_frames=3999)
+        loaded = past.schedule_offline(backlog=8)
+        assert len(loaded) < 4
+        assert _pad_ratio(loaded) <= 1.25
+
+    @pytest.mark.parametrize("policy", ["bucket", "sjf", "window"])
+    def test_past_the_line_the_batch_narrows_all_the_way(self, policy):
+        """Not merely until it fits under the line: a mid-width batch is still
+        padded, and under a saturated GPU that padding costs."""
+        sched = _guarded(policy, self.FRAMES, offline_backlog_pad_free_frames=3000)
+        loaded = sched.schedule_offline(backlog=8)
+        # 500, 500, 1000 pads 1.5x in 3000 frames, under the line: refused.
+        assert _pad_ratio(loaded) <= 1.25
+
+    def test_the_guard_s_limit_follows_the_padded_width(self):
+        from oasr.engine.batching import PadGuard
+
+        guard = PadGuard(ratio=1.25, base=4.0, free_frames=1000)
+        assert guard.ratio_for(1000) == 4.0
+        assert guard.ratio_for(1001) == 1.25
+        assert PadGuard(ratio=1.25, base=4.0).ratio_for(1) == 1.25, "None: every batch"
+
+    def test_a_policy_without_the_argument_keeps_working(self, monkeypatch):
+        """A policy registered before ``pad_guard`` existed does not declare
+        ``takes_pad_guard``, so the scheduler never passes it one."""
+        from oasr.engine.batching import base as batching_base
+        from oasr.engine.batching.base import BatchingPolicy
+
+        seen = []
+
+        class Plain(BatchingPolicy):
+            name = "plain"
+
+            def select_offline_batch(self, queue, config, limit=None):
+                seen.append(config.max_offline_pad_ratio)
+                return [queue.popleft()]
+
+        monkeypatch.setitem(batching_base._BATCHING, "plain", Plain)  # noqa: SLF001
+        sched = _guarded("plain", self.FRAMES)
+        assert len(sched.schedule_offline(backlog=10_000)) == 1
+        assert seen == [4.0]
+
+
+# ---------------------------------------------------------------------------
 # Priority: lower is sooner, clamped at the default, and bounded by the wait
 # ---------------------------------------------------------------------------
 

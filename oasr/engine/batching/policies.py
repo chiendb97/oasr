@@ -10,11 +10,12 @@ snapping, and ``max_wait_time`` forced-flush semantics.
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, ClassVar, Deque, List, Optional
+from typing import TYPE_CHECKING, ClassVar, Deque, List, Optional, Tuple
 
 from ..request import Request
 from .base import (
     BatchingPolicy,
+    PadGuard,
     register_batching_policy,
     request_cost_frames,
     snap_to_preferred,
@@ -90,11 +91,55 @@ class FcfsPolicy(BatchingPolicy):
 class _LengthAwarePolicy(BatchingPolicy):
     """Anchor + greedy length-similar fill (shared by bucket and sjf)."""
 
+    takes_pad_guard: ClassVar[bool] = True
+
     def _preorder(self, q: "Deque[Request]", config: "EngineConfig", force_flush: bool) -> None:
         """Reorder the queue before anchor selection.  Default: no-op."""
 
+    @staticmethod
+    def _fill(
+        q: "Deque[Request]",
+        anchor_len: int,
+        cap: int,
+        config: "EngineConfig",
+        pad_cap: float,
+    ) -> Tuple[List[int], int]:
+        """Queue indices the greedy fill adds to the anchor, and the batch's
+        padded frames.  Leaves ``q`` as it was."""
+        ratio = config.length_bucket_ratio
+        frame_cap = config.max_batch_frames
+        picked: List[int] = []
+        min_len = max_len = useful = anchor_len
+        i = 0
+        while i < len(q) and len(picked) + 1 < cap:
+            cand_len = request_cost_frames(q[i], config)
+            new_min = min(min_len, cand_len)
+            new_max = max(max_len, cand_len)
+            rows = len(picked) + 2
+            i += 1
+
+            if ratio > 0 and new_min / new_max < ratio:
+                continue
+            # Padded-frame budget: would adding this push the padded width
+            # ``new_max * rows`` over ``max_batch_frames``?  The anchor always
+            # ships even if it alone exceeds the budget.
+            if frame_cap is not None and new_max * rows > frame_cap:
+                continue
+            # Pad-waste guard: would adding this push total padded compute above
+            # ``pad_cap`` x useful compute?
+            if pad_cap > 0 and new_max * rows / (useful + cand_len) > pad_cap:
+                continue
+
+            picked.append(i - 1)
+            min_len, max_len, useful = new_min, new_max, useful + cand_len
+        return picked, max_len * (len(picked) + 1)
+
     def select_offline_batch(
-        self, queue: "Deque[Request]", config: "EngineConfig", limit: Optional[int] = None
+        self,
+        queue: "Deque[Request]",
+        config: "EngineConfig",
+        limit: Optional[int] = None,
+        pad_guard: Optional[PadGuard] = None,
     ) -> List[Request]:
         q = queue
         if not q:
@@ -107,8 +152,6 @@ class _LengthAwarePolicy(BatchingPolicy):
         anchor = q.popleft()
         anchor_len = request_cost_frames(anchor, config)
         batch = [anchor]
-        min_len = anchor_len
-        max_len = anchor_len
 
         if force_flush:
             # Keep strict FIFO for this batch — don't reorder just because we've
@@ -116,41 +159,15 @@ class _LengthAwarePolicy(BatchingPolicy):
             batch = fill_batch_fifo(batch, q, cap)
             return snap_offline_batch(batch, q, True, config)
 
-        ratio = config.length_bucket_ratio
-        pad_cap = config.max_offline_pad_ratio
-        frame_cap = config.max_batch_frames
-
-        i = 0
-        while i < len(q) and len(batch) < cap:
-            cand = q[i]
-            cand_len = request_cost_frames(cand, config)
-            new_min = min(min_len, cand_len)
-            new_max = max(max_len, cand_len)
-
-            if ratio > 0 and new_min / new_max < ratio:
-                i += 1
-                continue
-
-            # Padded-frame budget: would adding this push the padded width
-            # ``new_max * (batch_size + 1)`` over ``max_batch_frames``?  The
-            # anchor always ships even if it alone exceeds the budget.
-            if frame_cap is not None and new_max * (len(batch) + 1) > frame_cap:
-                i += 1
-                continue
-
-            # Pad-waste guard: would adding this push total padded compute above
-            # ``pad_cap`` × useful compute?
-            useful = sum(request_cost_frames(r, config) for r in batch) + cand_len
-            padded = new_max * (len(batch) + 1)
-            if pad_cap > 0 and padded / useful > pad_cap:
-                i += 1
-                continue
-
-            batch.append(cand)
-            min_len = new_min
-            max_len = new_max
+        base = float(config.max_offline_pad_ratio or 0.0)
+        picked, padded = self._fill(q, anchor_len, cap, config, base)
+        if pad_guard is not None:
+            tight = pad_guard.ratio_for(padded)
+            if tight != base:
+                picked, _ = self._fill(q, anchor_len, cap, config, tight)
+        batch.extend(q[i] for i in picked)
+        for i in reversed(picked):
             del q[i]
-
         return snap_offline_batch(batch, q, False, config)
 
 
@@ -209,9 +226,14 @@ class WindowPolicy(BatchingPolicy):
     """
 
     name: ClassVar[str] = "window"
+    takes_pad_guard: ClassVar[bool] = True
 
     def select_offline_batch(
-        self, queue: "Deque[Request]", config: "EngineConfig", limit: Optional[int] = None
+        self,
+        queue: "Deque[Request]",
+        config: "EngineConfig",
+        limit: Optional[int] = None,
+        pad_guard: Optional[PadGuard] = None,
     ) -> List[Request]:
         q = queue
         if not q:
@@ -241,13 +263,15 @@ class WindowPolicy(BatchingPolicy):
         costs = [request_cost_frames(r, config) for r in window]
 
         n = min(cap, len(window))
-        chosen = self._best_run(
-            costs,
-            n,
-            config.max_batch_frames,
-            pad_cap=float(config.max_offline_pad_ratio or 0.0),
-            ratio=float(config.length_bucket_ratio or 0.0),
-        )
+        base = float(config.max_offline_pad_ratio or 0.0)
+        ratio = float(config.length_bucket_ratio or 0.0)
+        chosen = self._best_run(costs, n, config.max_batch_frames, pad_cap=base, ratio=ratio)
+        if pad_guard is not None:
+            tight = pad_guard.ratio_for(max(costs[i] for i in chosen) * len(chosen))
+            if tight != base:
+                chosen = self._best_run(
+                    costs, n, config.max_batch_frames, pad_cap=tight, ratio=ratio
+                )
         picked = set(chosen)
         batch = [window[i] for i in sorted(chosen)]
         rest = [r for i, r in enumerate(window) if i not in picked]

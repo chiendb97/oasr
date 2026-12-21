@@ -213,9 +213,10 @@ class TestResolveBatchBuckets:
         assert resolve_batch_buckets(_StubConfig(max_batch_size=24)) == [1, 2, 4, 8, 16, 24]
 
     def test_the_startup_ladder_stops_at_its_widest_bucket(self):
-        """The startup plan's default: wider batches are GPU-bound and run eager."""
-        cfg = _StubConfig(max_batch_size=64)
-        assert resolve_batch_buckets(cfg, widest=STARTUP_WIDEST_BUCKET) == [1, 2, 4, 8, 16, 32]
+        """The startup plan's default: wider batches run eager."""
+        cfg = _StubConfig(max_batch_size=128)
+        assert resolve_batch_buckets(cfg, widest=STARTUP_WIDEST_BUCKET, dense=True)[-1] == 64
+        assert resolve_batch_buckets(cfg, widest=32) == [1, 2, 4, 8, 16, 32]
         assert resolve_batch_buckets(_StubConfig(max_batch_size=16), widest=32) == [
             1,
             2,
@@ -223,6 +224,21 @@ class TestResolveBatchBuckets:
             8,
             16,
         ]
+
+    def test_the_dense_ladder_adds_the_half_way_widths(self):
+        """The start-up plan's ladder: a batch of 33 pads to 48, not 64."""
+        cfg = _StubConfig(max_batch_size=64)
+        assert resolve_batch_buckets(cfg, widest=64, dense=True) == [
+            1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64,
+        ]  # fmt: skip
+        # A cap off the ladder is still the widest width, with no step above it.
+        assert resolve_batch_buckets(_StubConfig(max_batch_size=40), dense=True) == [
+            1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40,
+        ]  # fmt: skip
+
+    def test_the_dense_ladder_leaves_configured_widths_alone(self):
+        cfg = _StubConfig(max_batch_size=64, explicit=[16, 64])
+        assert resolve_batch_buckets(cfg, dense=True) == [16, 64]
 
     def test_configured_widths_are_not_capped(self):
         """``widest`` bounds the default ladder, never a width someone asked for."""
@@ -527,6 +543,76 @@ class TestStartupCapture:
 
 
 @pytest.mark.cuda
+class TestPaddedWorkLimit:
+    """``max_padded_frames``: past it a padded replay costs more than eager saves.
+
+    Once the forward is GPU-bound a padded row costs its full share, while eager
+    at the batch's own width costs no more than the graph saves; on U2++ / H100
+    a replay of 49 rows at 64 took 1.26x eager at 49.  Only the batch axis is
+    weighed: the time axis is padded on both paths.
+    """
+
+    def _startup(self, **kw):
+        kw.setdefault("batch_buckets", [2, 4])
+        kw.setdefault("frame_buckets", [64, 128])
+        kw.setdefault("max_padded_frames", 4 * 64)
+        return _cache(capture_mode="startup", **kw)
+
+    def _spied(self):
+        enc = _Encoder().to(torch.device("cuda")).eval()
+        calls = []
+        inner = enc.forward_offline
+
+        def spy(features, lengths):
+            calls.append(tuple(features.shape))
+            return inner(features, lengths)
+
+        return spy, calls
+
+    def test_a_padded_bucket_past_the_limit_runs_eager(self):
+        dev = torch.device("cuda")
+        spy, calls = self._spied()
+        c = self._startup()
+        with torch.no_grad():
+            c.prewarm(FUSED, spy, 16, torch.float32, c.plan())
+            calls.clear()
+            # 3 rows pad to 4: at 64 frames that is 256, inside the limit.
+            assert c.run(FUSED, spy, *_batch(3, 64, dev)) is not None
+            # At 128 frames it is 512: eager, at the batch's own width.
+            assert c.run(FUSED, spy, *_batch(3, 100, dev)) is None
+        assert calls == [], "the cache ran a forward of its own"
+        assert c.hits == 1 and c.fallback_padding == 1
+        assert c.stats()["fallback_padding"] == 1.0
+
+    def test_a_batch_exactly_its_bucket_wide_always_replays(self):
+        """No row is padding, so nothing is wasted, and the graph saves the issue."""
+        dev = torch.device("cuda")
+        spy, _ = self._spied()
+        c = self._startup()
+        with torch.no_grad():
+            c.prewarm(FUSED, spy, 16, torch.float32, c.plan())
+            assert c.run(FUSED, spy, *_batch(4, 128, dev)) is not None
+        assert c.fallback_padding == 0 and c.hits == 1
+
+    def test_none_replays_any_padding(self):
+        dev = torch.device("cuda")
+        spy, _ = self._spied()
+        c = self._startup(max_padded_frames=None)
+        with torch.no_grad():
+            c.prewarm(FUSED, spy, 16, torch.float32, c.plan())
+            assert c.run(FUSED, spy, *_batch(3, 128, dev)) is not None
+        assert c.fallback_padding == 0
+
+    def test_lazily_it_captures_nothing_for_a_batch_it_would_not_replay(self):
+        dev = torch.device("cuda")
+        spy, calls = self._spied()
+        c = _cache(batch_buckets=[2, 4], frame_buckets=[64, 128], max_padded_frames=256)
+        with torch.no_grad():
+            assert c.run(FUSED, spy, *_batch(3, 128, dev)) is None
+        assert calls == [] and c.captures == 0 and c.fallback_padding == 1
+
+
+@pytest.mark.cuda
 class TestFallbackAccounting:
     def test_a_failed_capture_is_never_retried(self):
         """Retrying costs a warm-up forward per call and then runs eager anyway.
@@ -699,7 +785,13 @@ class TestFallbackAccounting:
         from oasr.engine.config import EngineConfig
 
         cfg = EngineConfig(ckpt_dir="unused")
-        assert cfg.offline_graph_max_captures == 512
+        assert cfg.offline_graph_max_captures == 1024
+        # The start-up plan's default ladder fits under it, or its widest
+        # shapes would be cut as ``saturated``: 12 widths x 55 frame buckets.
+        cfg64 = _StubConfig(max_batch_size=64)
+        widths = resolve_batch_buckets(cfg64, widest=STARTUP_WIDEST_BUCKET, dense=True)
+        frames = -(-int(cfg.offline_graph_prewarm_seconds * 100) // 64)
+        assert len(widths) * frames <= cfg.offline_graph_max_captures
         assert cfg.offline_graph_capture_after == 1
         assert cfg.offline_graph_evict is True
         assert cfg.offline_graph_defer_when_backlogged is True
