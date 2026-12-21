@@ -132,6 +132,41 @@ CUTLASS_DEVICE void load_bias_tile(FrgB& rBias, TensorB const& mBias, TiledMma t
     bool const interior =
         (m_block + 1) * kBlockM <= rows && (n_block + 1) * kBlockN <= cols;
 
+    if (stride<0>(mBias) == 0) {
+        // A row-broadcast plane -- a per-key bias -- reads one row for all of
+        // them: each column pair once, copied down this thread's rows, and no
+        // row predicate, since every row's address is row 0's.
+        Tensor cS = cute::make_identity_tensor(Shape<Int<kBlockM>, Int<kBlockN>>{});
+        Tensor tScS = thr_mma.partition_C(cS);
+        int const col0 = n_block * kBlockN;
+        bool const full = vectorizable && col0 + kBlockN <= cols;
+        CUTLASS_PRAGMA_UNROLL
+        for (int ni = 0; ni < size<2>(tBias); ++ni) {
+            int const col = int(get<1>(tScS(make_coord(0, 0), 0, ni))) + col0;
+            if (full || (vectorizable && col + 1 < cols)) {
+                cute::copy(PairCopy{}, tBias(make_coord(_, 0), 0, ni),
+                           rBias(make_coord(_, 0), 0, ni));
+            } else {
+                rBias(make_coord(0, 0), 0, ni) =
+                    col < cols ? tBias(make_coord(0, 0), 0, ni) : ElementBias(0);
+                rBias(make_coord(1, 0), 0, ni) =
+                    col + 1 < cols ? tBias(make_coord(1, 0), 0, ni) : ElementBias(0);
+            }
+            CUTLASS_PRAGMA_UNROLL
+            for (int mi = 0; mi < size<1>(tBias); ++mi) {
+                CUTLASS_PRAGMA_UNROLL
+                for (int r = 0; r < 2; ++r) {
+                    if (mi == 0 && r == 0) {
+                        continue;
+                    }
+                    rBias(make_coord(0, r), mi, ni) = rBias(make_coord(0, 0), 0, ni);
+                    rBias(make_coord(1, r), mi, ni) = rBias(make_coord(1, 0), 0, ni);
+                }
+            }
+        }
+        return;
+    }
+
     if (vectorizable && interior) {
         cute::copy(PairCopy{}, tBias, rBias);
         return;

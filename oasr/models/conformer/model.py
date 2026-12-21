@@ -893,6 +893,17 @@ class ConformerEncoder(BaseEncoder):
                 for _ in range(config.num_blocks)
             ]
         )
+        # Offline, every layer's ``pos_emb`` is a prefix of the embed's table,
+        # so the weights-only half of each one's folded rel-pos term is built
+        # once from it (``RelPositionMultiHeadedAttention.bind_position_table``).
+        for layer in self.encoders:
+            attn = layer.self_attn
+            assert isinstance(attn, RelPositionMultiHeadedAttention)
+            attn.bind_position_table(self._position_table)
+
+    def _position_table(self) -> torch.Tensor:
+        """The table every layer's offline ``pos_emb`` is a prefix of (see ``__init__``)."""
+        return self.embed.pos_enc.pe
 
     def forward(
         self,

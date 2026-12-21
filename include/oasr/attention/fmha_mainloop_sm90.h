@@ -687,10 +687,28 @@ struct CollectiveFmhaMainloopSm90 {
         bool const wait_k_all = Has_bias && params.bias_tma;
         // TMA'd: read from K's stage here, where it is added -- staged in
         // registers across the gemm instead, it spills the 192-row tile.
+        // A row-broadcast bias (a per-key one) is never TMA'd -- a zero row
+        // stride is not a tensor map -- and `load_bias_regs` reads it as one row.
+        bool const bias_row_bcast = Has_bias && !params.bias_tma && stride<0>(bias_plane) == 0;
         auto apply_bias = [&](auto& tSrS, int const stage) {
             if constexpr (Has_bias) {
                 if (params.bias_tma) {
                     load_bias_smem(stage);
+                } else if (bias_row_bcast) {
+                    // Row 0 down to this thread's other rows: register moves,
+                    // after the gemm, where the loads have landed.  The add
+                    // below stays the one loop every bias takes -- an add that
+                    // reads row 0 for every row instead shares its products
+                    // with this loop's, and the compiler then hoists them out
+                    // of the FFMA and rounds the general path twice.
+                    Tensor b_rc = make_tensor(rBias.data(), acc_rowcol(rBias.layout()));
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int m = 1; m < size<0>(b_rc); ++m) {
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int n = 0; n < size<1>(b_rc); ++n) {
+                            b_rc(m, n) = b_rc(_0{}, n);
+                        }
+                    }
                 }
                 CUTLASS_PRAGMA_UNROLL
                 for (int i = 0; i < size(tSrS); ++i) {
@@ -865,6 +883,27 @@ struct CollectiveFmhaMainloopSm90 {
         int const cols = int(size<1>(mBias));
         int const row0 = m_block * kBlockM;
         int const col0 = n_block * kBlockN;
+        if (stride<0>(mBias) == 0) {
+            // A row-broadcast plane -- a per-key bias -- is one row: this
+            // thread's columns, read once into its first row, with no row
+            // predicate (every row's address is row 0's).  The other rows are
+            // left alone: `mma`'s add reads row 0 for them, after the QK gemm,
+            // so nothing here waits on these loads (copying them down would).
+            bool const full = vectorizable && col0 + kBlockN <= cols;
+            CUTLASS_PRAGMA_UNROLL
+            for (int n = 0; n < size<1>(rBias_rc); n += 2) {
+                Element const* src = &tBias_rc(_0{}, n);
+                int const col = int(get<1>(tScS_rc(_0{}, n))) + col0;
+                if (full || (vectorizable && col + 1 < cols)) {
+                    uint32_t const pair = *reinterpret_cast<uint32_t const*>(src);
+                    *reinterpret_cast<uint32_t*>(&rBias_rc(_0{}, n)) = pair;
+                } else {
+                    rBias_rc(_0{}, n) = col < cols ? src[0] : Element(0);
+                    rBias_rc(_0{}, n + 1) = col + 1 < cols ? src[1] : Element(0);
+                }
+            }
+            return;
+        }
         bool const interior = vectorizable && row0 + kBlockM <= rows && col0 + kBlockN <= cols;
         CUTLASS_PRAGMA_UNROLL
         for (int m = 0; m < size<0>(rBias_rc); ++m) {

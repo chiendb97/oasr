@@ -242,6 +242,43 @@ refuses, at load:
 A `decoder_conf` it cannot build drops the AED branch with a warning instead. The
 tables of keys are in `convert.py`.
 
+**Offline, the rel-pos term rides the keys.** WeNet's relative attention has no
+`rel_shift`: its position term `(q + v) . p_j` depends on the key position only,
+so the score re-associates as
+
+```
+(q + u) . k_j + (q + v) . p_j  =  (q + u) . (k_j + p_j)  +  (v - u) . p_j
+```
+
+-- plain attention over the keys `k + P`, plus one bias row per head that is
+weights times the position table and nothing else
+(`RelPositionMultiHeadedAttention._forward_offline_folded`). One add over the
+projection's `q | k` columns builds `q + u` and `k + P`; the bias is an `(H, T)`
+table broadcast over the batch and the query rows, which the attention kernels
+read as one row per K tile ([kernels.md](kernels.md#fused-attention)). That
+replaces the `(B, H, T, T)` `matrix_bd` GEMM, its scale and the kernel's reads
+of a `(T, T)` plane per head. It applies to a call with no
+cache, known key lengths, one position table for the batch and no grouped KV
+heads; anything else, and every streaming step, builds `matrix_bd`.
+`OASR_RELPOS_FOLD=0` (read at import) builds it offline too: the A/B and
+rollback switch. The two are the same function rounded differently (`k_j + p_j`
+is rounded to the served dtype once), and their errors against an fp32 WeNet
+reference are of the same size on real activations.
+
+The weights-only half -- `[u | P]` and the key-bias rows -- is built once per
+layer, not per call: projecting the positions and the weights on every call is
+five more launches, and measured no faster than building `matrix_bd`. The
+encoder binds its embed's positional table to every layer
+(`bind_position_table`), and a layer whose `pos_emb` is a prefix of it reads
+rows built from the table's first 2048 positions (82 s of audio; 2 MiB a layer
+at 256 features in fp16), so every length reads the same bits, eager or
+replayed. The rows are rebuilt when the table or a weight changes, and the ones
+they replace stay allocated for the graphs that captured them. They are built
+eagerly -- a capture's warm-up forward builds them, and a build inside a capture
+raises rather than record rows that would exist only on replay. A longer call, a
+`pos_emb` that is not the bound table's, and a differentiated call fold their
+own rows.
+
 ### Zipformer (icefall CTC)
 
 `model.py`, `encoder.py`, `subsampling.py`, `scaling.py`, `config.py`,

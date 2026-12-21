@@ -111,6 +111,32 @@ def test_encoder_decodes_past_the_table_as_with_a_larger_one(device):
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_attention_layers_fold_from_the_embeds_table(device):
+    """Every layer's folded rel-pos rows are built from the embed's table, once,
+    and follow it when it is replaced -- and neither the binding nor the rows
+    are saved with the model."""
+    torch.manual_seed(0)
+    cfg = ConformerEncoderConfig(
+        input_size=80, output_size=D, num_blocks=2, attention_heads=2, linear_units=128
+    )
+    encoder = ConformerEncoder(cfg).eval().to(device)
+    assert [k for k in encoder.state_dict() if k.endswith(".pe")] == ["embed.pos_enc.pe"]
+    assert not any("fold" in k or "position_table" in k for k in encoder.state_dict())
+    xs = torch.randn(2, 4 * 12 + 6, 80, device=device)  # 12 frames after 4x subsampling
+    lens = torch.tensor([xs.size(1), xs.size(1) - 20], device=device)
+    with torch.no_grad():
+        want, _ = encoder(xs, lens)
+        built = [layer.self_attn._fold_cache for layer in encoder.encoders]
+        assert all(c is not None for c in built)
+        encoder.embed.pos_enc = RelPositionalEncoding(D, max_len=1000).to(device)
+        got, _ = encoder(xs, lens)
+    for layer, old in zip(encoder.encoders, built):
+        assert layer.self_attn._fold_cache is not old
+        assert layer.self_attn._fold_cache.addend.size(0) == 1000
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
 def test_a_declared_bound_keeps_the_plain_gather(monkeypatch):
     """A runtime that keeps whole histories declares its bound and pays a gather.
 

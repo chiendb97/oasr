@@ -778,6 +778,29 @@ packed bias therefore runs on `cxx` under `auto`, and `backend="cute"` refuses
 it. A packed bias may start at any element; when its base is not 4-byte
 aligned, the kernel reads it element by element instead of in pairs.
 
+`fmha_varlen` takes a bias in two forms. With `bias_offsets` it is the packed
+block-diagonal buffer above. Without, it is a **per-segment** `(S, H, rows,
+cols)` bias read through its strides and indexed by each segment's *local* query
+row and key column -- the plane of `(segment, head)` exactly as a dense call
+reads the plane of `(batch, head)`, so the kernel needed no new code for it.
+Its point is the broadcast: a per-key bias, one `(H, T)` row table expanded to
+`(S, H, T_q, T_k)`, costs one table's memory instead of `sum_s H * T_s^2`. The
+per-segment form runs on `cxx` (`auto` routes it there) and `sdpa`; the CuTeDSL
+varlen kernel reads the packed form only, so `backend="cute"` refuses it.
+
+**A per-key bias is read as one row.** A dense or per-segment bias whose row
+stride is zero (`row.expand(B, H, T_q, T_k)`) reaches the C++ kernels without a
+copy, and both collectives read one row of it per K tile instead of a
+`(block_m, block_n)` block, then copy it down their threads' accumulator rows in
+registers: the Ampere-class one as it loads (`load_bias_tile`), the Hopper one
+after the QK gemm (`load_bias_regs`, `apply_bias`). The values added and their
+order are unchanged, so a broadcast bias returns, bit for bit, what the same bias
+materialised returns, on every lane (`TestRowBroadcastBias`). This is what the
+folded rel-pos attention passes ([models.md](models.md#conformer-wenet-u2u2)).
+The CuTeDSL lane's Hopper kernel reads it through its strides as well; its
+Ampere-class mainloop takes canonical strides only, so there it is
+materialised, as every non-canonical operand of that mainloop is.
+
 Routing policy and measurements: `.artifacts/fmha_tuning.md` (CuTeDSL) and
 `.artifacts/fmha_cpp_validation.md` (the C++ lane's falsifications and the A/B).
 
@@ -873,10 +896,11 @@ Two implementation notes, because nothing in the C++ says them:
   walks one or two K tiles (`copy_rows_or_clear` records the measurement).
 - **The bias is read at its point of use, in the right shape.** Rows past the
   plane are branched around (they are register loads, so there is no
-  asynchronous copy to order against) and boundary tiles read column pairs. A
-  one-tile-ahead register prefetch was built and measured: it bought 3–4% on
-  streaming chunks and cost up to 6% on interior 2–4-tile CTAs, including a
-  realistic Conformer batch, so it is not shipped (`fmha_bias.h`).
+  asynchronous copy to order against) and boundary tiles read column pairs; a
+  plane with a zero row stride reads its one row and copies it down in
+  registers. A one-tile-ahead register prefetch was built and measured: it
+  bought 3–4% on streaming chunks and cost up to 6% on interior 2–4-tile CTAs,
+  including a realistic Conformer batch, so it is not shipped (`fmha_bias.h`).
 
 #### The single-query decode kernel (`fmha_decode.h`)
 
@@ -979,11 +1003,25 @@ What it does differently, because OASR's shapes and contract differ:
   instead (the same values in the same order: the two paths are bit-identical,
   `test_bias_tma_and_global_paths_agree_exactly`).
 - **The bias rows are made aligned at the source.** The offline rel-pos
-  attention (`RelPositionMultiHeadedAttention._forward_offline`) builds its
-  bias 8 columns at a time, so every row starts on a 16-byte boundary. An odd
-  `T` -- half of all offline lengths -- otherwise made every lane read the bias
-  element by element (3.2x slower at `T = 249`, on the Ampere-class collective
-  as well).
+  attention builds its bias 8 columns at a time -- the per-key row of the
+  folded path (`RelPositionMultiHeadedAttention._forward_offline_folded`) and
+  the `(T, T)` planes of the `matrix_bd` one (`_forward_offline`) -- so every
+  row starts on a 16-byte boundary. An odd `T` -- half of all offline lengths
+  -- otherwise made every lane read the bias element by element (3.2x slower at
+  `T = 249`, on the Ampere-class collective as well).
+- **A per-key bias is never TMA'd, and is read as one row.** A zero row stride
+  is not a tensor map, so a broadcast bias takes the global-load path, and
+  there `load_bias_regs` reads only row 0's columns -- issued before the QK
+  gemm, as every bias load is -- and `apply_bias` copies that row down to the
+  thread's other rows after the gemm, where the loads have landed. Copying it
+  inside the load measured slower than reading every row: the copies consume
+  the loads before the gemm, which puts their latency on the critical path.
+  The add stays the one loop every bias takes. An add that read row 0 for
+  every row, in a branch of its own, changed how the *general* path compiled:
+  its bias adds became `FMUL` + `FADD` instead of `FFMA` (256 fewer in the head
+  dim 128 module), so it rounded twice and fell one ulp off the CuTeDSL kernel
+  it is pinned to equal (`test_equals_the_cxx_hopper_kernel_exactly`). With the
+  copy-down, the module's floating-point instruction mix is main's exactly.
 - **A caller's odd-width bias is re-staged.** A bias whose rows start on odd
   2-byte boundaries is copied once into 16-byte rows (`_sm90_bias_rows`, a
   pure function of its strides; broadcast dimensions stay broadcast) rather

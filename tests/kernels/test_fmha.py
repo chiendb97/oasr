@@ -607,6 +607,97 @@ class TestInfiniteMaskFloorWithALargeBias:
 # ---------------------------------------------------------------------------
 
 
+class TestRowBroadcastBias:
+    """A per-key bias -- one row per head, every query row a view of it.
+
+    The folded rel-pos attention (``RelPositionMultiHeadedAttention.
+    _forward_offline_folded``) passes exactly this, and the C++ lane reads it as
+    one row per K tile rather than a ``(T_q, T_k)`` block (``load_bias_tile``,
+    ``load_bias_regs``).  Only the reads differ: the same values are added in
+    the same order, so each fused lane must return, bit for bit, what it
+    returns for the bias materialised -- with key lengths masking a padded
+    batch, and with a row stride the pair loads cannot use.
+    """
+
+    @staticmethod
+    def _rows(H, T_k, dtype, width):
+        return torch.randn(H, width, device="cuda", dtype=dtype)[:, :T_k]
+
+    @pytest.mark.parametrize("dtype", _DTYPES)
+    @pytest.mark.parametrize("B,T", [(1, 16), (3, 77), (5, 130), (2, 333)])
+    @pytest.mark.parametrize("aligned", [True, False], ids=["rows8", "rows_odd"])
+    @pytest.mark.parametrize("lane", ["cxx", "cxx_ampere", "cute"])
+    def test_reads_like_the_materialised_bias(self, cuda, dtype, B, T, aligned, lane, monkeypatch):
+        import oasr.jit.fmha as jit_fmha
+
+        if lane == "cute":
+            _require_cute_backend()
+        if lane == "cxx_ampere":
+            # On sm_90 the Ampere-class collective serves only what the
+            # Hopper kernel does not; elsewhere it is the C++ lane already.
+            monkeypatch.setenv("OASR_FMHA_SM90", "0")
+            jit_fmha.sm90_lane_enabled.cache_clear()
+        try:
+            torch.manual_seed(T)
+            D = 64
+            q, k, v = (torch.randn(B, 4, T, D, device=cuda, dtype=dtype) for _ in range(3))
+            lens = torch.randint(1, T + 1, (B,), device=cuda, dtype=torch.int32)
+            lens[0] = T
+            width = -(-T // 8) * 8 if aligned else T | 1
+            bias = self._rows(4, T, dtype, width).view(1, 4, 1, T).expand(B, 4, T, T)
+            backend = "cute" if lane == "cute" else "cxx"
+            scale = 1.0 / math.sqrt(D)
+            out = _dense_fmha(
+                q, k, v, softmax_scale=scale, attn_bias=bias, cache_seqlens=lens, backend=backend
+            )
+            mat = _dense_fmha(
+                q,
+                k,
+                v,
+                softmax_scale=scale,
+                attn_bias=bias.contiguous(),
+                cache_seqlens=lens,
+                backend=backend,
+            )
+        finally:
+            if lane == "cxx_ampere":
+                monkeypatch.delenv("OASR_FMHA_SM90")
+                jit_fmha.sm90_lane_enabled.cache_clear()
+        assert torch.equal(out, mat)
+        keep = torch.arange(T, device=cuda)[None, :] < lens[:, None]
+        ref = _ref_fmha(
+            q.float(),
+            k.float(),
+            v.float(),
+            scale,
+            bias.float() + torch.where(keep, 0.0, float("-inf"))[:, None, None, :],
+        )
+        torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+
+    def test_the_cxx_lane_is_handed_the_broadcast(self, cuda, monkeypatch):
+        """No copy on the way in: the launcher sees a zero row stride."""
+        import oasr.jit.fmha as jit_fmha
+
+        seen = []
+        for name in ("get_fmha_sm90_fn", "get_fmha_fn"):
+            real = getattr(jit_fmha, name)
+
+            def spy(*args, _real=real, **kwargs):
+                fn = _real(*args, **kwargs)
+
+                def call(*a):
+                    seen.extend(t.stride() for t in a if torch.is_tensor(t) and t.dim() == 4)
+                    return fn(*a)
+
+                return call
+
+            monkeypatch.setattr(jit_fmha, name, spy)
+        q, k, v = (torch.randn(2, 4, 40, 64, device=cuda, dtype=torch.float16) for _ in range(3))
+        bias = self._rows(4, 40, torch.float16, 40).view(1, 4, 1, 40).expand(2, 4, 40, 40)
+        _dense_fmha(q, k, v, softmax_scale=0.125, attn_bias=bias, backend="cxx")
+        assert (0, 40, 0, 1) in seen
+
+
 class TestRingDepthFitsSmem:
     """The ring depth is sized to the arch, not hardcoded.
 
@@ -1251,6 +1342,139 @@ def test_varlen_bias_offsets_are_checked_as_integer_offsets(bad, device):
         )
 
 
+def _ref_per_segment_dense_bias(q, k, v, cu, scale, bias):
+    """Reference for a per-segment ``(S, H, rows, cols)`` bias: SDPA per segment."""
+    cu_l = cu.tolist()
+    out = torch.empty_like(q)
+    for s in range(len(cu_l) - 1):
+        a, b = cu_l[s], cu_l[s + 1]
+        qs, ks, vs = (t[a:b].transpose(0, 1).unsqueeze(0).float() for t in (q, k, v))
+        bias_s = bias[s : s + 1, :, : b - a, : b - a].float()
+        out_s = _ref_fmha(qs, ks, vs, scale, bias_s)
+        out[a:b] = out_s.squeeze(0).transpose(0, 1).to(q.dtype)
+    return out
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("seg_lens", [[33], [64, 64], [33, 249, 17], [8] * 12])
+@pytest.mark.parametrize("broadcast", [True, False], ids=["key_row", "full"])
+@pytest.mark.parametrize("backend", [None, "cxx", "sdpa"])
+def test_varlen_segment_bias_matches_per_segment_dense(dtype, seg_lens, broadcast, backend, device):
+    """A per-segment bias, no ``bias_offsets``: indexed by each segment's local
+    rows and columns, like a dense call's ``(batch, head)`` plane.  The packed
+    rel-pos attention's per-key row is the broadcast case: every segment reads
+    one ``(H, T)`` table."""
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("bf16 unsupported")
+    torch.manual_seed(len(seg_lens))
+    H, D = 4, 64
+    scale = 1.0 / math.sqrt(D)
+    q, k, v, cu = _varlen_make_packed(seg_lens, H, H, D, dtype, device)
+    S, Tm = len(seg_lens), max(seg_lens)
+    if broadcast:
+        rows = torch.randn(H, -(-Tm // 8) * 8, device=device, dtype=dtype)[:, :Tm]
+        bias = rows.view(1, H, 1, Tm).expand(S, H, Tm, Tm)
+    else:
+        bias = torch.randn(S, H, Tm, Tm, device=device, dtype=dtype)
+    out = fmha_varlen(
+        q,
+        k,
+        v,
+        softmax_scale=scale,
+        cu_seqlens_q=cu,
+        cu_seqlens_k=cu,
+        max_seqlen_q=Tm,
+        max_seqlen_k=Tm,
+        attn_bias=bias,
+        backend=backend,
+    )
+    ref = _ref_per_segment_dense_bias(q, k, v, cu, scale, bias)
+    torch.testing.assert_close(out, ref, **_VARLEN_TOL)
+
+
+@pytest.mark.cuda
+def test_varlen_segment_bias_is_the_cxx_lanes(device):
+    """The CuTeDSL varlen kernel reads the packed form only: named, it refuses."""
+    _require_cute_backend()
+    q, k, v, cu = _varlen_make_packed([8, 16], 4, 4, 64, torch.float16, device)
+    bias = torch.zeros(2, 4, 16, 16, device=device, dtype=torch.float16)
+    with pytest.raises(NotImplementedError, match="packed block-diagonal bias"):
+        fmha_varlen(
+            q,
+            k,
+            v,
+            softmax_scale=0.125,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=16,
+            max_seqlen_k=16,
+            attn_bias=bias,
+            backend="cute",
+        )
+
+
+@pytest.mark.cuda
+def test_varlen_segment_bias_is_routed_to_the_cxx_lane(device, monkeypatch):
+    """Unnamed, a per-segment bias goes to the C++ lane even where ``auto``
+    prefers CuTeDSL (every SM but sm_90), rather than to a kernel that refuses it."""
+    import oasr.functionals.attention as fa
+
+    monkeypatch.setattr(fa, "select_backend", lambda: "cute")
+    calls = []
+    real = fa._call_cxx_varlen
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get("bias_offsets"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(fa, "_call_cxx_varlen", spy)
+    q, k, v, cu = _varlen_make_packed([8, 16], 4, 4, 64, torch.float16, device)
+    rows = torch.randn(4, 16, device=device, dtype=torch.float16)
+    bias = rows.view(1, 4, 1, 16).expand(2, 4, 16, 16)
+    out = fmha_varlen(
+        q,
+        k,
+        v,
+        softmax_scale=0.125,
+        cu_seqlens_q=cu,
+        cu_seqlens_k=cu,
+        max_seqlen_q=16,
+        max_seqlen_k=16,
+        attn_bias=bias,
+    )
+    assert calls == [None]
+    ref = _ref_per_segment_dense_bias(q, k, v, cu, 0.125, bias)
+    torch.testing.assert_close(out, ref, **_VARLEN_TOL)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("bad", ["segments", "rows", "offsets_alone"])
+def test_varlen_segment_bias_shape_is_checked(bad, device):
+    q, k, v, cu = _varlen_make_packed([8, 16], 4, 4, 64, torch.float16, device)
+    bias = torch.zeros(2, 4, 16, 16, device=device, dtype=torch.float16)
+    offsets = None
+    if bad == "segments":
+        bias = torch.zeros(3, 4, 16, 16, device=device, dtype=torch.float16)
+    elif bad == "rows":
+        bias = bias[:, :, :8]
+    else:
+        bias, offsets = None, torch.zeros(3, dtype=torch.int64, device=device)
+    with pytest.raises(ValueError):
+        fmha_varlen(
+            q,
+            k,
+            v,
+            softmax_scale=0.125,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=16,
+            max_seqlen_k=16,
+            attn_bias=bias,
+            bias_offsets=offsets,
+        )
+
+
 @pytest.mark.cuda
 @pytest.mark.parametrize("dtype", [torch.float16])
 @pytest.mark.parametrize("gqa", [(8, 2), (8, 1)])
@@ -1459,6 +1683,163 @@ def test_offline_bias_rows_are_whole_vectors(attn, device, dtype, T, monkeypatch
     assert width >= T and width % 8 == 0
     tol = 1e-4 if dtype is torch.float32 else 2e-2
     torch.testing.assert_close(out.float(), ref.float(), rtol=tol, atol=tol)
+
+
+class TestFoldedRelPos:
+    """Offline, with key lengths and one position table, the rel-pos term rides
+    the keys: ``(q + u) . (k_j + p_j) + (v - u) . p_j`` -- plain attention plus
+    one bias row per head.  It is WeNet's score (``_ref_offline``) re-associated,
+    so it must agree with it as closely as the ``matrix_bd`` path does, on
+    every query row a length leaves valid."""
+
+    @staticmethod
+    def _inputs(device, dtype, B, T):
+        x = torch.randn(B, T, N_FEAT, device=device, dtype=dtype)
+        pos_emb = torch.randn(1, T, N_FEAT, device=device, dtype=dtype)
+        lens = torch.tensor([T] + [max(1, T - 3 * i) for i in range(1, B)], device=device)
+        lens = lens.to(torch.int32)
+        keep = torch.arange(T, device=device)[None, :] < lens[:, None]
+        mask = torch.where(keep, 0.0, float("-inf")).to(dtype).unsqueeze(1)  # (B, 1, T)
+        return x, pos_emb, lens, keep, mask
+
+    @staticmethod
+    def _spy(monkeypatch):
+        import oasr.functionals.attention as fa
+
+        seen = {}
+        real = fa.fmha
+
+        def spy(*args, **kwargs):
+            seen["bias"] = kwargs["attn_bias"]
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(fa, "fmha", spy)
+        return seen
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("T", [7, 13, 16, 77])
+    def test_matches_the_formula(self, attn, device, dtype, T, monkeypatch):
+        seen = self._spy(monkeypatch)
+        module = attn.to(dtype)
+        x, pos_emb, lens, keep, mask = self._inputs(device, dtype, 3, T)
+        with torch.no_grad():
+            out, cache = module(x, mask, pos_emb, cache=None, key_lengths=lens)
+            ref = _ref_offline(module, x, mask.float().to(dtype), pos_emb)
+        assert cache is None
+        # Folded: one row per head, broadcast over the query rows and the batch.
+        assert seen["bias"].stride(0) == 0 and seen["bias"].stride(2) == 0
+        assert seen["bias"].stride(1) % 8 == 0
+        tol = 1e-4 if dtype is torch.float32 else 2e-2
+        torch.testing.assert_close(out[keep].float(), ref[keep].float(), rtol=tol, atol=tol)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+    def test_the_switch_restores_matrix_bd(self, attn, device, dtype, monkeypatch):
+        import oasr.layers.attention.attention as la
+
+        seen = self._spy(monkeypatch)
+        module = attn.to(dtype)
+        x, pos_emb, lens, keep, mask = self._inputs(device, dtype, 2, 21)
+        with torch.no_grad():
+            folded, _ = module(x, mask, pos_emb, cache=None, key_lengths=lens)
+            monkeypatch.setattr(la, "_RELPOS_FOLD", False)
+            unfolded, _ = module(x, mask, pos_emb, cache=None, key_lengths=lens)
+        assert seen["bias"].stride(2) != 0  # the (B, H, T, T) matrix_bd
+        tol = 1e-4 if dtype is torch.float32 else 2e-2
+        torch.testing.assert_close(folded[keep].float(), unfolded[keep].float(), rtol=tol, atol=tol)
+
+    @staticmethod
+    def _bind(module, device, dtype, rows=64):
+        """A table of ``rows`` positions, bound as the encoder binds its own."""
+        table = torch.randn(1, rows, N_FEAT, device=device, dtype=dtype)
+        module.bind_position_table(lambda: table)
+        return table
+
+    def test_bound_rows_are_built_once_for_every_length(self, attn, device, monkeypatch):
+        """A ``pos_emb`` cut from the bound table reads rows built once from it."""
+        module = attn.to(torch.float16)
+        table = self._bind(module, device, torch.float16)
+        builds = []
+        real = type(module)._fold_rows
+
+        def spy(self, positions, rows):
+            builds.append(rows)
+            return real(self, positions, rows)
+
+        monkeypatch.setattr(type(module), "_fold_rows", spy)
+        for T in (7, 13, 16, 40):
+            x, _, lens, keep, mask = self._inputs(device, torch.float16, 3, T)
+            with torch.no_grad():
+                out, _ = module(x, mask, table[:, :T], cache=None, key_lengths=lens)
+                ref = _ref_offline(module, x, mask, table[:, :T])
+            torch.testing.assert_close(out[keep].float(), ref[keep].float(), rtol=2e-2, atol=2e-2)
+        assert builds == [64]  # the whole table, once, whatever T asked
+
+    def test_a_changed_weight_rebuilds_and_keeps_the_old_rows(self, attn, device):
+        """The rows follow the weights; the ones they replace stay allocated,
+        because a graph captured earlier reads them by address."""
+        module = attn.to(torch.float16)
+        table = self._bind(module, device, torch.float16)
+        x, _, lens, keep, mask = self._inputs(device, torch.float16, 2, 21)
+        with torch.no_grad():
+            module(x, mask, table[:, :21], cache=None, key_lengths=lens)
+            first = module._fold_cache
+            module.pos_bias_u.add_(0.25)
+            out, _ = module(x, mask, table[:, :21], cache=None, key_lengths=lens)
+            ref = _ref_offline(module, x, mask, table[:, :21])
+        assert first is not None and module._fold_cache is not first
+        assert any(c is first for c in module._retired_fold_caches)
+        torch.testing.assert_close(out[keep].float(), ref[keep].float(), rtol=2e-2, atol=2e-2)
+
+    def test_what_the_rows_cannot_serve_folds_per_call(self, attn, device, monkeypatch):
+        """A copy of the table, a length past the rows, a differentiated call."""
+        import oasr.layers.attention.attention as la
+
+        table = self._bind(attn, device, torch.float32)
+        x, _, lens, keep, mask = self._inputs(device, torch.float32, 2, 21)
+        ref = _ref_offline(attn, x, mask, table[:, :21]).detach()
+        with torch.no_grad():
+            out, _ = attn(x, mask, table[:, :21].clone(), cache=None, key_lengths=lens)
+            assert attn._fold_cache is None
+            torch.testing.assert_close(out[keep], ref[keep], rtol=1e-4, atol=1e-4)
+            monkeypatch.setattr(la, "_FOLD_TABLE_ROWS", 16)
+            out, _ = attn(x, mask, table[:, :21], cache=None, key_lengths=lens)
+            assert attn._fold_cache is None
+            torch.testing.assert_close(out[keep], ref[keep], rtol=1e-4, atol=1e-4)
+        monkeypatch.undo()
+        out, _ = attn(x, mask, table[:, :21], cache=None, key_lengths=lens)
+        assert attn._fold_cache is None and out.requires_grad
+        torch.testing.assert_close(out[keep].detach(), ref[keep], rtol=1e-4, atol=1e-4)
+
+    def test_rows_are_built_before_a_capture_not_in_it(self, attn, device):
+        """Built inside a capture, the rows would exist only once the graph
+        replays; so a capture must find them built, and refuses otherwise."""
+        module = attn.to(torch.float16)
+        table = self._bind(module, device, torch.float16)
+        x, _, lens, keep, mask = self._inputs(device, torch.float16, 2, 21)
+
+        def call():
+            return module(x, mask, table[:, :21], cache=None, key_lengths=lens)[0]
+
+        with torch.no_grad():
+            with pytest.raises(RuntimeError, match="outside a CUDA-graph capture"):
+                capture_graph(call, warmup=0)
+            assert module._fold_cache is None
+            want = call().clone()
+            graph, got = capture_graph(call)
+            graph.replay()
+            torch.cuda.synchronize()
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    def test_per_stream_tables_keep_matrix_bd(self, attn, device, monkeypatch):
+        """A table per batch row is not one key bias: that call is not folded."""
+        seen = self._spy(monkeypatch)
+        x, _, lens, keep, mask = self._inputs(device, torch.float32, 2, 9)
+        pos_emb = torch.randn(2, 9, N_FEAT, device=device)
+        with torch.no_grad():
+            out, _ = attn(x, mask, pos_emb, cache=None, key_lengths=lens)
+            ref = _ref_offline(attn, x, mask, pos_emb)
+        assert seen["bias"].stride(2) != 0
+        torch.testing.assert_close(out[keep], ref[keep], rtol=1e-4, atol=1e-4)
 
 
 def test_paged_path_matches_sdpa(attn, device):
