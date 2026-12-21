@@ -336,12 +336,13 @@ prepare_offline                    prepare_streaming
 | `streaming_graph_pad_batch` | `None` (auto) | Pad a cohort up to the next ladder width through the padding lane ([§9.8](#9-performance-considerations)). Auto = on when the streaming cache has more than one rung (off for a trained fixed window). |
 | `streaming_graph_max_shapes` | `512` | Ceiling on `widths x cache rungs` pre-warmed at construction (~25 ms and a few MiB each), and on live captures. Past it the ladder is truncated to the low widths plus the cap, and the rest capture lazily. |
 | `use_offline_cuda_graphs` | `True` | Capture the **offline** encoder forward by `(B_bucket, T_bucket)` (`GraphedOfflineForward`). See [§9.7](#9-performance-considerations). |
-| `offline_graph_batch_buckets` | `None` | Batch widths to capture at. `None` takes `preferred_batch_size` when set, else powers of two up to `max_batch_size` (`"startup"` capture: up to 32 at most). Set it *below* `max_batch_size` to exclude the widest batches, where capture is a small net loss. |
+| `offline_graph_batch_buckets` | `None` | Batch widths to capture at. `None` takes `preferred_batch_size` when set, else powers of two up to `max_batch_size` (`"startup"` capture: powers of two and the widths half-way between, `1, 2, 3, 4, 6, 8, … 48, 64`, up to 64 at most). Set it *below* `max_batch_size` to exclude the widest batches, where capture is a small net loss. |
 | `offline_graph_frame_granularity` | `64` | Time-axis rounding, in feature frames. Overridden to `1` — exact, so no padding — for a fixed-window frontend. |
 | `offline_graph_max_frames` | `4096` | Refuse to capture past this padded width; longer requests run eager. With `offline_graph_frame_buckets` set, the largest bucket is the limit instead. |
 | `offline_graph_frame_buckets` | `None` | Explicit time-axis buckets in feature frames (100 per second at a 10 ms hop), replacing the `offline_graph_frame_granularity` ladder: a batch pads up to the smallest bucket holding its longest row, on the graph and eager paths alike, and a longer one runs eager unpadded. Fewer buckets mean fewer graphs and more padded compute. Ignored, with a warning, by a fixed-window frontend. |
-| `offline_graph_capture` | `"lazy"` | When the offline forward is captured. `"lazy"` captures a shape the first time traffic brings it. `"startup"` captures the whole plan at construction (offline service mode) and never at run time. The plan is the batch buckets (powers of two to 32 unless set) × the frame buckets (`offline_graph_frame_buckets`, else the ladder to `offline_graph_prewarm_seconds` of audio). A batch pads up to the nearest captured shape; one wider or longer than any, or whose planned shape did not fit in memory, runs eager and is counted ([§9.7](#9-performance-considerations)). `oasr-server --service-mode offline` defaults to `"startup"`; in process the default stays `"lazy"`, where a one-file transcription would pay for the whole plan. |
-| `offline_graph_max_captures` | `512` | Live captures. Past this, a new shape evicts the least recently replayed capture (`offline_graph_evict`), or runs eager and is counted. At `64`, live traffic filled the cache with wide shapes within seconds and every lightly loaded batch afterwards ran eager: U2++ at 4 clients went from 323 to 1,106 req/s with 512 plus eviction. This caps the count only. Bytes are bounded separately: a capture is kept only if the device still has `1.5 ×` the largest forward measured so far free afterwards, and a shape refused for memory is asked again after 60 s ([§9.7](#9-performance-considerations)). |
+| `offline_graph_capture` | `"lazy"` | When the offline forward is captured. `"lazy"` captures a shape the first time traffic brings it. `"startup"` captures the whole plan at construction (offline service mode) and never at run time. The plan is the batch buckets (the dense ladder to 64 unless set) × the frame buckets (`offline_graph_frame_buckets`, else the ladder to `offline_graph_prewarm_seconds` of audio). A batch pads up to the nearest captured shape; one wider or longer than any, or whose planned shape did not fit in memory, runs eager and is counted ([§9.7](#9-performance-considerations)). `oasr-server --service-mode offline` defaults to `"startup"`; in process the default stays `"lazy"`, where a one-file transcription would pay for the whole plan. |
+| `offline_graph_max_padded_frames` | `None` | A batch narrower than its graph bucket replays it only while bucket width × padded length is at most this; a larger one runs eager at its own width, counted `fallback_padding`. A batch exactly as wide as its bucket always replays. Alone, a U2++ / H100 forward turned GPU-bound past about 57k frames, where 49 rows replayed at width 64 took 1.26× eager at 49. Under the dense ladder and the backlogged padding guard a limit of 64k or 96k frames changed nothing measurable, so it is off by default: where a forward turns GPU-bound depends on the model and the GPU. |
+| `offline_graph_max_captures` | `1024` | Live captures, and the start-up plan's shapes: the default plan at `max_batch_size` 64 is 660, which a cap of 512 cut short. Past this, a new shape evicts the least recently replayed capture (`offline_graph_evict`), or runs eager and is counted. At `64`, live traffic filled the cache with wide shapes within seconds and every lightly loaded batch afterwards ran eager: U2++ at 4 clients went from 323 to 1,106 req/s with 512 plus eviction. This caps the count only. Bytes are bounded separately: a capture is kept only if the device still has `1.5 ×` the largest forward measured so far free afterwards, and a shape refused for memory is asked again after 60 s ([§9.7](#9-performance-considerations)). |
 | `offline_graph_evict` | `True` | At the capture cap, evict the least recently replayed capture rather than leaving the new shape eager. |
 | `offline_graph_defer_when_backlogged` | `True` | While a full batch (`max_batch_size` requests) waits behind the forward being run — the queue, the rows selected but not yet collated, the batch read back behind it, and under `oasr-server` the requests still uploading or decoding in the front-end (`ASREngine.set_upstream_waiting`) — a shape with no capture yet runs eager instead of capturing, and captures when next seen without a backlog. Captured shapes keep replaying. On `oasr-server` from cold this was worth 1.29× at 256 closed-loop clients and 1.45× on a burst of 1000; the deferred shapes are captured later, under lighter load ([§9.7](#9-performance-considerations)). |
 | `offline_graph_capture_after` | `1` | Capture a shape on its N-th sighting; earlier sightings run eager. `2` keeps one-off shapes out of the cache, but measured worse on live traffic (U2++ at 4 clients 676 vs 1,106 req/s). |
@@ -384,6 +385,9 @@ Only read by `incremental` decode families — see [decoding.md](decoding.md).
 | `preferred_batch_size` | `None` | When set, scheduler snaps streaming admission and offline micro-batches to one of these sizes; engine pre-warms the encoder CUDA-Graph cache at each value; defaults `feature_graph_batch_buckets`. `max_wait_time` is the escape valve. See [scheduler.md §4.6](scheduler.md). |
 | `length_bucket_ratio` | 0.0 | Length-aware policies (`window`, `bucket`, `sjf`): floor on `min_len/max_len` in an offline batch. |
 | `max_offline_pad_ratio` | 4.0 | Length-aware policies: hard cap on padded/useful compute. |
+| `max_offline_pad_ratio_backlogged` | 1.25 | The same cap while `offline_backlog_requests` offline requests are held, for a batch padded past `offline_backlog_pad_free_frames`, when it is tighter: then the GPU is the bottleneck, and a narrower batch does the same work in less GPU time. `None` turns it off. See [scheduler.md §4.1](scheduler.md). |
+| `offline_backlog_requests` | 32 | Offline requests held (waiting, selected, in the forward or its read-back, and in a front-end's intake) from which `max_offline_pad_ratio_backlogged` applies. |
+| `offline_backlog_pad_free_frames` | 32768 | Under a backlog, a selection whose batch under `max_offline_pad_ratio` pads to at most this many frames (width × longest row) ships it, because a forward that small is host-bound. Past it, the selection narrows to `max_offline_pad_ratio_backlogged`. `None` narrows every selection under a backlog. |
 | `max_wait_time` | 0.2 | Starvation bound (seconds). |
 | `schedule_policy` | `"window"` | `fcfs` / `window` / `bucket` / `sjf`. See [scheduler.md §4.1.1](scheduler.md). |
 | `length_window_factor` | 4 | `window` policy: batches are chosen from the oldest `max_batch_size × factor` requests. |
@@ -902,8 +906,11 @@ holds counts as waiting and can be aborted.
    not fit in memory. Each is counted (`fallback_oversized`,
    `fallback_budget`, `fallback_unplanned`). Nothing is left to defer, no
    request waits on a capture, and the graph pool has its final size from the
-   first request. The widths are `offline_graph_batch_buckets`, by default
-   powers of two up to 32. The lengths are `offline_graph_frame_buckets`, by
+   first request. The widths are `offline_graph_batch_buckets`, by default a
+   dense ladder to 64: powers of two and the widths half-way between
+   (`1, 2, 3, 4, 6, 8, … 48, 64`), up to `max_batch_size`. A width costs
+   start-up time here, not a capture on live traffic, so a batch of 33 pads to
+   48 rather than 64. The lengths are `offline_graph_frame_buckets`, by
    default the 64-frame ladder up to `offline_graph_prewarm_seconds` (35 s)
    of audio and never past `offline_graph_max_frames`. `oasr-server` runs
    this mode by default in offline mode;
@@ -931,14 +938,42 @@ holds counts as waiting and can be aborted.
 
    The 1000 transcripts were identical in every run.
 
-   Width 64 was not worth capturing on this model when it was measured under
-   `oasr-server`. A batch of about 40 rows padded to 64 costs 60 % more rows,
-   so 64 clients fell to 13.4k, and the pool doubled. With shared outputs,
-   width 64 adds 1.6 GiB rather than 15 GiB, which leaves the padding as the
-   only trade. In process, where a closed loop fills batches to about 59 rows,
-   width 64 gained 14 % at 256 clients and 35 % at 4096, and was within 1 % at
-   16–64 clients. The default stays at 32 until width 64 is measured under
-   `oasr-server` again.
+   **The widths go to 64 now, with the backlogged padding guard.** Width 64
+   once lost 13 % at 64 clients under `oasr-server`, where batches of about 40
+   rows padded up to it. The dense ladder pads them to 48 instead. Under a
+   backlog the padding guard (`max_offline_pad_ratio_backlogged`,
+   [scheduler.md §4.1](scheduler.md)) narrows a GPU-bound batch to 1.25×
+   padding, and the dense ladder then pads the narrow batches it forms by
+   little. Neither does much alone. In process, the ladder to 32 changed
+   nothing measurable at 64 clients, and the guard with widths to 32 gained
+   only 4 % at 256 clients, whose ~41-row batches ran eager past 32. Together, on U2++ / H100
+   under `oasr-server` at `--max-batch-size 64`, two lifetimes against four:
+
+   * 64 clients: 24.5k RTFx against 15.4k (+58 %), p99 36 ms against 46 ms.
+   * 128 clients: 31.9k against 17.9k (+78 %).
+   * 256 clients: 38.1k against 21.5k (+77 %), p99 97 ms against 132 ms.
+   * A 1000-request burst: 20.2k against 15.1k (+34 %).
+   * 1–16 clients: within −1 % to +5 %.
+
+   No graph fallback was counted, against 10,891 batches run eager as
+   `oversized` before, and the 1000 transcripts were identical. In process,
+   Zipformer gained 51 % at 64 clients, the pruned transducer 79 %, Nemotron
+   13 %, Paraformer 10 % and Whisper 10 % (on LJSpeech, inside its 30 s
+   window), each within 3 % at 16 clients.
+
+   The cost is start-up and pool. U2++ captures 660 shapes in about 21 s with
+   a 3.2 GiB pool, against 330 in 10 s with 1.6 GiB. The larger encoders double
+   too: Zipformer 20 → 42 s and 3.1 → 6.1 GiB, Nemotron 19 → 44 s and
+   4.5 → 9.0 GiB. `offline_graph_batch_buckets` and
+   `offline_graph_prewarm_seconds` trade them back.
+
+   `offline_graph_max_padded_frames` sends a batch to eager at its own width
+   when the bucket it would replay is padded past that many frames (bucket
+   width × padded length), counted as `fallback_padding`. Alone, a replay of
+   this forward turns GPU-bound at ~57k frames: 49 rows replayed at width 64 took
+   1.26× eager at 49. Under the guard and the dense ladder, limits of 64k and
+   96k changed nothing measurable. Eager also costs the host about 7 ms per
+   forward, which the step loop needs, so the limit is off by default.
 
    Fewer frame buckets now save only start-up time. Nine buckets
    (`256,512,768,1024,1536,2048,2560,3072,3520`, 54 shapes) took 2.1 s, and a

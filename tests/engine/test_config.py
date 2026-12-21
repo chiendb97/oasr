@@ -165,6 +165,27 @@ class TestFrameBudgetValidation:
             _config(max_batch_frames=-5)
 
 
+class TestBackloggedPadGuardValidation:
+    def test_a_ratio_below_one_is_refused(self):
+        """Padded frames are never fewer than useful ones: below 1 no pair fits."""
+        with pytest.raises(ValueError, match="max_offline_pad_ratio_backlogged"):
+            _config(max_offline_pad_ratio_backlogged=0.9)
+
+    def test_none_turns_it_off(self):
+        assert (
+            _config(max_offline_pad_ratio_backlogged=None).max_offline_pad_ratio_backlogged is None
+        )
+
+    def test_the_threshold_is_positive(self):
+        with pytest.raises(ValueError, match="offline_backlog_requests"):
+            _config(offline_backlog_requests=0)
+
+    def test_the_free_frames_are_positive_or_none(self):
+        with pytest.raises(ValueError, match="offline_backlog_pad_free_frames"):
+            _config(offline_backlog_pad_free_frames=0)
+        assert _config(offline_backlog_pad_free_frames=None).offline_backlog_pad_free_frames is None
+
+
 # --------------------------------------------------------------------------
 # The preferred-batch ladder: normalisation and rejection
 # --------------------------------------------------------------------------
@@ -223,6 +244,7 @@ class TestOfflineGraphValidation:
             {"offline_graph_capture": "eager"},
             {"offline_graph_frame_buckets": []},
             {"offline_graph_frame_buckets": [0, 100]},
+            {"offline_graph_max_padded_frames": 0},
             # The partial pre-warm is lazy mode's; startup captures every bucket.
             {"offline_graph_capture": "startup", "offline_graph_prewarm_batches": [1]},
         ],

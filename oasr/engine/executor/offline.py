@@ -203,6 +203,9 @@ class OfflineExecutor(Executor):
         #: Rows of the batch whose read-back waits on the forward being issued:
         #: :meth:`_step_prefetched` has taken it off ``_inflight`` by then.
         self._rows_behind = 0
+        #: Rows of that forward itself, which is off ``_staged`` by the time
+        #: :meth:`_stage_next` selects the batch after it.
+        self._rows_forwarding = 0
 
     # ------------------------------------------------------------------
     # Executor ABC
@@ -368,7 +371,9 @@ class OfflineExecutor(Executor):
             # prefill all of it, overshooting ``max_decode_slots`` by up to
             # ``max_batch_size - 1`` requests' worth of decoder KV — an OOM path,
             # not a slowdown, since prefill preallocates per row.
-            batch = self._scheduler.schedule_offline(limit=self._admission_limit())
+            batch = self._scheduler.schedule_offline(
+                limit=self._admission_limit(), backlog=self._offline_backlog()
+            )
             outputs.extend(self.run(batch))
         return outputs
 
@@ -644,10 +649,12 @@ class OfflineExecutor(Executor):
         if staged is not None:
             # Read back only after this forward is issued, so it waits on it.
             self._rows_behind = len(inflight.staged.chunk) if inflight is not None else 0
+            self._rows_forwarding = len(staged.chunk)
             try:
                 outputs.extend(self._run_staged(staged))
             finally:
                 self._rows_behind = 0
+                self._rows_forwarding = 0
         if inflight is not None:
             # After this tick's forward and decode are queued, never before: the
             # previous batch's host tail then runs while the GPU works on this one.
@@ -761,7 +768,9 @@ class OfflineExecutor(Executor):
         if not self._queued:
             if not (self._may_admit(False) and self._batch_wide_enough()):
                 return []
-            batch = self._scheduler.schedule_offline(limit=self._admission_limit())
+            batch = self._scheduler.schedule_offline(
+                limit=self._admission_limit(), backlog=self._offline_backlog()
+            )
             if not batch:
                 return []
             # Stamped where the request stops waiting — the scheduler has just
@@ -1171,14 +1180,32 @@ class OfflineExecutor(Executor):
         defer = getattr(self._mr, "deferring_offline_captures", None)
         if defer is None or not self._defer_captures:
             return contextlib.nullcontext()
-        waiting = (
+        backlogged: ContextManager[None] = defer(self._waiting_behind() >= self._max_batch_size)
+        return backlogged
+
+    def _waiting_behind(self) -> int:
+        """Offline requests waiting behind the forward being issued.
+
+        The scheduler's queue, the rows selected but not yet collated, the batch
+        whose read-back is issued behind this forward, and a front-end's intake
+        (:attr:`upstream_waiting`).
+        """
+        return (
             self._scheduler.num_waiting_offline
             + sum(len(c) for c, _ in self._queued)
             + self._rows_behind
             + self.upstream_waiting
         )
-        backlogged: ContextManager[None] = defer(waiting >= self._max_batch_size)
-        return backlogged
+
+    def _offline_backlog(self) -> int:
+        """Offline requests the engine holds, for the scheduler's padding guard.
+
+        :meth:`_waiting_behind`, plus the batch in its forward: the guard asks
+        how loaded the engine is, not whether a full batch waits, and in a
+        closed loop this count is the number of requests in flight whichever
+        batch the pipeline holds them in.
+        """
+        return self._waiting_behind() + self._rows_forwarding
 
     def _forward_for(
         self,

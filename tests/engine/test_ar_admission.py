@@ -331,7 +331,7 @@ class _Scheduler:
     def add_request(self, req):
         self.waiting.append(req)
 
-    def schedule_offline(self, limit=None):
+    def schedule_offline(self, limit=None, backlog=0):
         cap = len(self.waiting) if limit is None else max(1, int(limit))
         batch, self.waiting = self.waiting[:cap], self.waiting[cap:]
         return batch

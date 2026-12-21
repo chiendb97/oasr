@@ -129,7 +129,9 @@ class ModelRunner:
                 self._offline_graphs = GraphedOfflineForward(
                     device=device,
                     batch_buckets=resolve_batch_buckets(
-                        config, widest=STARTUP_WIDEST_BUCKET if mode == "startup" else None
+                        config,
+                        widest=STARTUP_WIDEST_BUCKET if mode == "startup" else None,
+                        dense=mode == "startup",
                     ),
                     frame_granularity=granularity,
                     max_frames=max(config.offline_graph_max_frames, int(fixed) if fixed else 0),
@@ -138,6 +140,7 @@ class ModelRunner:
                     evict_lru=config.offline_graph_evict,
                     frame_buckets=frame_buckets,
                     capture_mode=mode,
+                    max_padded_frames=config.offline_graph_max_padded_frames,
                 )
 
     # ------------------------------------------------------------------

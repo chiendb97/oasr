@@ -150,6 +150,71 @@ policy (`"window"`, `"bucket"`, `"sjf"`):
 - **`max_offline_pad_ratio`** — hard cap on `(max_len × B) / sum_len`.
   Default `4.0` admits LJSpeech-scale spreads in one batch but rejects
   pathological mixes of ~1 s and ~30 s clips.
+- **`max_offline_pad_ratio_backlogged`** — the same cap, tighter (default
+  `1.25`), applied under a backlog to a batch that is GPU-bound. Both
+  conditions are checked:
+  - *A backlog*: the engine holds at least `offline_backlog_requests` (32)
+    offline requests. They are counted waiting, selected, in the forward or
+    its read-back, and accepted by a front-end but not yet submitted
+    (`ASREngine.set_upstream_waiting`). The batch in its forward is counted
+    because the next batch is selected while it runs.
+  - *A GPU-bound batch*: the batch `max_offline_pad_ratio` would form pads past
+    `offline_backlog_pad_free_frames` (32,768 frames, width × longest row).
+    Within that line the batch ships as formed. Past it, the selection is made
+    again under the tighter ratio.
+
+  A configured `max_offline_pad_ratio` tighter than it is kept. `None` turns
+  it off.
+
+Padding costs little while the host is the bottleneck, because a step's host
+cost does not depend on how many rows are padding. Once the GPU is the
+bottleneck, every padded row costs as much as a real one. Then a narrower batch
+of similar lengths does the same work in less GPU time, and the rows it leaves
+out run in the next step. The two conditions are how the scheduler tells the
+cases apart:
+
+- **The backlog alone is not enough.** On U2++ / H100, 32 clients on LJSpeech
+  (1–10 s) form 31-row batches of about 31k frames, padded 1.49×. A forward
+  that size is host-bound, and narrowing it to 9 rows ran 3.4× the steps for
+  no GPU time saved: 13 % slower. Within the line, those batches are left
+  alone.
+- **The line decides once per selection.** A batch past it narrows all the
+  way to the tighter ratio, not merely until it fits under the line. Stopping
+  there left dev-clean batches padded about 2×, which a saturated GPU still
+  pays for: a line applied per candidate batch kept only 25 % of the gain at
+  64 clients, against 54 % this way.
+
+Measured on U2++ / H100 in process, as closed loops on LibriSpeech dev-clean
+(0–35 s) and LJSpeech (1–10 s), with `max_batch_size` 64 and the start-up graph
+plan ([engine.md §9.7](engine.md)), against neither:
+
+| clients | dev-clean | LJSpeech |
+|---|---|---|
+| 16 | +2 % (guard not engaged) | ±1 % (guard not engaged) |
+| 32 | +4 % | ±1 % (no batch changes) |
+| 48 | +27 % | −2 % (within run-to-run spread) |
+| 64 | +54 % | +8 % |
+| 256 | +39 % | +43 % |
+
+At 64 clients on dev-clean, batches fell from 59 rows to 14, padded/useful
+compute from 2.99 to 1.28, and p99 latency from 38 to 33 ms. Transcripts were
+unchanged except for one word in one utterance, which already changes with
+the batch it lands in, eager or captured.
+
+Both defaults were chosen on this one model and GPU. The count is a proxy for
+a GPU that cannot keep up, and where a load lands on it depends on what holds
+the rest of each client's request. Under `oasr-server` with a threshold of 48,
+64 clients gained nothing, against 61 % at 32. Part of each request is in the
+front-end and the network there, not in the engine. The line
+is a proxy for a forward that is not host-bound, and it moves with the model
+and the GPU. A heavier encoder turns GPU-bound at fewer frames, so the line
+leaves some of the gain unclaimed. A lighter one turns GPU-bound at more, so it
+may narrow batches the host could have run for free. Measure both settings
+before relying on them for another architecture.
+
+The scheduler passes the guard (a `PadGuard`) only to a policy that declares
+`takes_pad_guard`. The three length-aware built-ins declare it. `"fcfs"` and a
+policy that does not declare it keep their own guard at every load.
 
 #### 4.1.1 Why `"window"` is the default
 
@@ -176,10 +241,11 @@ choosing the least-padded length-run of `max_batch_size` that contains it:
 With the default factor of 4 the padding falls to ~1.11× (simulated on 2048
 LJSpeech arrivals; no request delayed more than 8 batches). The accuracy gate's
 five offline entries are error-for-error identical under it. `max_batch_frames`,
-`max_offline_pad_ratio` and `length_bucket_ratio` bound its runs as they bound the
-other policies' batches: a run that breaks one is not a candidate, and the batch
-narrows until one fits. At their defaults none of them changes a batch on the
-LJSpeech benchmark workloads.
+`max_offline_pad_ratio` (or `max_offline_pad_ratio_backlogged`, under a backlog)
+and `length_bucket_ratio` bound its runs as they bound the other policies'
+batches: a run that breaks one is not a candidate, and the batch narrows until one
+fits. Below the backlog threshold none of them changes a batch on the LJSpeech
+benchmark workloads at their defaults.
 
 ### 4.2 Streaming admission: `_admit_streaming`
 
@@ -381,6 +447,9 @@ All scheduler-relevant knobs live on `EngineConfig`:
 | `preferred_batch_size` | `None` | Triton-style preferred B values. When set, streaming admission and offline batch construction snap to one of these sizes; `max_wait_time` is the escape valve. Also drives encoder CUDA-Graph pre-warm and defaults `feature_graph_batch_buckets`. All values must be `<= max_batch_size`. `None` keeps the legacy "admit greedily" behaviour. |
 | `length_bucket_ratio` | 0.0 | Soft floor on `min_len/max_len` inside a bucket. `0` disables. |
 | `max_offline_pad_ratio` | 4.0 | Hard cap on `(max_len × B) / sum_len`. `0` disables. |
+| `max_offline_pad_ratio_backlogged` | 1.25 | The same cap while `offline_backlog_requests` offline requests are held, for a batch padded past `offline_backlog_pad_free_frames`, when it is tighter (§4.1). `None` keeps `max_offline_pad_ratio` at every load. |
+| `offline_backlog_requests` | 32 | Offline requests held (waiting, selected, in the forward or its read-back, and still in a front-end's intake) from which `max_offline_pad_ratio_backlogged` applies. |
+| `offline_backlog_pad_free_frames` | 32768 | Under a backlog, a selection whose batch under `max_offline_pad_ratio` pads to at most this many frames (width × longest row) ships it: a forward that small is host-bound. Past it, the selection narrows to `max_offline_pad_ratio_backlogged`. `None` narrows every selection under a backlog. |
 | `max_wait_time` | 0.2 s | Starvation bound: oldest offline request triggers forced flush, and a streaming request waiting this long is admitted ahead of the length-sorted rest. |
 | `schedule_policy` | `"window"` | One of `"fcfs"`, `"window"`, `"bucket"`, `"sjf"`. |
 | `length_window_factor` | 4 | `"window"`: batches are chosen from the oldest `max_batch_size × factor` requests. Larger removes more padding and reorders more. |

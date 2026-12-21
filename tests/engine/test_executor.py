@@ -135,7 +135,7 @@ class FakeScheduler:
     def add_request(self, req):
         self.waiting.append(req)
 
-    def schedule_offline(self, limit=None):
+    def schedule_offline(self, limit=None, backlog=0):
         cap = len(self.waiting) if limit is None else max(0, int(limit))
         batch, self.waiting = self.waiting[:cap], self.waiting[cap:]
         return batch
@@ -1067,7 +1067,7 @@ class _FlooringScheduler(FakeScheduler):
     below: the production scheduler would have handed the executor a request.
     """
 
-    def schedule_offline(self, limit=None):
+    def schedule_offline(self, limit=None, backlog=0):
         from oasr.engine.batching.policies import _batch_cap
 
         if not self.waiting:
@@ -1615,7 +1615,7 @@ def _prefetch_executor(order: _OrderRecorder, batches, *, prefetch: bool):
     ex = OfflineExecutor.__new__(OfflineExecutor)
     queue = list(batches)
 
-    def schedule_offline(limit=None):
+    def schedule_offline(limit=None, backlog=0):
         order.seen.append("schedule")
         return queue.pop(0) if queue else []
 
@@ -1654,6 +1654,8 @@ def _prefetch_executor(order: _OrderRecorder, batches, *, prefetch: bool):
     ex._collate_done = None
     ex._queued = deque()
     ex._staged = None
+    ex._rows_behind = 0
+    ex._rows_forwarding = 0
     ex._skipped_admits = 0
     ex._decode_admit_window_ms = 0.0
     ex._max_batch_size = 8
@@ -1762,6 +1764,49 @@ class TestOfflineCollatePrefetch:
         assert sorted(o.request_id for o in outs) == ["a", "b"]
         assert all(o.finish_reason is None for o in outs), "both rows decode on retry"
         assert stream_idle_at_retry == [True, True]
+
+
+class TestOfflineBacklog:
+    """What the scheduler's padding guard is told the engine holds.
+
+    The next batch is selected while this one is in its forward, and by then the
+    pipeline has taken it off ``_staged`` -- counted from the queue alone, a
+    closed loop's load would read as whatever happened to be waiting, not as the
+    requests in flight.
+    """
+
+    def test_the_batch_in_its_forward_is_counted(self):
+        order = _OrderRecorder()
+        ex = _prefetch_executor(
+            order, [[_request("a1"), _request("a2")], [_request("b1")]], prefetch=True
+        )
+        seen = []
+        inner = ex._scheduler.schedule_offline
+
+        def spy(limit=None, backlog=0):
+            seen.append(backlog)
+            return inner(limit=limit, backlog=backlog)
+
+        ex._scheduler.schedule_offline = spy
+        ex.upstream_waiting = 5
+
+        ex.step()
+
+        # Priming selects with only the front-end's intake held; the next
+        # selection runs during a1 + a2's forward.
+        assert seen == [5, 7]
+        assert ex._rows_forwarding == 0, "reset once the forward's tick is over"
+
+    def test_the_capture_deferral_count_is_unchanged(self):
+        """The deferral asks whether a full batch waits *behind* the forward."""
+        ex = OfflineExecutor.__new__(OfflineExecutor)
+        ex._scheduler = SimpleNamespace(num_waiting_offline=5)
+        ex._queued = deque([([_request("q1"), _request("q2")], None)])
+        ex._rows_behind = 3
+        ex._rows_forwarding = 4
+        ex.upstream_waiting = 6
+        assert ex._waiting_behind() == 16
+        assert ex._offline_backlog() == 20
 
 
 def _overlap_executor(order: _OrderRecorder, batches):
@@ -2004,7 +2049,7 @@ class _CappedScheduler(FakeScheduler):
         super().__init__()
         self.cap = cap
 
-    def schedule_offline(self, limit=None):
+    def schedule_offline(self, limit=None, backlog=0):
         return super().schedule_offline(self.cap if limit is None else min(limit, self.cap))
 
 

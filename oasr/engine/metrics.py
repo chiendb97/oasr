@@ -125,6 +125,7 @@ OFFLINE_GRAPH_FALLBACK_REASONS = (
     "cold",
     "deferred",
     "unplanned",
+    "padding",
 )
 
 GPU_MEMORY_USED = "oasr_gpu_memory_used_bytes"

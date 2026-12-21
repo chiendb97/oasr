@@ -314,6 +314,29 @@ class EngineConfig:
     length_bucket_ratio: float = 0.0
     # Reject a candidate when ``(max_len * batch_size) / sum_len`` exceeds this.
     max_offline_pad_ratio: float = 4.0
+    # The same guard while a backlog waits (``offline_backlog_requests``), when it
+    # is tighter, for a batch padded past ``offline_backlog_pad_free_frames``.
+    # Padding costs nothing while the host is the bottleneck and throughput once
+    # the GPU is, so under load a large batch narrows rather than pad.  ``None``
+    # keeps ``max_offline_pad_ratio`` at every load.
+    max_offline_pad_ratio_backlogged: Optional[float] = 1.25
+    # Offline requests the engine holds -- waiting, selected, in the forward or
+    # its read-back, and accepted by a front-end but not yet submitted -- from
+    # which ``max_offline_pad_ratio_backlogged`` applies.  Under ``oasr-server``
+    # 64 closed-loop clients leave fewer than 48 of their requests in the
+    # engine; at 32 the guard took them from 15.4k to 24.7k RTFx (U2++ / H100).
+    offline_backlog_requests: int = 32
+    # Under a backlog, a selection whose batch under ``max_offline_pad_ratio``
+    # pads to at most this many frames (width x longest row, before
+    # subsampling) ships it: a forward that small is host-bound, so narrowing
+    # it adds steps and saves no GPU time.  Past it, the selection narrows all
+    # the way to ``max_offline_pad_ratio_backlogged`` -- not merely under the
+    # line, where it would stay padded.  On U2++ / H100, 32 clients on
+    # LJSpeech form 31-row batches of ~31k frames padded 1.49x; narrowing them
+    # lost 13 %, and at 32k they are left alone, while dev-clean still gains
+    # 54 % at 64 clients (48k: 41 %; no line: 56 %).  ``None`` narrows every
+    # selection under a backlog.
+    offline_backlog_pad_free_frames: Optional[int] = 32768
     # Maximum ``max_len * batch_size`` pre-subsampling frames per offline batch.
     # ``None`` uses only ``max_batch_size``; sequence packing takes precedence.
     max_batch_frames: Optional[int] = None
@@ -440,8 +463,10 @@ class EngineConfig:
     # (power-of-two widths up to 64, 64-frame buckets up to 4096 frames) has 448
     # keys per forward, so the old cap of 64 filled after a few minutes of mixed
     # traffic and every later small batch ran eager: U2++ at 4 clients served
-    # 323 req/s with it and 1,026 with 512, at no backlog cost.
-    offline_graph_max_captures: int = 512
+    # 323 req/s with it and 1,026 with 512, at no backlog cost.  Since the
+    # captures share their inputs and outputs a shape costs no pool memory, and
+    # the start-up plan's dense ladder to 64 is 660 shapes, hence 1024.
+    offline_graph_max_captures: int = 1024
     # Capture a key on its N-th occurrence; earlier ones run eager.  ``1``
     # captures on first sight.  ``2`` measured worse on every model: it only
     # moves each capture to a later live request (U2++ at 4 clients 676 vs
@@ -468,9 +493,10 @@ class EngineConfig:
     offline_graph_prewarm_seconds: float = 35.0
     # When the offline forward is captured.  ``"lazy"`` (default): a shape the
     # first time traffic brings it.  ``"startup"`` (``oasr-server``'s default in
-    # offline mode): every shape of the plan -- the batch buckets, powers of two
-    # to 32 unless configured, x the frame buckets to
-    # ``offline_graph_prewarm_seconds`` -- at construction, and never at run time.  A batch pads up to the nearest captured shape; one
+    # offline mode): every shape of the plan -- the batch buckets (unless
+    # configured, powers of two and the widths half-way between, to 64) x the
+    # frame buckets to ``offline_graph_prewarm_seconds`` -- at construction, and
+    # never at run time.  A batch pads up to the nearest captured shape; one
     # wider than the widest bucket or longer than the longest runs eager, and so
     # does a planned shape memory could not hold, each counted.  The graph pool
     # is then fixed from the first request.  See oasr/engine/offline_graph.py.
@@ -482,6 +508,17 @@ class EngineConfig:
     # unpadded.  Fewer buckets mean fewer captures and more padded compute.
     # Ignored by a fixed-window frontend, whose encoder takes one width.
     offline_graph_frame_buckets: Optional[List[int]] = None
+    # A batch narrower than its graph bucket replays it only while the bucket
+    # holds at most this many frames (bucket width x padded length); a larger
+    # one runs eager at its own width, counted as ``fallback_padding``.  A batch
+    # exactly as wide as its bucket always replays.  ``None`` (default) replays
+    # any padding.  For a sparse width ladder: alone, a U2++ / H100 forward is
+    # GPU-bound past ~57k frames, where 49 rows replayed at 64 took 1.26x eager
+    # at 49.  Under the default ladder and padding guard it changed nothing
+    # measurable -- in the engine eager also costs the host ~7 ms per forward,
+    # which the step loop needs -- and where a forward turns GPU-bound depends
+    # on the model and the GPU, so no frame count is a safe default.
+    offline_graph_max_padded_frames: Optional[int] = None
 
     # Feature extraction
     feature_config: Optional[FeatureConfig] = None
@@ -608,6 +645,26 @@ class EngineConfig:
             raise ValueError(
                 f"max_batch_frames must be a positive int or None, got "
                 f"{self.max_batch_frames!r}"
+            )
+        backlogged = self.max_offline_pad_ratio_backlogged
+        if backlogged is not None and not backlogged >= 1.0:
+            # Below 1 no batch of two qualifies: padded >= useful always.
+            raise ValueError(
+                f"max_offline_pad_ratio_backlogged must be >= 1.0 or None, got {backlogged!r}"
+            )
+        padded = self.offline_graph_max_padded_frames
+        if padded is not None and padded < 1:
+            raise ValueError(
+                f"offline_graph_max_padded_frames must be a positive int or None, got {padded!r}"
+            )
+        free = self.offline_backlog_pad_free_frames
+        if free is not None and free < 1:
+            raise ValueError(
+                f"offline_backlog_pad_free_frames must be a positive int or None, got {free!r}"
+            )
+        if self.offline_backlog_requests < 1:
+            raise ValueError(
+                f"offline_backlog_requests must be >= 1, got {self.offline_backlog_requests!r}"
             )
         if self.transducer_max_sym_per_frame < 1:
             raise ValueError(

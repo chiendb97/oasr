@@ -292,7 +292,8 @@ pub struct Cli {
     /// Offline graph batch widths (comma-separated, e.g. `1,2,4,8,16,32`).  A
     /// batch pads up to the next one; a wider batch runs eager.  Engine
     /// default: `--preferred-batch-sizes`, else powers of two up to
-    /// max_batch_size (and at most 32 under `startup` capture).
+    /// max_batch_size (under `startup` capture, also the widths half-way
+    /// between, `1, 2, 3, 4, 6, 8, ... 48, 64`, and at most 64).
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     pub offline_graph_batch_sizes: Option<Vec<u32>>,
     /// Offline graph lengths in feature frames, 100 per second at the usual

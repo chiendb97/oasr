@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Optional, Tuple
 
 from .batching import (
+    PadGuard,
     build_batching_policy,
     build_partition_policy,
     promote_overdue,
@@ -145,8 +146,16 @@ class Scheduler:
                 self._offline_promote_at = due
         self._index[request.request_id] = request
 
-    def schedule_offline(self, limit: Optional[int] = None) -> List[Request]:
+    def schedule_offline(self, limit: Optional[int] = None, backlog: int = 0) -> List[Request]:
         """Pick one length-bucketed offline batch from the offline queue.
+
+        ``backlog`` is how many offline requests the engine holds, counted by
+        the executor (``OfflineExecutor._offline_backlog``).  From
+        ``EngineConfig.offline_backlog_requests`` on, a policy that takes one
+        (:attr:`~oasr.engine.batching.BatchingPolicy.takes_pad_guard`) selects
+        a batch padded past ``offline_backlog_pad_free_frames`` under
+        ``max_offline_pad_ratio_backlogged`` instead of
+        ``max_offline_pad_ratio``, whichever is tighter.
 
         Marks each picked request RUNNING and returns the batch.  Returns
         an empty list when no batch is ready.  Each batch is admitted-then-
@@ -164,9 +173,15 @@ class Scheduler:
             self._offline_promote_at = promote_overdue(
                 self._offline_waiting, self._config.max_wait_time
             )
-        batch = self._batching_policy.select_offline_batch(
-            self._offline_waiting, self._config, limit
-        )
+        guard = self._backlogged_pad_guard(backlog)
+        if guard is None:
+            batch = self._batching_policy.select_offline_batch(
+                self._offline_waiting, self._config, limit
+            )
+        else:
+            batch = self._batching_policy.select_offline_batch(  # type: ignore[call-arg]
+                self._offline_waiting, self._config, limit, pad_guard=guard
+            )
         for req in batch:
             req.state = RequestState.RUNNING
             # A selected offline request never returns to the scheduler: no
@@ -177,6 +192,26 @@ class Scheduler:
             # stayed reachable for the life of the process.
             self._index.pop(req.request_id, None)
         return batch
+
+    def _backlogged_pad_guard(self, backlog: int) -> Optional[PadGuard]:
+        """The padding guard for this selection, when the backlog tightens it.
+
+        ``None`` leaves the policy on ``max_offline_pad_ratio``: no backlog, no
+        backlogged ratio configured, a policy that takes none, or a configured
+        ratio already at least as tight.
+        """
+        cfg = self._config
+        tight = cfg.max_offline_pad_ratio_backlogged
+        if tight is None or backlog < cfg.offline_backlog_requests:
+            return None
+        if not self._batching_policy.takes_pad_guard:
+            return None
+        base = cfg.max_offline_pad_ratio
+        if 0 < base <= tight:
+            return None
+        return PadGuard(
+            ratio=float(tight), base=float(base), free_frames=cfg.offline_backlog_pad_free_frames
+        )
 
     def split_offline_batch(
         self, batch: List[Request]

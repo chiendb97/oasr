@@ -20,6 +20,7 @@ import math
 import time
 from abc import ABC, abstractmethod
 from bisect import bisect_left
+from dataclasses import dataclass
 from operator import attrgetter
 from typing import (
     TYPE_CHECKING,
@@ -171,10 +172,42 @@ def snap_to_preferred(candidate: int, preferred: Optional[List[int]]) -> int:
 # ----------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class PadGuard:
+    """The padding guard one offline selection applies, under a backlog.
+
+    The policy first forms the batch ``base`` allows
+    (``EngineConfig.max_offline_pad_ratio``, ``0`` for no limit).  Padded past
+    ``free_frames`` (width x longest row, in :func:`request_cost_frames`), it
+    forms the batch again under ``ratio``; within them it ships it.  A forward
+    that small costs the host's step time whatever its padding, so narrowing it
+    adds steps and saves nothing.  The line decides once per selection: a batch
+    narrowed only until it fits under the line is still padded, and under a
+    saturated GPU that padding costs.  ``free_frames=None``: always ``ratio``.
+    """
+
+    ratio: float
+    base: float
+    free_frames: Optional[int] = None
+
+    def ratio_for(self, padded_at_base: int) -> float:
+        """The limit for a selection whose batch under ``base`` pads to this."""
+        if self.free_frames is not None and padded_at_base <= self.free_frames:
+            return self.base
+        return self.ratio
+
+
 class BatchingPolicy(ABC):
     """Selects one offline batch from the waiting queue (mutating it)."""
 
     name: ClassVar[str]
+    #: Whether :meth:`select_offline_batch` also takes ``pad_guard=``, a
+    #: :class:`PadGuard` that replaces ``config.max_offline_pad_ratio`` for one
+    #: call.  The scheduler passes one under a backlog
+    #: (``EngineConfig.max_offline_pad_ratio_backlogged``), and only to a policy
+    #: that declares it, so one written without it keeps working on the
+    #: configured ratio throughout.
+    takes_pad_guard: ClassVar[bool] = False
 
     @abstractmethod
     def select_offline_batch(
