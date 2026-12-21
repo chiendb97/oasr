@@ -234,10 +234,12 @@ def _sdpa_varlen_reference(
 
     Packed layout: ``q`` is ``(total_q, H, D)``, ``k``/``v`` are
     ``(total_k, H_kv, D)``; ``cu_seqlens_*`` are ``(S+1,)`` prefix sums.  Each
-    segment attends only to itself.  ``attn_bias`` (when present) is the packed
-    block-diagonal rel-pos bias: a flat buffer whose segment ``s`` block is
-    ``(H, T_q_s, T_k_s)`` row-major at ``bias_offsets[s]`` (already pre-scaled,
-    SDPA semantics).  Writes into ``out`` ``(total_q, H, D)`` and returns it.
+    segment attends only to itself.  ``attn_bias`` (when present) is either the
+    packed block-diagonal bias -- a flat buffer whose segment ``s`` block is
+    ``(H, T_q_s, T_k_s)`` row-major at ``bias_offsets[s]`` -- or, without
+    ``bias_offsets``, a per-segment ``(S, H, rows, cols)`` one indexed by each
+    segment's local rows and columns (already pre-scaled, SDPA semantics).
+    Writes into ``out`` ``(total_q, H, D)`` and returns it.
     """
     H = q.size(1)
     cu_q = cu_seqlens_q.tolist()
@@ -263,6 +265,8 @@ def _sdpa_varlen_reference(
             # the copy costs nothing that matters.
             if bias_s.data_ptr() % 16 != 0:
                 bias_s = bias_s.clone()
+        elif attn_bias is not None:
+            bias_s = attn_bias[s : s + 1, :, : qb - qa, : kb - ka]
         else:
             bias_s = None
         out_s = _sdpa_reference(
@@ -1015,6 +1019,8 @@ def _validate_varlen_inputs(
     attn_bias,
     bias_offsets,
     out,
+    max_seqlen_q: int = 0,
+    max_seqlen_k: int = 0,
 ) -> None:
     if q.dim() != 3 or k.dim() != 3 or v.dim() != 3:
         raise ValueError(
@@ -1033,8 +1039,23 @@ def _validate_varlen_inputs(
             raise ValueError(f"{name} must be 1-D with >= 2 entries")
     if cu_seqlens_q.numel() != cu_seqlens_k.numel():
         raise ValueError("cu_seqlens_q and cu_seqlens_k must have equal length")
-    if (attn_bias is None) != (bias_offsets is None):
-        raise ValueError("attn_bias and bias_offsets must be provided together")
+    if bias_offsets is not None and attn_bias is None:
+        raise ValueError("bias_offsets locates a packed attn_bias; there is none")
+    if attn_bias is not None and bias_offsets is None:
+        # Per segment, read through its strides: (S, H, >= T_q_s, >= T_k_s).
+        S = cu_seqlens_q.numel() - 1
+        if (
+            attn_bias.dim() != 4
+            or attn_bias.size(0) != S
+            or attn_bias.size(1) != H
+            or attn_bias.size(2) < max_seqlen_q
+            or attn_bias.size(3) < max_seqlen_k
+        ):
+            raise ValueError(
+                "attn_bias without bias_offsets is a per-segment bias, (S, H, >= max_seqlen_q, "
+                f">= max_seqlen_k) = ({S}, {H}, >={max_seqlen_q}, >={max_seqlen_k}); got "
+                f"{tuple(attn_bias.shape)}"
+            )
     if bias_offsets is not None and (
         bias_offsets.dtype not in (torch.int64, torch.int32)
         or bias_offsets.dim() != 1
@@ -1084,9 +1105,16 @@ def fmha_varlen(
     max_seqlen_q, max_seqlen_k : int
         Host-side max segment lengths (size the kernel tile loop / pos-emb).
     attn_bias : Tensor, optional
-        Packed block-diagonal additive bias (pre-scaled, SDPA semantics): a
-        flat buffer whose segment-``s`` block is ``(H, T_q_s, T_k_s)``
-        row-major at ``bias_offsets[s]``.
+        Additive bias (pre-scaled, SDPA semantics), in one of two forms.  With
+        ``bias_offsets``, the packed block-diagonal one: a flat buffer whose
+        segment-``s`` block is ``(H, T_q_s, T_k_s)`` row-major at
+        ``bias_offsets[s]``.  Without, a per-segment ``(S, H, >= max_seqlen_q,
+        >= max_seqlen_k)`` bias read through its strides, indexed by each
+        segment's *local* query row and key column -- so a broadcast view, one
+        per-key row for every segment (``row.expand(S, H, T_q, T_k)``), costs
+        one row's memory and the kernel reads one row per K tile.  The
+        per-segment form runs on the C++ lane (``auto`` routes it there) and
+        SDPA; the CuTeDSL varlen kernel takes the packed form only.
     bias_offsets : Tensor, optional
         ``(S+1,)`` int64 prefix sum of ``H * T_q_s * T_k_s`` block sizes (int32
         is accepted and widened).  64-bit because the buffer outgrows an int32
@@ -1123,6 +1151,8 @@ def fmha_varlen(
             attn_bias,
             bias_offsets,
             out,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
         )
         if attn_bias is not None and attn_bias.dtype != q.dtype:
             attn_bias = attn_bias.to(q.dtype)
@@ -1147,9 +1177,12 @@ def fmha_varlen(
     explicit = backend is not None
     fused_dtype = q.dtype in (torch.float16, torch.bfloat16)
     windowed = window_left >= 0 or window_right >= 0
+    # A per-segment bias (no `bias_offsets`) is served by the C++ lane and
+    # SDPA; the CuTeDSL varlen kernel reads the packed form only.
+    segment_bias = attn_bias is not None and bias_offsets is None
     # The CuTeDSL varlen kernel indexes the packed bias with 32-bit offsets
     # (its host binding refuses a longer buffer); the C++ lane's are 64-bit.
-    bias_elems = attn_bias.numel() if attn_bias is not None else 0
+    bias_elems = attn_bias.numel() if attn_bias is not None and not segment_bias else 0
     wide_bias = bias_elems > _INT32_MAX
 
     if backend is None:
@@ -1159,7 +1192,7 @@ def fmha_varlen(
         # should be routed to a lane that can serve it rather than told no.
         # A named backend skips this -- naming one means requiring it.
         backend = select_backend()
-        if (causal or windowed or wide_bias) and backend != "cxx" and fused_dtype:
+        if (causal or windowed or wide_bias or segment_bias) and backend != "cxx" and fused_dtype:
             # `fmha_backend_for` is the dense arbiter and would answer "cute"
             # here: the CuTeDSL kernel *does* do causal -- just not in its
             # separate varlen kernel, which has no mask argument at all.  So
@@ -1214,6 +1247,13 @@ def fmha_varlen(
         raise NotImplementedError(
             "fmha_varlen: causal and sliding-window masking are served by the "
             "C++ backend only; use backend='cxx' or backend='sdpa'"
+        )
+
+    if segment_bias and backend == "cute" and fused_dtype:
+        raise NotImplementedError(
+            "fmha_varlen: the CuTeDSL varlen kernel takes a packed block-diagonal bias "
+            "(with bias_offsets) only; a per-segment (S, H, rows, cols) bias runs on "
+            "backend='cxx' or backend='sdpa'"
         )
 
     if wide_bias and backend == "cute" and fused_dtype:
@@ -2243,9 +2283,14 @@ def _call_cxx_varlen(
     D = q.size(2)
 
     q, k, v = _addressable(q), _addressable(k), _addressable(v)
-    # A packed bias is one flat buffer, read without its strides.
-    if attn_bias is not None and not attn_bias.is_contiguous():
-        attn_bias = attn_bias.contiguous()
+    if attn_bias is not None:
+        if bias_offsets is not None:
+            # A packed bias is one flat buffer, read without its strides.
+            if not attn_bias.is_contiguous():
+                attn_bias = attn_bias.contiguous()
+        elif _needs_stride_copy(attn_bias):
+            # A per-segment one is read through them, broadcasts included.
+            attn_bias = attn_bias.contiguous()
     if bias_offsets is not None and bias_offsets.dtype != torch.int64:
         bias_offsets = bias_offsets.to(torch.int64)
     if cu_seqlens_q.dtype != torch.int32:

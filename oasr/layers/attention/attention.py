@@ -10,8 +10,11 @@ SDPA fallback otherwise) for two cache modes:
 * offline (``cache=None``)
 * paged streaming (``cache=PagedKVCache``)
 
-The Transformer-XL rel-pos bias ``matrix_bd`` is combined with the
-padding / per-stream length mask and passed in via ``attn_bias``.
+WeNet's rel-pos score ``(q + u) . k_j + (q + v) . p_j`` has no ``rel_shift``:
+``p_j`` is a function of the key's position alone.  Offline it is computed as
+plain attention over ``k_j + p_j`` with a per-key bias (``_forward_offline_folded``);
+the streaming path, whose keys are cached and whose positions move with the
+window, passes the ``matrix_bd`` term as an ``attn_bias``.
 
 The dense streaming path (``cache=(K_cached, V_cached)``) has been removed;
 streaming is paged-only.
@@ -20,7 +23,8 @@ streaming is paged-only.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Optional, Tuple, Union
+import os
+from typing import TYPE_CHECKING, Callable, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -35,6 +39,32 @@ if TYPE_CHECKING:
 #: Columns the offline rel-pos bias is built in multiples of: 16 bytes of a
 #: 16-bit dtype, so every row starts on a vector boundary (`_forward_offline`).
 _BIAS_ROW_ALIGN = 8
+
+#: Offline, compute the rel-pos term as keys plus a per-key bias
+#: (`_forward_offline_folded`); ``OASR_RELPOS_FOLD=0`` builds the
+#: ``(B, H, T, T)`` ``matrix_bd`` bias instead (A/B, rollback).
+_RELPOS_FOLD = os.environ.get("OASR_RELPOS_FOLD", "1") != "0"
+
+#: Positions of a bound table whose folded rows are cached (`_fold_tables`): an
+#: offline call of at most this many frames reads them, a longer one folds per
+#: call.  2048 frames is 82 s of audio at a 40 ms encoder frame, and the cache
+#: 2 MiB a layer at 256 features in fp16.
+_FOLD_TABLE_ROWS = 2048
+
+
+class _FoldTables(NamedTuple):
+    """One layer's folded rel-pos rows, from the first ``rows`` of a table."""
+
+    key: tuple  # what they were built from: table and weights, identity and version
+    addend: torch.Tensor  # (rows, 2 * H * d_k): ``[u | p_t]``, added to q | k
+    key_bias: torch.Tensor  # (H, rows rounded up to 8): ``(v - u) . p_t * scale``
+
+
+def _identity(t: torch.Tensor) -> tuple:
+    """A tensor's storage and contents as of now: where it is and its version."""
+    # An inference tensor keeps no version counter (nor can it change outside
+    # inference mode); where it lives still identifies it.
+    return (t.data_ptr(), 0 if t.is_inference() else t._version, t.dtype, t.device)
 
 
 def _shared_table_scores(
@@ -152,6 +182,32 @@ class RelPositionMultiHeadedAttention(nn.Module):
         nn.init.xavier_uniform_(self.pos_bias_u)
         nn.init.xavier_uniform_(self.pos_bias_v)
 
+        # Derived from the weights and a bound positional table, never saved:
+        # see :meth:`bind_position_table`.
+        self._position_table: Optional[Callable[[], torch.Tensor]] = None
+        self._fold_cache: Optional[_FoldTables] = None
+        self._retired_fold_caches: List[_FoldTables] = []
+
+    def bind_position_table(self, table: Optional[Callable[[], torch.Tensor]]) -> None:
+        """Name the positional table this layer's offline ``pos_emb`` is cut from.
+
+        ``table()`` returns the ``(1, R, n_feat)`` table, asked at every call so
+        that a table its owner replaces is followed (the Conformer encoder binds
+        its embed's).  An offline ``pos_emb`` that is a prefix of that table
+        then takes the weights-only half of the folded rel-pos term
+        (:meth:`_forward_offline_folded`) from rows built once from it, rather
+        than projecting the positions again on every call: five launches a
+        layer, more than the ``matrix_bd`` GEMM the fold removes.
+
+        Built on the first such call that needs them, from the table's first
+        ``_FOLD_TABLE_ROWS`` rows whatever ``T`` the call has, so every length
+        reads the same bits, eager or replayed.  Rebuilt when the table or a
+        weight changes (identity and version); the rows they replace are kept,
+        not freed, because a graph captured earlier reads them by address.
+        ``None`` unbinds: every call folds its own rows.
+        """
+        self._position_table = table
+
     # ------------------------------------------------------------------
     # Checkpoint migration
     # ------------------------------------------------------------------
@@ -224,7 +280,10 @@ class RelPositionMultiHeadedAttention(nn.Module):
           self-attention; ``mask`` is the additive padding bias ``(B, 1, T)``.
           A caller that knows the valid lengths passes them as ``key_lengths``
           (``(B,)`` int32, the padding as a prefix mask): the kernel then masks
-          by length and ``mask`` is not read.
+          by length and ``mask`` is not read.  With them, one position table
+          for the batch and no grouped KV heads, the rel-pos term is folded
+          into the keys (:meth:`_forward_offline_folded`); otherwise it is the
+          ``matrix_bd`` bias (:meth:`_forward_offline`).
         * **Paged streaming** (:class:`PagedKVCache`).  K/V for this chunk
           are written into the shared block pool; attention spans the full
           per-stream context ``[0, cache_seqlens[b] + T_q)``.
@@ -250,6 +309,16 @@ class RelPositionMultiHeadedAttention(nn.Module):
 
         if layout is not None:
             return self._forward_packed(qkv, pos_emb, layout)
+
+        if (
+            _RELPOS_FOLD
+            and cache is None
+            and key_lengths is not None
+            and self.h_kv == self.h
+            and pos_emb.size(0) == 1
+            and pos_emb.size(1) >= T_q
+        ):
+            return self._forward_offline_folded(qkv, pos_emb, B, T_q, key_lengths)
 
         q, k, v = qkv.split(self._qkv_split, dim=-1)
         q = q.view(B, T_q, self.h, self.d_k).transpose(1, 2)  # (B, H,    T_q, D)
@@ -394,6 +463,133 @@ class RelPositionMultiHeadedAttention(nn.Module):
             out=merged.transpose(1, 2),
         )
         return self.linear_out(merged.view(B, T_q, self.h * self.d_k)), None
+
+    def _forward_offline_folded(
+        self,
+        qkv: torch.Tensor,
+        pos_emb: torch.Tensor,
+        B: int,
+        T: int,
+        key_lengths: torch.Tensor,
+    ) -> Tuple[torch.Tensor, None]:
+        """Offline attention with the rel-pos term folded into the keys.
+
+        WeNet's score has no ``rel_shift``, so the position row ``p_j`` belongs
+        to the *key*, and
+
+            ``(q + u) . k_j + (q + v) . p_j = (q + u) . (k_j + p_j) + (v - u) . p_j``
+
+        The first term is attention over the keys ``k_j + p_j``; the second
+        depends on the key's position and the weights alone -- one bias row
+        per head, broadcast over the query rows.  So nothing ``T x T`` is built:
+        no ``matrix_bd`` GEMM, and the kernel reads one bias row per K tile
+        instead of a ``(B, H, T, T)`` block.  The same scores as
+        :meth:`_forward_offline`, rounded differently: ``k_j + p_j`` is rounded
+        to the served dtype once, where that path rounds the ``matrix_bd`` term.
+
+        Needs one table for the batch (``pos_emb`` of batch one), a key head
+        per query head (``p_j`` has ``n_head`` heads), and the padding as
+        ``key_lengths``; :meth:`forward` sends anything else to
+        :meth:`_forward_offline`.
+        """
+        from oasr.functionals.attention import fmha
+
+        H, D = self.h, self.d_k
+        HD = H * D
+        scale = 1.0 / math.sqrt(D)
+        tables = self._fold_tables(pos_emb, T)
+        if tables is None:
+            tables = self._fold_rows(pos_emb[:, :T], T)
+        addend, key_bias = tables[0][:T], tables[1][:, :T]
+
+        # One pass over the projection's q and k columns: ``q + u`` and ``k + p_t``.
+        qk = torch.add(qkv[..., : 2 * HD], addend)  # (B, T, 2 * HD)
+        q_u = qk[..., :HD].view(B, T, H, D).transpose(1, 2)  # (B, H, T, D)
+        k_p = qk[..., HD:].view(B, T, H, D).transpose(1, 2)
+        v = qkv[..., 2 * HD :].view(B, T, H, D).transpose(1, 2)
+        bias = key_bias.view(1, H, 1, T).expand(B, H, T, T)
+
+        # Written in the (B, T, H, d_k) order the output projection reads,
+        # so the head merge below is a view rather than a copy of the block.
+        merged = torch.empty((B, T, H, D), dtype=qkv.dtype, device=qkv.device)
+        fmha(
+            q_u,
+            k_p,
+            v,
+            softmax_scale=scale,
+            attn_bias=bias,
+            cache_seqlens=key_lengths,
+            out=merged.transpose(1, 2),
+        )
+        return self.linear_out(merged.view(B, T, HD)), None
+
+    def _fold_rows(self, positions: torch.Tensor, rows: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The weights-only half of the fold for ``rows`` positions ``(1, rows, n_feat)``.
+
+        ``[u | p_t]``, added to the projection's q and k columns, and the key
+        bias ``(v - u) . p_t * scale`` -- a post-scale logit like any
+        ``attn_bias`` -- as ``(H, rows)`` rows `_BIAS_ROW_ALIGN` columns apart,
+        so the kernel reads them in pairs whatever ``rows`` is.
+        """
+        H, D = self.h, self.d_k
+        HD = H * D
+        p = self.linear_pos(positions).view(rows, HD)
+        addend = torch.cat((self.pos_bias_u.reshape(1, HD).expand(rows, HD), p), dim=1)
+        w = (self.pos_bias_v - self.pos_bias_u).mul(1.0 / math.sqrt(D)).unsqueeze(-1)
+        key_bias = torch.bmm(p.view(rows, H, D).transpose(0, 1), w).view(H, rows)
+        padded = -(-rows // _BIAS_ROW_ALIGN) * _BIAS_ROW_ALIGN
+        if padded != rows:
+            key_bias = F.pad(key_bias, (0, padded - rows))
+        return addend, key_bias
+
+    def _fold_tables(
+        self, pos_emb: torch.Tensor, T: int
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """The cached fold rows (:meth:`bind_position_table`), or ``None``: fold per call.
+
+        Served when ``pos_emb`` is the bound table's first ``T`` rows, ``T`` is
+        within the cached ones, and nothing is being differentiated (the cache
+        carries no graph back to the weights).  A build cannot happen inside a
+        CUDA-graph capture -- the rows would be computed only when the graph
+        replays -- so one there raises: an eager forward must come first, as a
+        capture's warm-up does.
+        """
+        if self._position_table is None or torch.is_grad_enabled():
+            return None
+        pe = self._position_table()
+        if (
+            not isinstance(pe, torch.Tensor)
+            or pos_emb.device != pe.device
+            or pos_emb.dtype != pe.dtype
+            or pos_emb.data_ptr() != pe.data_ptr()
+            or pos_emb.stride() != pe.stride()
+        ):
+            return None
+        rows = min(_FOLD_TABLE_ROWS, pe.size(1))
+        if T > rows:
+            return None
+        key = (rows, _identity(pe)) + tuple(
+            _identity(t)
+            for t in (
+                self.pos_bias_u,
+                self.pos_bias_v,
+                *self.linear_pos.parameters(),
+                *self.linear_pos.buffers(),
+            )
+        )
+        cache = self._fold_cache
+        if cache is None or cache.key != key:
+            if pe.is_cuda and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "RelPositionMultiHeadedAttention: the folded rel-pos rows are built "
+                    "outside a CUDA-graph capture; run one eager forward before capturing"
+                )
+            with torch.no_grad():
+                addend, key_bias = self._fold_rows(pe[:, :rows], rows)
+            if cache is not None:
+                self._retired_fold_caches.append(cache)
+            cache = self._fold_cache = _FoldTables(key, addend, key_bias)
+        return cache.addend, cache.key_bias
 
     def _forward_packed(
         self,

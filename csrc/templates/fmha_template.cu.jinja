@@ -181,9 +181,13 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC({{ func_name }}, {{ func_name }});
  * \param output       (total_q, H, D)
  * \param q            (total_q, H, D)
  * \param k,v          (total_k, H_kv, D)
- * \param bias         optional flat block-diagonal buffer; segment `s`'s block
- *                     is `(H, T_q_s, T_k_s)` row-major at `bias_offsets[s]`
- * \param bias_offsets optional (S+1,) int64 element offsets into `bias`
+ * \param bias         optional; with `bias_offsets`, a flat block-diagonal
+ *                     buffer whose segment `s` block is `(H, T_q_s, T_k_s)`
+ *                     row-major at `bias_offsets[s]`; without, a per-segment
+ *                     `(S, H, rows, cols)` bias read through its strides, its
+ *                     rows and columns local to each segment (a broadcast view
+ *                     -- one per-key row for every segment -- reads one row)
+ * \param bias_offsets optional (S+1,) int64 element offsets into a packed `bias`
  * \param cu_seqlens_q (S+1,) int32 prefix sums
  * \param cu_seqlens_k (S+1,) int32 prefix sums
  * \param max_seqlen_q host-side max segment length; sizes the M-tile grid
@@ -243,9 +247,7 @@ void {{ func_name }}_varlen(TensorView output, TensorView q, TensorView k, Tenso
 
 {% if has_bias %}
     TVM_FFI_ICHECK(bias.has_value()) << "this variant was compiled with a bias";
-    TVM_FFI_ICHECK(bias_offsets.has_value())
-        << "a packed bias needs bias_offsets to locate each segment's block";
-    {
+    if (bias_offsets.has_value()) {
         TensorView const b = bias.value();
         checkPackedBias(b, bias_offsets.value(), kElementType, kElementName, S, q);
         args.ptr_bias = static_cast<Element const*>(b.data_ptr());
@@ -255,6 +257,15 @@ void {{ func_name }}_varlen(TensorView output, TensorView q, TensorView k, Tenso
         args.shape_bias = {0, 0, H, S};
         args.stride_bias = {0, cute::_1{}, 0, 0};
         args.bias_offsets = oasr::OptionalDataPtr<int64_t const>(bias_offsets);
+    } else {
+        // Per segment, through its own strides: the kernel indexes the plane
+        // of `(segment, head)` with the segment's local query row and key
+        // column, exactly as a dense call indexes `(batch, head)`.
+        TensorView const b = bias.value();
+        checkDenseBias(b, kElementType, kElementName, S, H, q);
+        args.ptr_bias = static_cast<Element const*>(b.data_ptr());
+        args.shape_bias = {int(b.size(2)), int(b.size(3)), int(b.size(1)), int(b.size(0))};
+        args.stride_bias = {b.stride(2), cute::_1{}, b.stride(1), b.stride(0)};
     }
 {% else %}
     TVM_FFI_ICHECK(!bias.has_value()) << "this variant was compiled without a bias";
