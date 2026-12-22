@@ -557,6 +557,58 @@ def depthwise_conv1d(
 
 
 @oasr_api
+def depthwise_conv1d_varlen(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    padding: int | tuple[int, int] = 0,
+    out: Optional[torch.Tensor] = None,
+    *,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    fill: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Depthwise 1D convolution over sequence-packed segments, each convolved alone.
+
+    Args:
+        input: ``[total, channels]``, the segments back to back.
+        weight: Weight ``[kernel_size, channels]`` or ``[kernel_size, 1, channels]``.
+        bias: Optional bias ``[channels]``.
+        padding: ``(left, right)`` taps, or one int for both.  They must sum to
+            ``kernel_size - 1``: the convolution is length-preserving, which is
+            what lets the output keep the input's packing.
+        out: Optional pre-allocated ``[total, channels]`` output.
+        cu_seqlens: ``(segments + 1,)`` int32 boundaries: segment ``s`` is rows
+            ``[cu_seqlens[s], cu_seqlens[s + 1])``.  Rows outside every segment
+            are not written.
+        max_seqlen: Host-side bound on the longest segment; positions past it
+            are not written.
+        fill: Optional ``[channels]`` value that a tap before a segment's first
+            row reads (zero when ``None``); a tap past its last row reads zero.
+
+    Returns:
+        Output ``[total, channels]``.  Per segment it is, bit for bit,
+        :func:`depthwise_conv1d` over the segment alone with ``left`` rows of
+        ``fill`` prepended and ``padding=(0, right)``.
+    """
+    padding_left, padding_right = _padding_pair(padding)
+    if out is None:
+        out = torch.empty(input.shape, device=input.device, dtype=input.dtype)
+    _get_conv_module().depthwise_conv1d_varlen(
+        out,
+        input,
+        weight,
+        bias,
+        fill,
+        cu_seqlens,
+        int(max_seqlen),
+        padding_left,
+        padding_right,
+    )
+    return out
+
+
+@oasr_api
 def conv2d(
     input: torch.Tensor,
     filter: torch.Tensor,

@@ -473,10 +473,18 @@ class BaseEncoder(nn.Module, ABC):
         raise NotImplementedError(f"{type(self).__name__} does not support paged-KV streaming")
 
     def forward_packed(
-        self, xs: torch.Tensor, xs_lens: torch.Tensor
+        self,
+        xs: torch.Tensor,
+        xs_lens: torch.Tensor,
+        host_lens: Optional[Sequence[int]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Sequence-packing offline forward (optional).  Default: unsupported."""
-        del xs, xs_lens
+        """Sequence-packing offline forward (optional).  Default: unsupported.
+
+        Returns what :meth:`forward` does.  ``host_lens``, when given, are
+        ``xs_lens`` on the host, so that the packing can be planned without
+        reading the device back.
+        """
+        del xs, xs_lens, host_lens
         raise NotImplementedError(f"{type(self).__name__} does not support sequence packing")
 
     # -- introspection used to build CacheSpec ------------------------------
@@ -881,14 +889,21 @@ class BaseAsrModel(nn.Module, ABC):
         return hidden, self._lengths_from_mask(masks)
 
     def encode_offline_packed(
-        self, features: torch.Tensor, lengths: torch.Tensor
+        self,
+        features: torch.Tensor,
+        lengths: torch.Tensor,
+        host_lengths: Optional[Sequence[int]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Sequence-packing offline encode → ``(hidden, out_lengths)``."""
+        """Sequence-packing offline encode → ``(hidden, out_lengths)``.
+
+        ``host_lengths`` are ``lengths`` on the host, when the caller knows them
+        exactly (see :meth:`BaseEncoder.forward_packed`).
+        """
         if not self.encoder.supports_packing:
             raise NotImplementedError(
                 f"{type(self).__name__} encoder does not support sequence packing"
             )
-        hidden, masks = self.encoder.forward_packed(features, lengths)
+        hidden, masks = self.encoder.forward_packed(features, lengths, host_lengths)
         return hidden, self._lengths_from_mask(masks)
 
     def encode_chunk_paged(
@@ -938,10 +953,13 @@ class BaseAsrModel(nn.Module, ABC):
         return self.head(hidden), out_lengths
 
     def forward_offline_packed(
-        self, features: torch.Tensor, lengths: torch.Tensor
+        self,
+        features: torch.Tensor,
+        lengths: torch.Tensor,
+        host_lengths: Optional[Sequence[int]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Sequence-packing offline forward → ``(log_probs, out_lengths)``."""
-        hidden, out_lengths = self.encode_offline_packed(features, lengths)
+        hidden, out_lengths = self.encode_offline_packed(features, lengths, host_lengths)
         return self.head(hidden), out_lengths
 
     def forward_chunk_paged(

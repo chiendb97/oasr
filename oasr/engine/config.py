@@ -363,11 +363,13 @@ class EngineConfig:
     # groups.  ``False`` favors immediate admission over batch width.
     streaming_cohort_admit: bool = True
 
-    # Offline-only: pack utterances into one encoder row while isolating
-    # attention, convolution and positional state at segment boundaries.
-    # Subsampling remains batched so its receptive field cannot cross segments.
+    # Offline-only: run each micro-batch as one gapless encoder row, every
+    # layer isolating its utterances -- the stem by starting each on its
+    # stride grid, attention and the convolution per segment, positions per
+    # segment -- so no layer computes a padded frame.  An encoder that cannot
+    # is refused at construction (``supports_packing``).
     enable_sequence_packing: bool = False
-    # Post-subsampling frame budget per packed row, including segment gaps.
+    # Post-subsampling frame budget per packed row.
     max_packed_frames: int = 8192
 
     # Paged-KV block count.  ``None`` derives it from available device memory, up

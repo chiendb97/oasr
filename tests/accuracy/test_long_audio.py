@@ -52,6 +52,8 @@ MAX_ERROR_PCT = 10.0
 #: ``case -> (WER-reference entry, engine overrides)``.
 CASES = {
     "conformer": ("conformer", {}),
+    # One segment longer than the position table and the fold's cached rows.
+    "conformer_packed": ("conformer", {"enable_sequence_packing": True}),
     # Bounded history: the stream's position keeps growing past the table.
     "conformer_streaming_bounded": (
         "conformer",

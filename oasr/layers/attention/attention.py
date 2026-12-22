@@ -288,9 +288,9 @@ class RelPositionMultiHeadedAttention(nn.Module):
           are written into the shared block pool; attention spans the full
           per-stream context ``[0, cache_seqlens[b] + T_q)``.
         * **Packed offline** (``layout`` set).  ``x`` is a single gapless
-          packed row ``(1, T_total, n_feat)``; each segment attends only to
-          itself via the varlen kernel (``cu_seqlens`` + packed block-diagonal
-          rel-pos bias, zero attention padding).
+          packed row ``(1, N, n_feat)``; each segment attends only to itself
+          through the varlen kernel (``cu_seqlens``), the rel-pos term folded
+          at the positions within it (:meth:`_forward_packed`).
 
         Returns
         -------
@@ -302,9 +302,7 @@ class RelPositionMultiHeadedAttention(nn.Module):
         """
         B, T_q, _ = x.shape
 
-        # Single fused QKV GEMM.  The packed path scatters the *fused* qkv in
-        # one shot (one index_copy instead of three), so branch before the
-        # per-modality split.
+        # Single fused QKV GEMM; the packed and folded paths take it unsplit.
         qkv = self.linear_qkv(x)
 
         if layout is not None:
@@ -597,64 +595,55 @@ class RelPositionMultiHeadedAttention(nn.Module):
         pos_emb: torch.Tensor,
         layout: "PackedLayout",
     ) -> Tuple[torch.Tensor, None]:
-        """Gapless varlen packed self-attention (sequence packing).
+        """Self-attention over a packed row, each segment attending to itself alone.
 
-        ``qkv`` is the *fused* projection ``(1, T_total, Dq+Dk+Dv)`` over the
-        gapless packed row.  ``q_u``/``k``/``v`` are reshaped to packed
-        ``(T_total, heads, d_k)`` and fed straight to the cute varlen kernel,
-        which restricts each query to its own ``cu_seqlens`` segment — zero
-        attention padding.  Only the block-diagonal rel-pos bias is assembled
-        host-side: a batched per-segment matmul against ``pos_emb[:, :T_max_seg]``
-        then one gather (via ``layout.bias_gather_idx`` / ``bias_offsets``) into
-        the flat packed buffer.  On non-cute archs ``fmha_varlen`` falls back to
-        the per-segment SDPA reference.  Bit-exact to ``B=1`` inference.
+        ``qkv`` is the fused projection of the gapless row ``(1, N, ...)``;
+        segment ``s`` is rows ``[cu_seqlens[s], cu_seqlens[s + 1])`` and
+        ``fmha_varlen`` keeps its queries on its keys.  The rel-pos term is
+        folded as :meth:`_forward_offline_folded` folds it, at each token's
+        position *within its segment* (``layout.positions``): a token's
+        ``[u | p_t]`` is gathered from the same rows, and the per-key bias is
+        one row for every segment, read by its local key column.  So each
+        segment computes what a row of its own computes in the padded forward,
+        nothing ``T x T`` is built, and no segment's keys are padded.
+
+        ``pos_emb`` is the table's first ``layout.max_seg_len`` rows.  The fold
+        needs a key head per query head; :class:`ConformerEncoder` declares no
+        packing for a grouped-query configuration.
         """
-        assert qkv.size(0) == 1, "packed attention expects a single packed row (B=1)"
         from oasr.functionals.attention import fmha_varlen
 
-        scale = 1.0 / math.sqrt(self.d_k)
-        S, Tm = layout.num_segs, layout.max_seg_len
-        T_total = qkv.size(1)
+        if self.h_kv != self.h:
+            raise NotImplementedError(
+                "packed rel-pos attention folds the position term into the keys, which "
+                f"needs a key head per query head; this layer has {self.h_kv} for {self.h}"
+            )
+        H, D = self.h, self.d_k
+        HD = H * D
+        N, Tm = qkv.size(1), layout.max_seg_len
+        tables = self._fold_tables(pos_emb, Tm)
+        if tables is None:
+            tables = self._fold_rows(pos_emb[:, :Tm], Tm)
+        addend, key_bias = tables
 
-        q, k, v = qkv.split(self._qkv_split, dim=-1)
-        q = q.view(1, T_total, self.h, self.d_k).transpose(1, 2)  # (1, H,    T_total, D)
-        k = k.view(1, T_total, self.h_kv, self.d_k).transpose(1, 2)
-        v = v.view(1, T_total, self.h_kv, self.d_k).transpose(1, 2)
-
-        # Packed (T_total, heads, d_k) — fed to the varlen kernel directly.
-        q_u = (q + self.pos_bias_u.unsqueeze(1)).squeeze(0).transpose(0, 1)
-        k_p = k.squeeze(0).transpose(0, 1).contiguous()
-        v_p = v.squeeze(0).transpose(0, 1).contiguous()
-
-        # Packed block-diagonal rel-pos bias: batched per-segment matmul then
-        # gather each segment's valid (H, T_s, T_s) block into the flat buffer.
-        q_v = q + self.pos_bias_v.unsqueeze(1)  # (1, H, T_total, d_k)
-        q_v_b = q_v.new_zeros(S * Tm, self.h * self.d_k)
-        q_v_b.index_copy_(
-            0,
-            layout.conv_batched_idx,
-            q_v.squeeze(0).transpose(0, 1).reshape(T_total, self.h * self.d_k),
-        )
-        q_v_b = q_v_b.view(S, Tm, self.h, self.d_k).permute(0, 2, 1, 3)
-        p = self.linear_pos(pos_emb[:, :Tm, :]).view(1, Tm, self.h, self.d_k)
-        matrix_bd = torch.matmul(q_v_b, p.permute(0, 2, 3, 1)) * scale  # (S,H,Tm,Tm)
-        packed_bias = matrix_bd.reshape(-1).index_select(0, layout.bias_gather_idx)
-
-        out = fmha_varlen(
-            q_u.contiguous(),
-            k_p,
-            v_p,
-            softmax_scale=scale,
+        # ``q + u`` and ``k + p_t``, each token at its own position.
+        qk = torch.add(qkv[0, :, : 2 * HD], addend.index_select(0, layout.positions))
+        v = qkv[0, :, 2 * HD :].view(N, H, D)
+        bias = key_bias[:, :Tm].view(1, H, 1, Tm).expand(layout.num_segs, H, Tm, Tm)
+        out = torch.empty((N, H, D), dtype=qkv.dtype, device=qkv.device)
+        fmha_varlen(
+            qk[:, :HD].view(N, H, D),
+            qk[:, HD:].view(N, H, D),
+            v,
+            softmax_scale=1.0 / math.sqrt(D),
             cu_seqlens_q=layout.cu_seqlens,
             cu_seqlens_k=layout.cu_seqlens,
             max_seqlen_q=Tm,
             max_seqlen_k=Tm,
-            attn_bias=packed_bias,
-            bias_offsets=layout.bias_offsets,
-        )  # (T_total, H, d_k)
-
-        out = out.reshape(T_total, self.h * self.d_k).unsqueeze(0)
-        return self.linear_out(out), None
+            attn_bias=bias,
+            out=out,
+        )
+        return self.linear_out(out.view(1, N, HD)), None
 
 
 __all__ = [

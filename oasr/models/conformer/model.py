@@ -8,14 +8,14 @@ import dataclasses
 import logging
 import math
 import os
-from typing import List, Mapping, Optional, Tuple, Union
+from typing import List, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import nn
 
 from oasr.cache.paged_kv import PagedKVCache, flat_write_index
 from oasr.cache.slot_cnn import SlotCnnCache
-from oasr.layers.attention.attention import RelPositionMultiHeadedAttention
+from oasr.layers.attention.attention import RelPositionMultiHeadedAttention, _identity
 from oasr.layers.conv import Conv2dActivation, DepthwiseConv1d, Glu, PointwiseConv1d
 from oasr.layers.linear import Linear, LinearActivation
 from oasr.layers.norm import GlobalCMVN, LayerNorm, RMSNorm
@@ -26,7 +26,7 @@ from ..base import BaseAsrModel, BaseEncoder, LoadReport, pad_output_projection
 from ..decoders.transformer_decoder import BiTransformerDecoder
 from ..heads.ctc import CTCHead
 from .config import ConformerEncoderConfig, ConformerModelConfig
-from .packing import PackedLayout, build_packed_layout, pack_hidden, unpack_hidden
+from .packing import PackedLayout, build_packed_layout
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +62,10 @@ def make_pad_mask(lengths: torch.Tensor, max_len: int) -> torch.Tensor:
 
 # Backwards-compatible alias; the CTC head now lives in oasr.models.heads.ctc.
 CTC = CTCHead
+
+#: The attention mask a packed forward passes and never reads: a packed row
+#: has no padding, and its segments are kept apart by ``cu_seqlens``.
+_NO_MASK = torch.zeros((0, 0, 0))
 
 
 # -----------------------------------------------------------------------------
@@ -141,6 +145,11 @@ class ConvolutionModule(nn.Module):
 
         self.pointwise_conv2 = PointwiseConv1d(inner_channels, channels, bias=bias)
 
+        # The packed forward's causal left context (see :meth:`_left_context`):
+        # derived from the weights, never saved.
+        self._left_cache: Optional[Tuple[tuple, torch.Tensor]] = None
+        self._retired_left_contexts: List[torch.Tensor] = []
+
     def _load_from_state_dict(
         self,
         state_dict,
@@ -211,45 +220,61 @@ class ConvolutionModule(nn.Module):
         x: torch.Tensor,
         layout: PackedLayout,
     ) -> torch.Tensor:
-        """Packed (sequence-packing) convolution forward over ``(1, T_total, C)``.
+        """The convolution module over a packed row ``(1, N, C)``, each segment alone.
 
-        Two segment-isolation strategies, picked by the conv's causality:
+        Every step but the depthwise convolution is per frame.  That one is the
+        varlen kernel over ``layout.cu_seqlens``, which gives each segment the
+        context :meth:`forward` gives a row of its own:
 
-        * **Non-causal** (``lorder == 0``): the symmetric depthwise conv mixes
-          both sides, so its post-GLU input is scattered into a *gapped* layout
-          (``(K-1)//2`` zero frames between segments), run through one conv, and
-          gathered back.  Zero gap frames give every segment clean
-          conv-internal-zero boundaries — bit-exact to B=1 inference.
-        * **Causal** (``lorder > 0``): the depthwise conv only reads left
-          context, so a batched-per-segment form (each segment an independent
-          ``(num_segs, max_seg_len)`` row) has no right-context contamination.
-          Reuses the standard :meth:`forward` (left-pad + mask) verbatim.
+        * **causal** (``lorder > 0``): :meth:`forward` pads the module's *input*
+          with ``lorder`` zero frames, ahead of the biased ``pointwise_conv1``
+          and the GLU, so the depthwise convolution reads ``GLU(pw1(0))`` before
+          the first frame, not zero -- :meth:`_left_context`;
+        * **non-causal**: the depthwise convolution's own zero padding, on both
+          sides.  That is a row alone; a padded batch differs, as WeNet's does,
+          by reading its padded frames on a shorter row's right.
         """
-        if self.lorder == 0:
-            return self._forward_packed_noncausal(x, layout)
-        return self._forward_packed_causal(x, layout)
+        y = self.glu(self.pointwise_conv1(x))
+        if self.lorder > 0:
+            fill: Optional[torch.Tensor] = self._left_context(x)
+            padding = (self.lorder, 0)
+        else:
+            fill, padding = None, self.depthwise_conv.padding
+        y = self.depthwise_conv.forward_varlen(
+            y[0], layout.cu_seqlens, layout.max_seg_len, fill=fill, padding=padding
+        )
+        return self.pointwise_conv2(self.norm_activation(y.unsqueeze(0)))
 
-    def _forward_packed_noncausal(self, x: torch.Tensor, layout: PackedLayout) -> torch.Tensor:
-        x = self.pointwise_conv1(x)
-        x = self.glu(x)  # (1, T_total, C_inner)
-        c_inner = x.size(2)
-        gapped = x.new_zeros(1, layout.gapped_len, c_inner)
-        gapped[0].index_copy_(0, layout.conv_gather_idx, x[0])
-        gapped = self.depthwise_conv(gapped)  # (1, gapped_len, C_inner)
-        x = gapped[0].index_select(0, layout.conv_gather_idx).unsqueeze(0)
-        x = self.norm_activation(x)
-        x = self.pointwise_conv2(x)
-        return x
+    def _left_context(self, like: torch.Tensor) -> torch.Tensor:
+        """What a causal depthwise convolution reads before a segment: ``(C_inner,)``.
 
-    def _forward_packed_causal(self, x: torch.Tensor, layout: PackedLayout) -> torch.Tensor:
-        S, Tm, C = layout.num_segs, layout.max_seg_len, x.size(2)
-        xb = x.new_zeros(S * Tm, C)
-        xb.index_copy_(0, layout.conv_batched_idx, x[0])
-        xb = xb.reshape(S, Tm, C)
-        mask_pad = layout.seg_valid_mask.unsqueeze(1)  # (S, 1, Tm)
-        yb, _ = self.forward(xb, mask_pad)  # standard causal forward
-        out = yb.reshape(S * Tm, C).index_select(0, layout.conv_batched_idx)
-        return out.unsqueeze(0)
+        ``GLU(pointwise_conv1(0))``, computed by the module's own layers on one
+        zero frame -- exactly what :meth:`forward` computes for each frame of
+        its left padding, quantized or not.  It depends on the weights alone,
+        so it is kept, keyed on ``pointwise_conv1``'s tensors (identity and
+        version) and ``like``'s dtype and device; one it replaces is kept too,
+        because a graph captured earlier reads it by address.  A build inside a
+        CUDA-graph capture raises: it would run only when the graph replays.
+        """
+        key = (like.dtype, like.device) + tuple(
+            _identity(t)
+            for t in (*self.pointwise_conv1.parameters(), *self.pointwise_conv1.buffers())
+        )
+        cached = self._left_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        if like.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "ConvolutionModule: the causal left context is built outside a CUDA-graph "
+                "capture; run one eager packed forward before capturing"
+            )
+        with torch.no_grad():
+            zero = like.new_zeros(1, 1, like.size(-1))
+            fill = self.glu(self.pointwise_conv1(zero)).reshape(-1).contiguous()
+        if cached is not None:
+            self._retired_left_contexts.append(cached[1])
+        self._left_cache = (key, fill)
+        return fill
 
 
 # -----------------------------------------------------------------------------
@@ -530,6 +555,23 @@ class Conv2dSubsampling(nn.Module):
         x_mask: torch.Tensor,
         offset: Union[int, torch.Tensor] = 0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x = self.subsample(x)
+        # Subsample the time mask the same way each conv subsamples the time
+        # axis: a kernel-k stride-s conv keeps frames ``k-1::s``.
+        for kernel, stride in self._conv_specs:
+            x_mask = x_mask[:, :, kernel - 1 :: stride]
+        x, pos_emb = self.pos_enc(x, offset)
+        return x, pos_emb, x_mask
+
+    def subsample(self, x: torch.Tensor) -> torch.Tensor:
+        """The convolutions and the projection, ``(B, T, idim) -> (B, T', odim)``.
+
+        :meth:`forward` without the mask and the positional encoding.  Each
+        convolution is valid (unpadded) in time, so an output frame reads only
+        the input frames under its window: ``right_context + 1`` of them,
+        starting at ``subsampling_rate`` times its index.  That is what lets a
+        packed forward run several utterances through it as one row.
+        """
         if len(self.convs) > 0:
             x = x.unsqueeze(-1)  # [N, T, F, 1] NHWC
             for conv in self.convs:
@@ -538,13 +580,17 @@ class Conv2dSubsampling(nn.Module):
             # NHWC-natural flatten: inner index is (f, c).  The embed
             # linear's input axis is permuted at load time to match.
             x = x.reshape(b, t, f * c)
-            # Subsample the time mask the same way each conv subsamples the
-            # time axis: a kernel-k stride-s conv keeps frames ``k-1::s``.
-            for kernel, stride in self._conv_specs:
-                x_mask = x_mask[:, :, kernel - 1 :: stride]
-        x = self.out(x)
-        x, pos_emb = self.pos_enc(x, offset)
-        return x, pos_emb, x_mask
+        return self.out(x)
+
+    def output_frames(self, frames: int) -> int:
+        """Output frames for ``frames`` valid input frames, on the host.
+
+        The length :meth:`forward`'s subsampled mask gives a row whose first
+        ``frames`` frames are valid: the outputs whose whole window is.
+        """
+        for kernel, stride in self._conv_specs:
+            frames = max(0, (frames - kernel) // stride + 1)
+        return frames
 
 
 class Conv2dSubsampling2(Conv2dSubsampling):
@@ -708,6 +754,7 @@ class ConformerEncoderLayer(nn.Module):
         att_cache: Union[PagedKVCache, None],
         cnn_cache: torch.Tensor,
         key_lengths: Optional[torch.Tensor] = None,
+        layout: Optional[PackedLayout] = None,
     ) -> Tuple[torch.Tensor, Union[PagedKVCache, None], torch.Tensor]:
         """Pre-norm macaron+conv forward with each residual-add folded into the
         following LayerNorm (``LayerNorm.forward_add_residual``: the fused
@@ -725,10 +772,12 @@ class ConformerEncoderLayer(nn.Module):
         mac_out = self.feed_forward_macaron(x)
         x, residual = self.norm_mha.forward_add_residual(mac_out, residual, self.ff_scale)
         # Self-attention: add folds into ``norm_conv``.
-        x_att, new_att_cache = self.self_attn(x, mask, pos_emb, att_cache, key_lengths=key_lengths)
+        x_att, new_att_cache = self.self_attn(
+            x, mask, pos_emb, att_cache, layout=layout, key_lengths=key_lengths
+        )
         x, residual = self.norm_conv.forward_add_residual(x_att, residual, 1.0)
         # Convolution: add folds into ``norm_ff``.
-        x_conv, new_cnn_cache = self.conv_module(x, mask_pad, cnn_cache)
+        x_conv, new_cnn_cache = self._convolve(x, mask_pad, cnn_cache, layout)
         x, residual = self.norm_ff.forward_add_residual(x_conv, residual, 1.0)
         # FFN: add folds into ``norm_final`` (the carried residual is no longer
         # needed, so the sum output is discarded).
@@ -745,13 +794,18 @@ class ConformerEncoderLayer(nn.Module):
         att_cache: Union[PagedKVCache, None] = None,
         cnn_cache: torch.Tensor = torch.zeros(0, 0, 0),
         key_lengths: Optional[torch.Tensor] = None,
+        layout: Optional[PackedLayout] = None,
     ) -> Tuple[torch.Tensor, Union[PagedKVCache, None], torch.Tensor]:
         """``key_lengths`` (``(B,)`` int32), when the caller knows them, is the
         padding ``mask`` describes, as lengths: offline attention then masks by
-        length (see :meth:`RelPositionMultiHeadedAttention.forward`)."""
+        length (see :meth:`RelPositionMultiHeadedAttention.forward`).
+
+        ``layout`` makes ``x`` a packed row (see :meth:`forward_packed`): the
+        attention and the convolution then keep each segment to itself, and
+        every other step is per frame, the one a padded batch takes."""
         if self._fused_addnorm:
             return self._forward_fused(
-                x, mask, pos_emb, mask_pad, att_cache, cnn_cache, key_lengths
+                x, mask, pos_emb, mask_pad, att_cache, cnn_cache, key_lengths, layout
             )
         if self.feed_forward_macaron is not None:
             residual = x
@@ -763,7 +817,9 @@ class ConformerEncoderLayer(nn.Module):
         residual = x
         if self.normalize_before:
             x = self.norm_mha(x)
-        x_att, new_att_cache = self.self_attn(x, mask, pos_emb, att_cache, key_lengths=key_lengths)
+        x_att, new_att_cache = self.self_attn(
+            x, mask, pos_emb, att_cache, layout=layout, key_lengths=key_lengths
+        )
         x = residual + x_att
         if not self.normalize_before:
             x = self.norm_mha(x)
@@ -772,7 +828,7 @@ class ConformerEncoderLayer(nn.Module):
             residual = x
             if self.normalize_before:
                 x = self.norm_conv(x)
-            x, new_cnn_cache = self.conv_module(x, mask_pad, cnn_cache)
+            x, new_cnn_cache = self._convolve(x, mask_pad, cnn_cache, layout)
             x = residual + x
             if not self.normalize_before:
                 x = self.norm_conv(x)
@@ -786,49 +842,31 @@ class ConformerEncoderLayer(nn.Module):
             x = self.norm_final(x)
         return x, new_att_cache, new_cnn_cache
 
+    def _convolve(
+        self,
+        x: torch.Tensor,
+        mask_pad: torch.Tensor,
+        cnn_cache: torch.Tensor,
+        layout: Optional[PackedLayout],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The convolution module, padded or (``layout``) packed; a packed row has no cache."""
+        assert self.conv_module is not None
+        if layout is None:
+            return self.conv_module(x, mask_pad, cnn_cache)
+        return self.conv_module.forward_packed(x, layout), cnn_cache
+
     def forward_packed(
         self,
         x: torch.Tensor,
         pos_emb: torch.Tensor,
         layout: PackedLayout,
     ) -> torch.Tensor:
-        """Sequence-packing layer forward over a gapless packed row.
+        """The layer over a packed row ``(1, N, D)``: :meth:`forward` with ``layout``.
 
-        ``x`` is ``(1, T_total, D)``.  Attention is restricted to each
-        ``cu_seqlens`` segment (varlen); the conv module uses the per-segment
-        isolated path.  Macaron FFN / FFN / norms are per-token and run
-        unchanged.
+        ``pos_emb`` is the positional table's first ``layout.max_seg_len`` rows:
+        a segment's positions start at 0, as a row of its own does.
         """
-        if self.feed_forward_macaron is not None:
-            residual = x
-            if self.normalize_before:
-                x = self.norm_ff_macaron(x)
-            x = torch.add(residual, self.feed_forward_macaron(x), alpha=self.ff_scale)
-            if not self.normalize_before:
-                x = self.norm_ff_macaron(x)
-        residual = x
-        if self.normalize_before:
-            x = self.norm_mha(x)
-        x_att, _ = self.self_attn(x, pos_emb=pos_emb, layout=layout)
-        x = residual + x_att
-        if not self.normalize_before:
-            x = self.norm_mha(x)
-        if self.conv_module is not None:
-            residual = x
-            if self.normalize_before:
-                x = self.norm_conv(x)
-            x = self.conv_module.forward_packed(x, layout)
-            x = residual + x
-            if not self.normalize_before:
-                x = self.norm_conv(x)
-        residual = x
-        if self.normalize_before:
-            x = self.norm_ff(x)
-        x = torch.add(residual, self.feed_forward(x), alpha=self.ff_scale)
-        if not self.normalize_before:
-            x = self.norm_ff(x)
-        if self.conv_module is not None:
-            x = self.norm_final(x)
+        x, _, _ = self.forward(x, _NO_MASK, pos_emb, layout=layout)
         return x
 
 
@@ -900,6 +938,11 @@ class ConformerEncoder(BaseEncoder):
             attn = layer.self_attn
             assert isinstance(attn, RelPositionMultiHeadedAttention)
             attn.bind_position_table(self._position_table)
+        # The packed forward folds the rel-pos term into the keys, which takes a
+        # key head per query head: a grouped-query configuration does not pack.
+        self.supports_packing = all(
+            layer.self_attn.h_kv == layer.self_attn.h for layer in self.encoders
+        )
 
     def _position_table(self) -> torch.Tensor:
         """The table every layer's offline ``pos_emb`` is a prefix of (see ``__init__``)."""
@@ -930,41 +973,54 @@ class ConformerEncoder(BaseEncoder):
         self,
         xs: torch.Tensor,
         xs_lens: torch.Tensor,
+        host_lens: Optional[Sequence[int]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Sequence-packing encoder forward (gapless varlen attention).
+        """:meth:`forward` without computing a single padded frame.
 
-        Subsampling (``embed``) runs in normal batched mode so the Conv2d
-        receptive field never crosses an utterance boundary; the post-
-        subsampling hidden states are then packed into one gapless row and the
-        expensive conformer layers run once with per-segment varlen attention
-        (``cu_seqlens`` + packed block-diagonal rel-pos bias, zero attention
-        padding) + conv isolation.  Returns the same ``(B, T_out, D)`` hidden +
-        ``(B, 1, T_out)`` mask as :meth:`forward` so the CTC head / decode path
-        are unchanged.  Bit-exact to ``B=1`` inference.
+        The batch's utterances run as one gapless row (:mod:`.packing`): the
+        stem over one input row of them, each starting at a multiple of the
+        subsampling rate, then every layer over the ``N`` encoder frames they
+        give, with each utterance kept to itself where frames mix.  Returns
+        what :meth:`forward` does -- the ``(B, T_out, D)`` hidden, zero past
+        each row's length, and the ``(B, 1, T_out)`` mask -- so the head and the
+        decoders are unchanged.
+
+        Each utterance gets the per-frame steps a padded row gets, the rel-pos
+        term folded at its own positions (as the padded forward's is), and the
+        convolution's context at its edges, and reads no other utterance's
+        frames.  The values differ from a padded batch's by rounding only -- a
+        kernel may be chosen by the row count -- and by a non-causal
+        convolution's right edge, which a padded batch reads from its padding
+        (see :meth:`ConvolutionModule.forward_packed`).
+
+        ``host_lens`` are ``xs_lens`` on the host, when the caller has them:
+        the layout is then built without reading the device.  Without them
+        ``xs_lens`` is read back, which waits for all the work queued before it.
         """
-        if self.global_cmvn is not None:
-            xs = self.global_cmvn(xs)
-        T = xs.size(1)
-        masks = make_pad_mask(xs_lens, T).unsqueeze(1)
-        xs, pos_emb, masks = self.embed(xs, masks)  # (B, Tp, D)
-        D = xs.size(2)
-
-        cnn_kernel = (
-            self.encoders[0].conv_module.depthwise_conv.kernel_size
-            if self.encoders[0].conv_module is not None
-            else 1
+        B, T_in = xs.size(0), xs.size(1)
+        if host_lens is None:
+            host_lens = [int(t) for t in xs_lens.tolist()]
+        embed = self.embed
+        layout = build_packed_layout(
+            host_lens, T_in, embed.subsampling_rate, embed.output_frames, xs.device
         )
-        num_heads = self.encoders[0].self_attn.h
-        layout = build_packed_layout(masks.squeeze(1), cnn_kernel, num_heads=num_heads)
-
-        packed = pack_hidden(xs, layout)  # (1, T_total, D)
-        for layer in self.encoders:
-            packed = layer.forward_packed(packed, pos_emb, layout)
-        if self.normalize_before and self.final_norm:
-            packed = self.after_norm(packed)
-
-        xs = unpack_hidden(packed, layout, D)  # (B, Tp, D)
-        return xs, masks
+        hidden = xs.new_zeros(B * layout.out_width, self._output_size)
+        if layout.num_tokens:
+            x = xs.reshape(B * T_in, -1).index_select(0, layout.input_index).unsqueeze(0)
+            if self.global_cmvn is not None:
+                x = self.global_cmvn(x)
+            x = embed.subsample(x)[0].index_select(0, layout.stem_index).unsqueeze(0)
+            # ``embed.pos_enc(x)`` would build positions for the whole row; a
+            # segment's start at 0, so the table's first ``max_seg_len`` serve.
+            x = x * embed.pos_enc.xscale
+            pos_emb = embed.pos_enc.position_encoding(0, layout.max_seg_len)
+            for layer in self.encoders:
+                x = layer.forward_packed(x, pos_emb, layout)
+            if self.normalize_before and self.final_norm:
+                x = self.after_norm(x)
+            hidden.index_copy_(0, layout.unpack_index, x[0])
+        masks = make_pad_mask(layout.out_lengths, layout.out_width).unsqueeze(1)
+        return hidden.view(B, layout.out_width, self._output_size), masks
 
     # ------------------------------------------------------------------
     # Properties (introspect model dims without importing config)

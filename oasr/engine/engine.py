@@ -291,6 +291,18 @@ class ASREngine:
                 decode_method,
                 "hidden-states" if consumes == "hidden" else "hidden+log-probs",
             )
+        packing_encoder = getattr(model, "encoder", None)
+        if (
+            config.enable_sequence_packing
+            and consumes == "log_probs"
+            and not getattr(packing_encoder, "supports_packing", False)
+        ):
+            # Refused here rather than by the first request's forward.
+            raise ValueError(
+                f"enable_sequence_packing cannot serve {type(model).__name__}: its "
+                f"encoder ({type(packing_encoder).__name__}) declares no packed forward "
+                "for this configuration"
+            )
         conditioned = tuple(getattr(model, "encoder_options", ()) or ())
         if config.enable_sequence_packing and consumes == "log_probs" and conditioned:
             # The packed forward takes no per-row conditioning, so it would

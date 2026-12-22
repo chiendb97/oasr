@@ -106,7 +106,8 @@ step():
 2. Run batched GPU fbank over each micro-batch.
 3. Run micro-batches back-to-back on the default stream
    (fbank → forward → decode → finalise); with `enable_sequence_packing`
-   each micro-batch is one gapless varlen-attention packed row.
+   each micro-batch is one gapless row through every layer, stem included
+   (see [Sequence packing](models.md#sequence-packing)).
 4. Restore the original input order before returning.
 
 **Where the waveform comes from matters to step 2.** A caller that fills
@@ -799,20 +800,10 @@ holds counts as waiting and can be aborted.
      *single* preferred value costs a `max_wait_time` stall on every queue drain
      — measured 3.4x slower end-to-end, recovered entirely by lowering
      `max_wait_time`. Use it for admission shaping, not for capture control.
-   * **Sequence packing enlarges the shape space rather than collapsing it.**
-     The intuition says packing pins `B` at 1 and bounds `T` by
-     `max_packed_frames` — one graph for everything. Measured, the same 200
-     utterances that need 3 keys unpacked need **6** packed, because a packed key
-     is `(S, T_total, max_seg, bias_size)` and the last two are a sum and a
-     sum-of-squares of segment lengths. It *is* capturable —
-     `build_packed_layout_device` rebuilds the layout with no host round-trip and
-     no data-dependent shape — and fully captured it beats the non-packed path by
-     **13–15 % at B=32** and **7–13 % at B=64**, while losing ~10 % at B=8.
-     Wiring it needs a packed-specific 4-axis key and bucket padding of the packed
-     row; that padding moves real segments by ~1.9e-1 in bf16 past a
-     kernel-selection threshold, so it would be bit-exact to itself rather than to
-     `B=1`. Until then packed batches run eager and are counted under
-     `fallback_failed`.
+   * **Sequence packing is outside this space.** A packed micro-batch is one
+     gapless row, so its shape is a token count and a longest segment, not a
+     `(B, T)` pair: no key here describes it. It runs eager and is not counted
+     by the cache.
 
    Padding is applied on **both** paths, not just the captured one. An encoder
    need not be invariant to trailing padding and the shipped ones are not —

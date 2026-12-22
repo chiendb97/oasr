@@ -58,6 +58,32 @@
       "insertions": 9
     },
     {
+      "key": "conformer_packed",
+      "asset": "CKPT_DIR",
+      "architecture": "conformer (WeNet U2++), sequence-packed offline forward",
+      "decode_method": null,
+      "enable_sequence_packing": true,
+      "dtype": "float16",
+      "max_batch_size": 16,
+      "metric": "wer",
+      "normalizer": "english",
+      "error_rate_pct": 4.08,
+      "ref_units": 3403,
+      "substitutions": 108,
+      "deletions": 21,
+      "insertions": 10,
+      "recorded_on": "2026-12-21",
+      "recorded_gpu": "NVIDIA H100 80GB HBM3 (sm_90)",
+      "recorded_with": "pytest 'tests/accuracy/test_accuracy.py::test_wer_has_not_regressed[conformer_packed]' (bench_accuracy.py has no packing switch; set error_rate_pct to 0 and the failure prints the measured rate)",
+      "_comment": [
+        "The conformer row's configuration with each micro-batch run as one",
+        "gapless row (enable_sequence_packing): no layer computes a padded",
+        "frame, and no utterance reads another's frames. Recorded on an H100,",
+        "where the counts are the padded row's and every one of 2703",
+        "LibriSpeech dev-clean transcripts matched the padded forward's."
+      ]
+    },
+    {
       "key": "conformer_wfst",
       "asset": "CKPT_DIR",
       "architecture": "conformer (WeNet U2++), CTC + GPU WFST search over the checkpoint's HLG",

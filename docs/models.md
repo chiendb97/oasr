@@ -18,7 +18,7 @@ architectures. The registry seams themselves are in
 |---|---|
 | `encode_offline` / `encode_chunk_paged` | Encoder only → raw hidden states |
 | `forward_offline` / `forward_chunk_paged` | Fused encoder + head → log-probs (the CTC fast path CUDA-graph capture preserves) |
-| `forward_offline_packed` | Gapless varlen offline forward, used when sequence packing is enabled |
+| `forward_offline_packed` | The offline forward with the batch as one gapless row, when sequence packing is enabled ([below](#sequence-packing)) |
 | `cache_spec` | `CacheSpec` describing the streaming cache; **`None`** when `streaming_kind == "none"` |
 | `decode_type` / `default_decode_type` / `capabilities` | Which decode families this checkpoint can serve (`DecodeType` in `base.py`) |
 | `encoder.streaming_kind` | `"paged"` / `"slot"` / `"stateful"` / `"none"` |
@@ -217,7 +217,7 @@ than going uncovered.
 ### Conformer (WeNet U2/U2++)
 
 `model.py`, `config.py`, `convert.py::WenetConverter`. `streaming_kind="paged"`;
-supports sequence packing.
+supports [sequence packing](#sequence-packing) unless its attention groups KV heads.
 
 A U2/U2++ directory whose `train.yaml` declares a `(bi)transformer` decoder gets
 the AED branch loaded as `self.decoder` (`decoder.left_decoder.*` keys map 1:1;
@@ -278,6 +278,49 @@ eagerly -- a capture's warm-up forward builds them, and a build inside a capture
 raises rather than record rows that would exist only on replay. A longer call, a
 `pos_emb` that is not the bound table's, and a differentiated call fold their
 own rows.
+
+#### Sequence packing
+
+With `EngineConfig.enable_sequence_packing`, an offline micro-batch runs as one
+gapless row (`ConformerEncoder.forward_packed`): no layer computes a padded
+frame, and no utterance reads another's frames, so each matches its row of the
+padded forward to within rounding. Each time-mixing layer is isolated per
+segment, without gap frames:
+
+- **The stem.** Each utterance is placed on the input row at a multiple of the
+  subsampling rate, its span rounded up to one. The stem is a valid convolution,
+  so an output frame reads only the input frames at and after its stride
+  position, and a segment's outputs are the ones its padded row produces,
+  gathered once (`Conv2dSubsampling.output_frames` is the count the padded
+  path's mask gives).
+- **Attention** runs `fmha_varlen` over `cu_seqlens` with the rel-pos term
+  folded as above, at positions counted from each segment's start. The key-bias
+  rows are one `(H, T)` table, so the per-segment bias is a broadcast view.
+- **The convolution** runs `depthwise_conv1d_varlen`, which convolves each
+  segment alone. A causal module's padded forward pads the module's *input*
+  with zeros, ahead of `pointwise_conv1` and the GLU, so before its first frame
+  a segment reads `GLU(pointwise_conv1(0))` -- the bias's image, not zero. The
+  kernel takes that vector as its fill, built once per weights
+  (`ConvolutionModule._left_context`). A non-causal module reads zeros on both
+  sides, as a row of its own does.
+- **Positions** are the table's first `max_seg_len` rows: per segment, not per
+  row.
+
+The layout -- `cu_seqlens`, per-token positions and the gathers that place
+the stem's input, its outputs and the hidden states -- is planned on the host
+(`packing.build_packed_layout`) and reaches the device in one pinned copy. The
+executor passes the rows' frame counts from admission when the frontend
+declares them exact (`ExtractorSpec.frame_counter`; Kaldi fbank and MFCC with
+`snip_edges`), so the plan never reads the lengths back. Without them the
+forward reads them back, which waits for whatever is queued ahead of it. The
+hidden states are scattered back to `(B, T', D)` for the head and the decoders.
+
+A packed forward is eager. Grouped-query attention is not packed
+(`supports_packing` is false), and the engine refuses `enable_sequence_packing`
+at construction for an encoder that cannot pack.
+`tests/models/arch/test_conformer_packing.py` checks each layer against a row
+of its own, and checks isolation by rewriting every other segment: a segment's
+output must not change by one bit.
 
 ### Zipformer (icefall CTC)
 
