@@ -367,9 +367,16 @@ class EngineConfig:
     # layer isolating its utterances -- the stem by starting each on its
     # stride grid, attention and the convolution per segment, positions per
     # segment -- so no layer computes a padded frame.  An encoder that cannot
-    # is refused at construction (``supports_packing``).
+    # is refused at construction (``supports_packing``).  Where the decode
+    # family reads log-probs, the packed forward replaces the padded one:
+    # graphs then capture it by token bucket (oasr/engine/packed_graph.py, the
+    # ``offline_graph_*`` knobs that describe a ``(B, T)`` key -- batch and
+    # frame buckets, granularity, padding -- do not apply), and the scheduler
+    # drops its padding guards, ``max_offline_pad_ratio`` and the backlogged
+    # one, since a padded frame is never computed.
     enable_sequence_packing: bool = False
-    # Post-subsampling frame budget per packed row.
+    # Post-subsampling frame budget per packed row: the partitioner splits a
+    # wider batch, and the largest packed graph is this many tokens.
     max_packed_frames: int = 8192
 
     # Paged-KV block count.  ``None`` derives it from available device memory, up

@@ -11,7 +11,8 @@ void depthwise_conv1d(TensorView output, TensorView input, TensorView weight, Op
                       bool add_input);
 void depthwise_conv1d_varlen(TensorView output, TensorView input, TensorView weight,
                              Optional bias_opt, Optional fill_opt, TensorView cu_seqlens,
-                             int64_t max_seqlen, int64_t padding_left, int64_t padding_right);
+                             Optional seq_ids_opt, int64_t max_seqlen, int64_t padding_left,
+                             int64_t padding_right);
 void depthwise_conv1d_silu(TensorView output, TensorView input, TensorView weight,
                            Optional bias_opt, int64_t padding_left, int64_t padding_right);
 void causal_conv1d(TensorView output, TensorView input, TensorView state, TensorView weight,

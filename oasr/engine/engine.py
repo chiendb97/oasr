@@ -341,6 +341,9 @@ class ASREngine:
         self._model_runner = ModelRunner(
             model, config, cache_config, graph_pool=self._graph_pool, consumes=consumes
         )
+        # A packed forward computes no padded frame, so the scheduler's padding
+        # guards would only narrow its batches.
+        self._scheduler.set_offline_padding_free(self._model_runner.packs_offline)
 
         # A backend that allocates no streaming state reports ``0`` for both (the
         # offline-only ``none`` backend, and any engine pinned to offline mode, which
@@ -2102,7 +2105,9 @@ class ASREngine:
         fbank → encoder → CTC-decode path at representative shapes.
 
         Under ``offline_graph_capture="startup"`` the offline graph plan is
-        captured first, so the dummy batches replay it like any request would."""
+        captured first, so the dummy batches replay it like any request would:
+        the padded forward's ``(B, T)`` plan, or a packing engine's token
+        buckets (:class:`~oasr.engine.packed_graph.PackedOfflineGraphs`)."""
         sizes = self._config.preferred_batch_size or [int(self._config.max_batch_size)]
         sr = int(self._config.feature_config.sample_rate)
         n = sr * 6  # ~6 s of audio — representative frame count
@@ -2118,30 +2123,29 @@ class ASREngine:
 
         strategy = self._output_processor.strategy
         consumes = strategy.consumes
+        packs = self._model_runner.packs_offline
         if self._config.offline_graph_capture == "startup":
-            if self._config.enable_sequence_packing and consumes == "log_probs":
-                # The packed forward is not the one the cache captures, so the
-                # whole plan would be pool memory nothing replays.
-                logger.warning(
-                    "offline_graph_capture='startup' captures nothing: sequence "
-                    "packing runs the packed forward, which no offline graph serves"
-                )
-            else:
-                feats, _ = _silent_batch(1)
-                # Explicit frame buckets are the plan as given; the ladder stops
-                # at ``offline_graph_prewarm_seconds`` of audio.  ``feats`` is
-                # 6 s, so its frame count gives the frames per second.
-                horizon = None
-                if not self._config.offline_graph_frame_buckets:
-                    fps = float(feats.size(1)) / 6.0
-                    horizon = int(fps * float(self._config.offline_graph_prewarm_seconds)) + 1
-                self._capture_offline_plan(None, horizon, feats, consumes)
+            feats, _ = _silent_batch(1)
+            # Explicit frame buckets are the plan as given; the ladder stops
+            # at ``offline_graph_prewarm_seconds`` of audio.  ``feats`` is
+            # 6 s, so its frame count gives the frames per second.  A packing
+            # engine's plan is its token ladder, whatever the horizon.
+            horizon = None
+            if not self._config.offline_graph_frame_buckets and not packs:
+                fps = float(feats.size(1)) / 6.0
+                horizon = int(fps * float(self._config.offline_graph_prewarm_seconds)) + 1
+            self._capture_offline_plan(None, horizon, feats, consumes)
         for b in sorted({int(s) for s in sizes if int(s) >= 1}):
             feats, lengths = _silent_batch(b)
             # Mirror OfflineExecutor._run_stage's consumes routing so the
             # prewarm exercises (and initialises) the same path production
             # requests take.
-            if consumes == "hidden":
+            if packs:
+                feats, lengths = self._fit_packed_budget(feats, lengths)
+                enc_out, out_len = self._model_runner.forward_offline_packed(
+                    feats, lengths, [int(t) for t in lengths.tolist()]
+                )
+            elif consumes == "hidden":
                 enc_out, out_len = self._model_runner.encode_offline(feats, lengths)
             elif consumes == "both":
                 hidden, out_len = self._model_runner.encode_offline(feats, lengths)
@@ -2166,6 +2170,40 @@ class ASREngine:
                 consumes,
             )
         torch.cuda.synchronize()
+
+    def _fit_packed_budget(
+        self, feats: torch.Tensor, lengths: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """A silent batch cut to what one packed micro-batch holds.
+
+        The partitioner splits a batch past ``max_packed_frames`` tokens, and
+        the warm-up is there to run the decode at the batch's full width, so the
+        rows are shortened rather than dropped: 64 rows of 6 s are ~9,500
+        tokens, past the default 8192.  Only a budget under one token a row
+        drops rows instead.
+        """
+        budget = int(self._config.max_packed_frames)
+        encoder = self._model.encoder
+        rows = int(feats.size(0))
+
+        def tokens(frames: int, n: int) -> int:
+            return int(encoder.packed_extent([frames] * n, frames).num_tokens)
+
+        if tokens(int(feats.size(1)), rows) <= budget:
+            return feats, lengths
+        if budget < rows:
+            rows = max(1, budget)
+            feats, lengths = feats[:rows], lengths[:rows]
+        # Encoder frames are about proportional to input frames: one scaled
+        # guess, then a frame at a time to the longest rows that fit, past the
+        # stem's rounding either way.
+        width = int(feats.size(1))
+        frames = max(1, width * budget // max(1, tokens(width, rows)))
+        while frames < width and tokens(frames + 1, rows) <= budget:
+            frames += 1
+        while frames > 1 and tokens(frames, rows) > budget:
+            frames -= 1
+        return feats[:, :frames].contiguous(), lengths.clamp(max=frames)
 
     def _capture_offline_plan(
         self,

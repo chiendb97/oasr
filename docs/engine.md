@@ -800,10 +800,11 @@ holds counts as waiting and can be aborted.
      *single* preferred value costs a `max_wait_time` stall on every queue drain
      — measured 3.4x slower end-to-end, recovered entirely by lowering
      `max_wait_time`. Use it for admission shaping, not for capture control.
-   * **Sequence packing is outside this space.** A packed micro-batch is one
+   * **Sequence packing has a space of its own.** A packed micro-batch is one
      gapless row, so its shape is a token count and a longest segment, not a
-     `(B, T)` pair: no key here describes it. It runs eager and is not counted
-     by the cache.
+     `(B, T)` pair: no key here describes it. An engine that packs captures
+     it by token count instead (*The packed forward is captured by token
+     count*, below).
 
    Padding is applied on **both** paths, not just the captured one. An encoder
    need not be invariant to trailing padding and the shipped ones are not —
@@ -920,8 +921,8 @@ holds counts as waiting and can be aborted.
    least from a graph, are the ones left eager. Each width's shorter shapes
    still reuse the pool its longest one grew. An AR family's decoder-KV
    budget is left free on top of the eager reserve, because that pool is
-   built later. Under sequence packing nothing is captured, since the packed
-   forward is not the one the cache serves.
+   built later. Under sequence packing the plan is the packed cache's token
+   ladder instead, captured largest first.
 
    Measured on U2++ / H100 under `oasr-server`, two start-up runs against one
    lazy run, all three interleaved. The start-up plan was widths 1–32 by the
@@ -1009,6 +1010,58 @@ holds counts as waiting and can be aborted.
    one shared buffer rather than one copy per shape. Deferring the decode's
    read-back behind the next micro-batch (`decode_offline_async`) gained
    nothing: the count read-back already waits for each batch's encoder.
+
+   **The packed forward is captured by token count**
+   (`oasr/engine/packed_graph.py`). Under `enable_sequence_packing` a
+   micro-batch is one gapless row, so the key is the row's token count, rounded
+   up a ladder of eight buckets per octave: 4 to 32 in steps of 4, then steps of
+   an eighth, to `max_packed_frames` (72 buckets to 8,192). A bucket runs at a
+   fixed *capacity* (`PackedCapacity`): its tokens, `max_batch_size` rows, a
+   segment count and a longest segment. The tokens that fill a batch up to its
+   bucket are segments of their own, at positions from zero, so attention and
+   the convolution keep them apart from every utterance. The host-planned
+   layout reaches the device in one pinned copy and is rewritten whole on every
+   replay, so a graph serves any batch its bucket holds.
+
+   A replay is the eager forward at the same capacity, bit for bit, and a miss
+   runs that eager forward, not the batch's own extents. The miss can be a cold,
+   deferred or saturated bucket, or one memory could not hold. On U2++ the two
+   extents round differently below about five rows, because a GEMM's
+   configuration follows its row count, and an utterance must not decode
+   differently for having had a graph. Only a batch no bucket holds runs the
+   exact packed forward, counted as `fallback_oversized`: more tokens than
+   `max_packed_frames`, or a segment longer than `offline_graph_max_frames`
+   gives.
+
+   The capture modes, the cap, eviction, deferral, `capture_after` and the
+   memory rule are the padded cache's. `stats()` reports the same counters, so
+   the metrics are unchanged. The start-up plan is the whole ladder, captured
+   largest first so that the shared buffers are sized once. On U2++ / H100 at
+   `max_batch_size=16` that is 72 buckets in 2.2 s with a 0.54 GiB pool. The
+   scheduler drops its padding guards for a packing engine, since no padded
+   frame is computed, and the executor caps a packed selection at its share of
+   the pipeline instead, which keeps the prefetched tick from draining under a
+   closed loop (see `scheduler.md`).
+
+   End to end, in process on an H100 (U2++ fp16, LibriSpeech dev-clean, closed
+   loop, `max_batch_size=64`, start-up capture), packing with these graphs
+   against the padded graphs: +4 % RTFx at one client, +12 % at 4, +37 % at 16,
+   +36 % at 64, +26 % at 128 and +12 % at 256, at the same word error rate.
+   At 256 clients both arms keep the GPU busy. Packing took 22 % off the
+   encoder's GPU time there, but the CTC beam search took 18 % more: it decodes
+   a row's frames in sequence, so a batch costs it about its longest row, and
+   the token budget cut the load into 77 batches to the padded path's 61. A
+   wider budget, which makes fewer, was no faster (`max_packed_frames=16384`:
+   +1 % at 128 clients, −8 % at 256). Start-up captures 72 buckets in 2.4 s
+   against the padded plan's 660 shapes in 21 s, and the engine peaked at
+   2.5 GiB reserved against 7.0 GiB.
+
+   Through `oasr-server` a burst gains 36 %, but a closed loop below saturation
+   gains less than in process: +18 % at 16 clients, +40 % at 32, +11 % at 64.
+   The dispatcher ticks back to back and each tick takes what has arrived,
+   about 10 rows at 64 clients against 21 in process. At that width a tick
+   costs about 3 ms in either arm, so its fixed cost, not the forward, sets the
+   throughput.
 
 8. **The streaming graph ladder is pre-warmed exhaustively, and that is what
    flattens the tail.** The streaming graph is keyed

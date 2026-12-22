@@ -298,6 +298,7 @@ extension cookbook for each axis.
 | `oasr/engine/streaming_backend/` | `PagedStreamingBackend`, `SlotStreamingBackend` (fixed-extent state the encoder declares, graph-captured), `StatefulStreamingBackend` |
 | `oasr/engine/graph_cache.py` | CUDA-graph capture of the steady-state streaming encoder |
 | `oasr/engine/offline_graph.py` | CUDA-graph capture of the offline forward, keyed `(B_bucket, T_bucket)` |
+| `oasr/engine/packed_graph.py` | CUDA-graph capture of the sequence-packed offline forward, keyed by token bucket: every batch runs at its bucket's capacity, replayed or not, so a graph never changes a transcript |
 | `oasr/engine/nar_graph.py` | CUDA-graph capture of Paraformer's CIF predictor and NAR decoder: two graphs, keyed `(B, T)` and `(B, T, U_bucket)`, with the token counts read back between them |
 | `oasr/engine/memory.py` | VRAM-aware capacity derivation (paged pool, AR decoder KV) |
 | `oasr/engine/decoder_graph.py` | CUDA-graph capture of the AR decoder (needs paged decoder KV): one step, a multi-step greedy loop with the selection on the device, and an AED prefill's prompt forward |
@@ -807,6 +808,7 @@ Environment variables:
 | `OASR_ATTN_BACKEND` | `auto` (default: the `fmha` tuning file's lane and tile for a covered shape, else the CuTeDSL kernel -- except a single-query decode step on sm120, which takes the C++ lane, the one that splits its keys) / `cxx` (the C++ CUTLASS/CuTe kernel) / `cute` (the CuTeDSL one) / `sdpa` (force fallback). Naming one **requires** it: a shape it cannot serve raises rather than falling back, and the tuning file is not consulted. Aliases: `cpp`/`cutlass`→`cxx`, `cutedsl`→`cute`. The library lanes (`cudnn`, `fa3`, `flashinfer`) are not process-wide: name one per call (`fmha(backend=...)`) or let a tuning file built with `oasr tune build --allow-external` pick it per shape |
 | `OASR_FMHA_SM90` | `auto` (default: on sm_90 the C++ lane runs its warp-specialized wgmma/TMA kernel for every call TMA can address, and the CuTeDSL lane its own for head dims 64 / 128) / `0` (keep both lanes on sm_90 on their Ampere-class mainloops: the A/B arm) |
 | `OASR_RELPOS_FOLD` | `0` builds the Conformer's offline rel-pos term as the `(B, H, T, T)` `matrix_bd` bias rather than folding it into the keys plus one per-key bias row (`RelPositionMultiHeadedAttention._forward_offline_folded`). Not bit-identical: the two round differently (A/B, rollback) |
+| `OASR_PACKING_NATIVE` | `0` plans the packed offline layout in numpy instead of the C++ planner (`_C.packing`, which a build without `_C` lacks anyway). The same layout either way (A/B, rollback) |
 | `OASR_LAYERS_BACKEND` | `oasr` (default) or `torch` (parity oracles, and the "is this the kernels' fault" A/B). There is no `auto`. |
 | `OASR_GEMM_HEURISTIC` | `0` disables shape-aware GEMM selection (A/B, rollback) |
 | `OASR_GEMM_STREAMK`, `OASR_GEMM_SPLITK_PARALLEL` | `0` skips compiling those GEMM variants |

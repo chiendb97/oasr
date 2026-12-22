@@ -151,7 +151,8 @@ void depthwise_conv1d(TensorView output, TensorView input, TensorView weight, Op
 // host bound on the longest segment -- positions past it are not written.
 void depthwise_conv1d_varlen(TensorView output, TensorView input, TensorView weight,
                              Optional bias_opt, Optional fill_opt, TensorView cu_seqlens,
-                             int64_t max_seqlen, int64_t padding_left, int64_t padding_right) {
+                             Optional seq_ids_opt, int64_t max_seqlen, int64_t padding_left,
+                             int64_t padding_right) {
     CHECK_INPUT(input);
     CHECK_INPUT(output);
     CHECK_INPUT(weight);
@@ -185,9 +186,26 @@ void depthwise_conv1d_varlen(TensorView output, TensorView input, TensorView wei
     TVM_FFI_ICHECK(cu_seqlens.dtype().code == kDLInt && cu_seqlens.dtype().bits == 32)
         << "DepthwiseConv1DVarlen cu_seqlens must be int32";
     TVM_FFI_ICHECK(cu_seqlens.size(0) >= 1) << "DepthwiseConv1DVarlen cu_seqlens is empty";
-    // One grid row per segment, and a grid has at most 65535 of them.
-    TVM_FFI_ICHECK(cu_seqlens.size(0) - 1 <= 65535)
-        << "DepthwiseConv1DVarlen takes at most 65535 segments, got " << cu_seqlens.size(0) - 1;
+    const bool by_row = seq_ids_opt.has_value();
+    if (by_row) {
+        // One block per row, which reads its segment from `seq_ids`.
+        TensorView seq_ids = seq_ids_opt.value();
+        CHECK_INPUT(seq_ids);
+        CHECK_DIM(1, seq_ids);
+        CHECK_CONTIGUOUS_INPUT(seq_ids);
+        CHECK_DEVICE(input, seq_ids);
+        TVM_FFI_ICHECK(seq_ids.dtype().code == kDLInt && seq_ids.dtype().bits == 32)
+            << "DepthwiseConv1DVarlen seq_ids must be int32";
+        TVM_FFI_ICHECK(seq_ids.size(0) == total)
+            << "DepthwiseConv1DVarlen seq_ids must have one entry per row: " << seq_ids.size(0)
+            << " for " << total << " rows";
+        TVM_FFI_ICHECK(cu_seqlens.size(0) - 1 <= 0x7fffffff)
+            << "DepthwiseConv1DVarlen segments past int32: " << cu_seqlens.size(0) - 1;
+    } else {
+        // One grid row per segment, and a grid has at most 65535 of them.
+        TVM_FFI_ICHECK(cu_seqlens.size(0) - 1 <= 65535)
+            << "DepthwiseConv1DVarlen takes at most 65535 segments, got " << cu_seqlens.size(0) - 1;
+    }
     // Rows are int32 (cu_seqlens is); offsets into them are formed in 64 bits.
     TVM_FFI_ICHECK(total <= 0x7fffffff && max_seqlen >= 0 && max_seqlen <= 0x7fffffff)
         << "DepthwiseConv1DVarlen rows past int32: total " << total << ", max_seqlen "
@@ -215,13 +233,15 @@ void depthwise_conv1d_varlen(TensorView output, TensorView input, TensorView wei
         const c_type* fill_ptr = fill_opt.has_value()
                                      ? static_cast<const c_type*>(fill_opt.value().data_ptr())
                                      : nullptr;
+        const int* seq_ids_ptr =
+            by_row ? static_cast<const int*>(seq_ids_opt.value().data_ptr()) : nullptr;
         cudaError_t status = conv::DepthwiseConv1DVarlen<c_type>(
             static_cast<const c_type*>(input.data_ptr()),
             static_cast<const c_type*>(weight.data_ptr()), bias_ptr, fill_ptr,
-            static_cast<const int*>(cu_seqlens.data_ptr()), static_cast<c_type*>(output.data_ptr()),
-            static_cast<int>(cu_seqlens.size(0) - 1), static_cast<int>(max_seqlen),
-            static_cast<int>(channels), static_cast<int>(kernel_size),
-            static_cast<int>(padding_left), stream);
+            static_cast<const int*>(cu_seqlens.data_ptr()), seq_ids_ptr,
+            static_cast<c_type*>(output.data_ptr()), static_cast<int>(cu_seqlens.size(0) - 1),
+            static_cast<int>(max_seqlen), static_cast<int>(total), static_cast<int>(channels),
+            static_cast<int>(kernel_size), static_cast<int>(padding_left), stream);
         TVM_FFI_ICHECK(status == cudaSuccess)
             << "DepthwiseConv1DVarlen kernel failed: " << cudaGetErrorString(status);
         return true;

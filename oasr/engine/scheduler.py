@@ -38,7 +38,7 @@ import math
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple, cast
 
 from .batching import (
     PadGuard,
@@ -50,6 +50,25 @@ from .batching import (
 )
 from .config import EngineConfig
 from .request import Request, RequestState
+
+
+class _PaddingFreeConfig:
+    """The engine's config as a batching policy reads it, with no padding guard.
+
+    A live view rather than a copy: every other field is read from the config
+    when the policy asks, so a field set on it later still applies.
+    """
+
+    __slots__ = ("_config",)
+
+    max_offline_pad_ratio = 0.0
+    max_offline_pad_ratio_backlogged = None
+
+    def __init__(self, config: EngineConfig) -> None:
+        self._config = config
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._config, name)
 
 
 @dataclass
@@ -122,6 +141,28 @@ class Scheduler:
         # New policies plug in via the batching registries — no scheduler edits.
         self._batching_policy = build_batching_policy(config)
         self._partition_policy = build_partition_policy(config)
+        #: What the batching policy reads: the config, or under
+        #: :meth:`set_offline_padding_free` a view of it with no padding guard.
+        self._selection_config: EngineConfig = config
+        self._padding_free = False
+
+    def set_offline_padding_free(self, padding_free: bool) -> None:
+        """Select offline batches with no padding guard, when the forward pads nothing.
+
+        A sequence-packed forward computes each utterance's own frames and
+        nothing else, so a batch's padding -- what ``max_offline_pad_ratio``
+        bounds, and ``max_offline_pad_ratio_backlogged`` tightens under a
+        backlog -- costs it no work: both guards would only narrow its batches,
+        each narrower batch one more step.  The engine sets this when the packed
+        forward serves its decode family.  ``length_bucket_ratio`` and
+        ``max_batch_frames`` still apply: they are set, never defaulted.
+        """
+        self._padding_free = bool(padding_free)
+        self._selection_config = (
+            cast(EngineConfig, _PaddingFreeConfig(self._config))
+            if self._padding_free
+            else self._config
+        )
 
     # ------------------------------------------------------------------
     # Public API
@@ -173,14 +214,13 @@ class Scheduler:
             self._offline_promote_at = promote_overdue(
                 self._offline_waiting, self._config.max_wait_time
             )
-        guard = self._backlogged_pad_guard(backlog)
+        cfg = self._selection_config
+        guard = None if self._padding_free else self._backlogged_pad_guard(backlog)
         if guard is None:
-            batch = self._batching_policy.select_offline_batch(
-                self._offline_waiting, self._config, limit
-            )
+            batch = self._batching_policy.select_offline_batch(self._offline_waiting, cfg, limit)
         else:
             batch = self._batching_policy.select_offline_batch(  # type: ignore[call-arg]
-                self._offline_waiting, self._config, limit, pad_guard=guard
+                self._offline_waiting, cfg, limit, pad_guard=guard
             )
         for req in batch:
             req.state = RequestState.RUNNING

@@ -146,9 +146,9 @@ must skip whichever is supplied, and that skip stays a plain one.
 ### The compiled extension is an asset too
 
 `oasr._C` (the CPU decoders, the word-alignment pass, the streaming feature
-append) is declared in `tests/assets.py` as `OASR_C`, kind `build`. It is
-present when it imports with its `alignment`, `decoder` and `streaming`
-submodules. Tests that need it carry `@pytest.mark.requires_assets("OASR_C")`,
+append, the packed-layout planner) is declared in `tests/assets.py` as `OASR_C`,
+kind `build`. It is present when it imports with its `alignment`, `decoder`,
+`packing` and `streaming` submodules. Tests that need it carry `@pytest.mark.requires_assets("OASR_C")`,
 never an `importorskip`. The two behave the same in a skip run, but only the
 declared asset is counted, and under `--strict-assets` it fails.
 

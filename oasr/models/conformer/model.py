@@ -26,7 +26,14 @@ from ..base import BaseAsrModel, BaseEncoder, LoadReport, pad_output_projection
 from ..decoders.transformer_decoder import BiTransformerDecoder
 from ..heads.ctc import CTCHead
 from .config import ConformerEncoderConfig, ConformerModelConfig
-from .packing import PackedLayout, build_packed_layout
+from .packing import (
+    PackedCapacity,
+    PackedExtent,
+    PackedLayout,
+    layout_from_extent,
+    packed_capacity,
+    packed_extent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -241,7 +248,12 @@ class ConvolutionModule(nn.Module):
         else:
             fill, padding = None, self.depthwise_conv.padding
         y = self.depthwise_conv.forward_varlen(
-            y[0], layout.cu_seqlens, layout.max_seg_len, fill=fill, padding=padding
+            y[0],
+            layout.cu_seqlens,
+            layout.max_seg_len,
+            fill=fill,
+            padding=padding,
+            seq_ids=layout.seq_ids,
         )
         return self.pointwise_conv2(self.norm_activation(y.unsqueeze(0)))
 
@@ -996,31 +1008,69 @@ class ConformerEncoder(BaseEncoder):
         ``host_lens`` are ``xs_lens`` on the host, when the caller has them:
         the layout is then built without reading the device.  Without them
         ``xs_lens`` is read back, which waits for all the work queued before it.
+
+        This runs at the batch's own extents.  The engine's packed CUDA graphs
+        run :meth:`forward_packed_row` at a fixed capacity instead
+        (:class:`~oasr.engine.packed_graph.PackedOfflineGraphs`).
         """
         B, T_in = xs.size(0), xs.size(1)
         if host_lens is None:
             host_lens = [int(t) for t in xs_lens.tolist()]
-        embed = self.embed
-        layout = build_packed_layout(
-            host_lens, T_in, embed.subsampling_rate, embed.output_frames, xs.device
-        )
+        layout = self.packed_layout(self.packed_extent(host_lens, T_in), xs.device)
         hidden = xs.new_zeros(B * layout.out_width, self._output_size)
         if layout.num_tokens:
             x = xs.reshape(B * T_in, -1).index_select(0, layout.input_index).unsqueeze(0)
-            if self.global_cmvn is not None:
-                x = self.global_cmvn(x)
-            x = embed.subsample(x)[0].index_select(0, layout.stem_index).unsqueeze(0)
-            # ``embed.pos_enc(x)`` would build positions for the whole row; a
-            # segment's start at 0, so the table's first ``max_seg_len`` serve.
-            x = x * embed.pos_enc.xscale
-            pos_emb = embed.pos_enc.position_encoding(0, layout.max_seg_len)
-            for layer in self.encoders:
-                x = layer.forward_packed(x, pos_emb, layout)
-            if self.normalize_before and self.final_norm:
-                x = self.after_norm(x)
+            x = self.forward_packed_row(x, layout)
             hidden.index_copy_(0, layout.unpack_index, x[0])
         masks = make_pad_mask(layout.out_lengths, layout.out_width).unsqueeze(1)
         return hidden.view(B, layout.out_width, self._output_size), masks
+
+    def packed_extent(self, lengths: Sequence[int], input_width: int) -> PackedExtent:
+        """The packed shape of rows of ``lengths`` input frames, on the host."""
+        embed = self.embed
+        return packed_extent(
+            lengths, input_width, embed.subsampling_rate, embed.output_frames, embed._conv_specs
+        )
+
+    def packed_capacity(self, tokens: int, rows: int, seg_len: int) -> PackedCapacity:
+        """Fixed extents for ``tokens`` packed tokens from at most ``rows`` batch rows,
+        each segment at most ``seg_len`` tokens long (see :func:`.packing.packed_capacity`)."""
+        embed = self.embed
+        return packed_capacity(tokens, rows, seg_len, embed.subsampling_rate, embed.output_frames)
+
+    def packed_layout(
+        self,
+        extent: PackedExtent,
+        device: torch.device,
+        capacity: Optional[PackedCapacity] = None,
+        into: Optional[torch.Tensor] = None,
+    ) -> PackedLayout:
+        """Lay ``extent`` out, at its own extents or at ``capacity``
+        (:func:`.packing.layout_from_extent`)."""
+        return layout_from_extent(extent, device, capacity, into)
+
+    def forward_packed_row(self, x: torch.Tensor, layout: PackedLayout) -> torch.Tensor:
+        """The encoder over one packed input row: ``(1, F, idim) -> (1, N, D)``.
+
+        ``x`` holds the segments' input frames where ``layout`` puts them
+        (``layout.input_index``); every one of the ``layout.num_tokens`` output
+        rows is a token of some segment, the batch's first.  The extents are
+        the layout's host integers and its index tensors' sizes, never a device
+        value, so at a fixed capacity this is what a CUDA graph captures.
+        """
+        if self.global_cmvn is not None:
+            x = self.global_cmvn(x)
+        embed = self.embed
+        x = embed.subsample(x)[0].index_select(0, layout.stem_index).unsqueeze(0)
+        # ``embed.pos_enc(x)`` would build positions for the whole row; a
+        # segment's start at 0, so the table's first ``max_seg_len`` serve.
+        x = x * embed.pos_enc.xscale
+        pos_emb = embed.pos_enc.position_encoding(0, layout.max_seg_len)
+        for layer in self.encoders:
+            x = layer.forward_packed(x, pos_emb, layout)
+        if self.normalize_before and self.final_norm:
+            x = self.after_norm(x)
+        return x
 
     # ------------------------------------------------------------------
     # Properties (introspect model dims without importing config)

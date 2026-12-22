@@ -247,30 +247,94 @@ class TestOfflineTranscribe:
         expected.append(lazy.transcribe_offline(waves))
         assert startup == expected
 
-    def test_startup_capture_skips_a_plan_sequence_packing_would_never_replay(
-        self, device, ckpt_dir: str
+    def test_sequence_packing_captures_its_token_buckets_at_startup(
+        self, device, ckpt_dir: str, wav_dir: str
     ):
-        """Packing runs ``forward_offline_packed``, which no offline graph serves,
-        so capturing the plan would only fill a pool nothing replays."""
-        from oasr.engine import ASREngine, EngineConfig
+        """A packing engine captures the packed forward, keyed by token bucket,
+        rather than a ``(B, T)`` plan it would never replay: at construction in
+        startup mode, never under traffic, and with the transcripts of the lazy
+        cache -- both run every batch at its bucket's capacity."""
+        from helpers.engine import make_engine
 
-        engine = ASREngine(
-            EngineConfig(
-                ckpt_dir=ckpt_dir,
+        from oasr.engine.packed_graph import PackedOfflineGraphs
+
+        assets.require_wavs(6)  # before an engine is built
+        waves = waveforms(wav_dir, 6)
+
+        def build(mode):
+            return make_engine(
+                ckpt_dir,
                 device=str(device),
-                dtype=torch.float16,
-                service_mode="offline",
                 decoder_type="ctc_cuda",
-                max_batch_size=8,
                 enable_sequence_packing=True,
-                offline_graph_capture="startup",
-                offline_graph_batch_buckets=[1, 2],
-                offline_graph_frame_buckets=[512],
+                max_packed_frames=1024,
+                offline_graph_capture=mode,
             )
-        )
+
+        engine = build("startup")
         cache = engine._model_runner.offline_graphs
-        assert cache is not None
-        assert cache.planned == 0 and cache.captures == 0, cache.stats()
+        assert isinstance(cache, PackedOfflineGraphs) and cache.capture_mode == "startup"
+        assert engine._model_runner.packs_offline and engine._scheduler._padding_free
+        assert cache.planned == cache.captures == len(cache.token_buckets), cache.stats()
+        captured, hits = cache.captures, cache.hits
+        startup = [engine.transcribe_offline(w) for w in waves[:2]]
+        startup.append(engine.transcribe_offline(waves))
+        assert cache.captures == captured and cache.hits > hits, cache.stats()
+        assert cache.fallback_unplanned == cache.fallback_oversized == 0, cache.stats()
+        del engine, cache
+        gc.collect()
+
+        lazy = build("lazy")
+        expected = [lazy.transcribe_offline(w) for w in waves[:2]]
+        expected.append(lazy.transcribe_offline(waves))
+        assert startup == expected
+        assert lazy._model_runner.offline_graphs.captures > 0
+
+    def test_sequence_packing_with_graphs_off_runs_the_exact_forward(
+        self, device, ckpt_dir: str, wav_dir: str
+    ):
+        """No graph cache, no capacity: the packed forward at the batch's own
+        extents, which decodes these utterances as the graphed engine does."""
+        from helpers.engine import make_engine
+
+        assets.require_wavs(6)  # before an engine is built
+        waves = waveforms(wav_dir, 6)
+        texts = {}
+        for graphs in (False, True):
+            engine = make_engine(
+                ckpt_dir,
+                device=str(device),
+                decoder_type="ctc_cuda",
+                enable_sequence_packing=True,
+                use_offline_cuda_graphs=graphs,
+            )
+            assert (engine._model_runner.offline_graphs is not None) == graphs
+            texts[graphs] = engine.transcribe_offline(waves)
+            del engine
+            gc.collect()
+        assert texts[False] == texts[True]
+
+    @pytest.mark.parametrize("decode_method, packing", [(None, False), ("ctc_aed_rescoring", True)])
+    def test_padding_guards_stay_on_where_packing_does_not_apply(
+        self, device, ckpt_dir: str, decode_method, packing: bool
+    ):
+        """The scheduler drops its padding guards only when the packed forward
+        serves the decode family: a padded engine, or a packing one whose family
+        reads the hidden states, still pays for padding."""
+        from helpers.engine import make_engine
+
+        from oasr.engine.offline_graph import GraphedOfflineForward
+
+        engine = make_engine(
+            ckpt_dir,
+            device=str(device),
+            decoder_type="ctc_cuda",
+            decode_method=decode_method,
+            enable_sequence_packing=packing,
+        )
+        assert not engine._scheduler._padding_free
+        assert not engine._model_runner.packs_offline
+        assert isinstance(engine._model_runner.offline_graphs, GraphedOfflineForward)
 
     def test_sequence_packing_plans_from_the_hosts_frame_counts(
         self, device, ckpt_dir: str, wav_dir: str
@@ -337,6 +401,50 @@ class TestOfflineTranscribe:
         pinned_texts = engine.transcribe_offline(staged)
 
         assert pinned_texts == heap_texts
+
+
+class TestPackedWarmupBudget:
+    """The start-up warm-up's silent batch, cut to one packed micro-batch.
+
+    It runs the decode at the batch's full width, so rows past
+    ``max_packed_frames`` tokens are shortened, not dropped.  A stand-in
+    encoder with a 4x stem's frame count: ``(frames - 7) // 4`` a row.
+    """
+
+    @staticmethod
+    def _engine(budget: int):
+        from oasr.engine.engine import ASREngine
+
+        def packed_extent(lengths, width):
+            return SimpleNamespace(num_tokens=sum(max(0, (n - 7) // 4) for n in lengths))
+
+        engine = ASREngine.__new__(ASREngine)
+        engine._config = SimpleNamespace(max_packed_frames=budget)
+        engine._model = SimpleNamespace(encoder=SimpleNamespace(packed_extent=packed_extent))
+        return engine
+
+    @staticmethod
+    def _batch(rows: int, frames: int):
+        return torch.randn(rows, frames, 3), torch.full((rows,), frames, dtype=torch.int32)
+
+    def test_a_batch_that_fits_is_kept(self):
+        feats, lengths = self._batch(16, 600)
+        got, got_lengths = self._engine(8192)._fit_packed_budget(feats, lengths)
+        assert got is feats and got_lengths is lengths
+
+    def test_rows_are_shortened_to_the_budget_not_dropped(self):
+        feats, lengths = self._batch(64, 600)  # 64 x 148 = 9472 tokens
+        got, got_lengths = self._engine(8192)._fit_packed_budget(feats, lengths)
+        # 64 x 128 = 8192 tokens: the longest rows that fit, 7 + 4 * 128 + 3.
+        assert got.shape == (64, 522, 3) and got.is_contiguous()
+        assert torch.equal(got, feats[:, :522])
+        assert got_lengths.tolist() == [522] * 64
+
+    def test_a_budget_under_a_token_a_row_drops_rows(self):
+        feats, lengths = self._batch(64, 600)
+        got, got_lengths = self._engine(10)._fit_packed_budget(feats, lengths)
+        # Ten rows of one token: 14 frames, the longest that make one.
+        assert got.shape == (10, 14, 3) and got_lengths.tolist() == [14] * 10
 
 
 # ---------------------------------------------------------------------------

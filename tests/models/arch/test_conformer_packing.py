@@ -21,6 +21,7 @@ The varlen depthwise kernel is in ``tests/kernels/test_conv.py``.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import List
 
 import pytest
@@ -36,9 +37,17 @@ from oasr.models.conformer.model import (
     ConvolutionModule,
     make_pad_mask,
 )
-from oasr.models.conformer.packing import build_packed_layout
+from oasr.models.conformer.packing import (
+    PackedCapacity,
+    build_packed_layout,
+    layout_from_extent,
+    packed_capacity,
+    packed_extent,
+)
 
 cuda_only = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+STEMS = [Conv2dSubsampling2, Conv2dSubsampling4, Conv2dSubsampling6, Conv2dSubsampling8]
 
 
 @pytest.fixture(params=["cpu", pytest.param("cuda", marks=cuda_only)])
@@ -97,18 +106,22 @@ class TestPackedLayout:
         assert (lay.num_segs, lay.num_tokens) == (len(rows), sum(outs))
         assert lay.max_seg_len == max(outs)
         assert lay.out_lengths.tolist() == outs
-        assert lay.cu_seqlens.dtype == lay.out_lengths.dtype == torch.int32
-        assert lay.positions.dtype == lay.input_index.dtype == torch.int64
+        assert lay.valid_tokens == lay.num_tokens
+        for name in ("cu_seqlens", "out_lengths", "positions", "seq_ids", "input_index"):
+            assert getattr(lay, name).dtype == torch.int32, name
+        assert lay.stem_index.dtype == torch.int32
+        assert lay.unpack_index.dtype == torch.int64
 
         offset = 0
-        for (start, end), b in zip(_segments(lay), rows):
+        for s, ((start, end), b) in enumerate(zip(_segments(lay), rows)):
             n_in, n_out = self.LENGTHS[b], outs[b]
             ar = torch.arange(n_out)
             assert end - start == n_out
-            assert torch.equal(lay.positions[start:end], ar)
-            assert torch.equal(lay.stem_index[start:end], ar + offset // 4)
+            assert torch.equal(lay.positions[start:end].long(), ar)
+            assert torch.equal(lay.seq_ids[start:end].long(), torch.full_like(ar, s))
+            assert torch.equal(lay.stem_index[start:end].long(), ar + offset // 4)
             assert torch.equal(lay.unpack_index[start:end], ar + b * width)
-            got = lay.input_index[offset : offset + n_in]
+            got = lay.input_index[offset : offset + n_in].long()
             assert torch.equal(got, torch.arange(n_in) + b * self.WIDTH)
             offset += -(-n_in // 4) * 4
         assert lay.input_frames == offset
@@ -131,24 +144,245 @@ class TestPackedLayout:
     def test_a_cuda_layout_is_the_same(self):
         _, cpu = self._build("cpu")
         _, gpu = self._build("cuda")
-        for name in (
-            "cu_seqlens",
-            "positions",
-            "input_index",
-            "stem_index",
-            "unpack_index",
-            "out_lengths",
-        ):
+        for name in LAYOUT_TENSORS:
             assert getattr(gpu, name).is_cuda
             assert torch.equal(getattr(gpu, name).cpu(), getattr(cpu, name)), name
+
+
+LAYOUT_TENSORS = (
+    "cu_seqlens",
+    "positions",
+    "seq_ids",
+    "input_index",
+    "stem_index",
+    "unpack_index",
+    "out_lengths",
+)
+
+
+class TestPackedCapacity:
+    """A layout at fixed extents: what a packed CUDA graph replays."""
+
+    LENGTHS = [37, 5, 80, 0, 52, 7]
+    WIDTH = 80
+
+    @staticmethod
+    def _sub():
+        return Conv2dSubsampling4(80, 64)
+
+    def _extent(self, lengths=None):
+        sub = self._sub()
+        return sub, packed_extent(lengths or self.LENGTHS, self.WIDTH, 4, sub.output_frames)
+
+    def test_the_batch_keeps_its_layout_and_the_padding_is_one_segment(self):
+        sub, ext = self._extent()
+        cap = packed_capacity(64, 8, 40, 4, sub.output_frames)
+        exact = layout_from_extent(ext, torch.device("cpu"))
+        lay = layout_from_extent(ext, torch.device("cpu"), cap)
+        N, S, pad = ext.num_tokens, ext.num_segs, 64 - ext.num_tokens
+        assert (lay.num_tokens, lay.valid_tokens, lay.num_segs) == (64, N, cap.segments)
+        assert (lay.max_seg_len, lay.input_frames) == (cap.seg_len, cap.input_frames)
+        # The batch's own tokens are laid out as at its own extents.
+        for name in ("positions", "seq_ids", "stem_index"):
+            assert torch.equal(getattr(lay, name)[:N], getattr(exact, name)), name
+        assert torch.equal(lay.unpack_index, exact.unpack_index)
+        assert torch.equal(lay.out_lengths, exact.out_lengths)
+        F = ext.input_frames
+        assert torch.equal(lay.input_index[:F], exact.input_index)
+        assert torch.equal(
+            lay.input_index[F:], torch.zeros(cap.input_frames - F, dtype=torch.int32)
+        )
+        # The padding: one more segment, positions from 0, then empty slots.
+        cu = lay.cu_seqlens.tolist()
+        assert cu[: S + 1] == exact.cu_seqlens.tolist()
+        assert cu[S + 1 :] == [64] * (cap.segments - S)
+        assert lay.positions[N:].tolist() == list(range(pad))
+        assert lay.seq_ids[N:].tolist() == [S] * pad
+        assert lay.stem_index[N:].tolist() == [0] * pad
+
+    def test_a_full_capacity_has_no_padding_segment(self):
+        sub, ext = self._extent()
+        cap = packed_capacity(ext.num_tokens, 8, 40, 4, sub.output_frames)
+        lay = layout_from_extent(ext, torch.device("cpu"), cap)
+        assert lay.cu_seqlens.tolist()[ext.num_segs :] == [ext.num_tokens] * (
+            cap.segments - ext.num_segs + 1
+        )
+
+    def test_what_a_capacity_holds(self):
+        sub, ext = self._extent()
+        N, S, Tm = ext.num_tokens, ext.num_segs, ext.max_seg_len
+
+        def cap(**kw):
+            base = {
+                "tokens": N + 4,
+                "rows": 8,
+                "segments": S + 1,
+                "seg_len": Tm,
+                "input_frames": ext.input_frames,
+            }
+            base.update(kw)
+            return PackedCapacity(**base)
+
+        assert cap().holds(ext)
+        assert not cap(tokens=N - 1).holds(ext)
+        assert not cap(rows=ext.batch - 1).holds(ext)
+        assert not cap(segments=S).holds(ext)  # no slot for the padding
+        assert cap(tokens=N, segments=S).holds(ext)  # no padding, no slot for it
+        assert not cap(seg_len=Tm - 1).holds(ext)
+        # Padding longer than a segment splits, a segment slot each.
+        assert not cap(tokens=N + Tm + 1).holds(ext)
+        assert cap(tokens=N + Tm + 1, segments=S + 2).holds(ext)
+        assert not cap(input_frames=ext.input_frames - 1).holds(ext)
+        with pytest.raises(ValueError, match="does not fit"):
+            layout_from_extent(ext, torch.device("cpu"), cap(tokens=N - 1))
+
+    def test_a_batch_with_no_tokens_is_all_padding(self):
+        """A row too short for one output frame, alone: the capacity is all
+        padding, so the bucket still runs -- what a capture before any traffic
+        lays out."""
+        sub, ext = self._extent()
+        N, S, Tm = ext.num_tokens, ext.num_segs, ext.max_seg_len
+        empty = packed_extent([3], 3, 4, sub.output_frames)
+        assert empty.num_tokens == 0 and empty.batch == 1
+        cap = PackedCapacity(
+            tokens=N + 4, rows=8, segments=S + 1, seg_len=Tm, input_frames=ext.input_frames
+        )
+        k = -(-cap.tokens // Tm)  # segments the padding takes
+        assert k <= cap.segments and cap.holds(empty)
+        lay = layout_from_extent(empty, torch.device("cpu"), cap)
+        bounds = [min(i * Tm, cap.tokens) for i in range(k + 1)]
+        assert lay.cu_seqlens.tolist() == bounds + [cap.tokens] * (cap.segments - k)
+        assert lay.positions.tolist() == [i % Tm for i in range(cap.tokens)]
+        assert lay.unpack_index.numel() == 0 and lay.out_lengths.tolist() == [0]
+        assert not dataclasses.replace(cap, segments=k - 1).holds(empty)
+
+    @pytest.mark.parametrize("stem", STEMS, ids=lambda c: c.__name__)
+    def test_the_input_row_bound_holds_every_batch(self, stem):
+        """``packed_capacity`` sizes the stem's input row from the tokens and
+        the rows: any batch of at most that many of each fits it."""
+        sub = stem(80, 64)
+        rate = sub.subsampling_rate
+        gen = torch.Generator().manual_seed(0)
+        for _ in range(200):
+            lengths = torch.randint(
+                0, 400, (int(torch.randint(1, 9, (1,), generator=gen)),), generator=gen
+            ).tolist()
+            ext = packed_extent(lengths, 400, rate, sub.output_frames)
+            if not ext.num_tokens:
+                continue
+            cap = packed_capacity(
+                ext.num_tokens, ext.batch, ext.max_seg_len, rate, sub.output_frames
+            )
+            assert ext.input_frames <= cap.input_frames
+            assert cap.holds(ext)
+
+    def test_into_a_buffer(self, device):
+        """``into`` receives the indices, and the layout's tensors view it."""
+        sub, ext = self._extent()
+        cap = packed_capacity(64, 8, 40, 4, sub.output_frames)
+        buf = torch.full((cap.layout_words + 5,), -1, dtype=torch.int64, device=device)
+        lay = layout_from_extent(ext, torch.device(device), cap, into=buf)
+        ref = layout_from_extent(ext, torch.device("cpu"), cap)
+        lo, hi = buf.data_ptr(), buf.data_ptr() + buf.numel() * 8
+        for name in LAYOUT_TENSORS:
+            t = getattr(lay, name)
+            assert lo <= t.data_ptr() < hi, name
+            assert torch.equal(t.cpu(), getattr(ref, name)), name
+        assert buf[cap.layout_words :].tolist() == [-1] * 5
+        with pytest.raises(ValueError, match="int64 words"):
+            layout_from_extent(ext, torch.device(device), cap, into=buf[:10])
+
+
+@pytest.mark.requires_assets("OASR_C")  # test-cpu.yml builds no extension
+class TestNativePlanner:
+    """``_C.packing`` plans what the numpy reference plans, exactly: the extent,
+    and every index of the layout, at a batch's own extents and at capacities --
+    padding in one segment or several, rows too short for a frame, and a batch
+    with no tokens at all."""
+
+    @staticmethod
+    def _reference(monkeypatch):
+        from oasr.models.conformer import packing
+
+        assert packing._NATIVE is not None, "_C was built without the packing planner"
+        monkeypatch.setattr(packing, "_NATIVE", None)
+
+    @pytest.mark.parametrize("stem", STEMS, ids=lambda c: c.__name__)
+    def test_it_plans_what_the_reference_plans(self, stem, monkeypatch):
+        import random
+
+        sub = stem(80, 32)
+        rate, of, specs = sub.subsampling_rate, sub.output_frames, sub._conv_specs
+        gen = random.Random(stem.__name__)
+        cases = []
+        for _ in range(300):
+            width = gen.randint(1, 700)
+            lengths = [gen.randint(-2, width + 3) for _ in range(gen.randint(0, 10))]
+            ext = packed_extent(lengths, width, rate, of, specs)
+            seg_len = max(ext.max_seg_len, 1) + gen.choice([0, 2, 40])
+            extra = gen.choice([0, 1, 5, seg_len, 3 * seg_len + 1])
+            cap = packed_capacity(ext.num_tokens + extra or 4, 12, seg_len, rate, of)
+            plans = [layout_from_extent(ext, torch.device("cpu"), cap)] if cap.holds(ext) else []
+            if ext.num_tokens:
+                plans.append(layout_from_extent(ext, torch.device("cpu")))
+            cases.append((lengths, width, cap if plans and cap.holds(ext) else None, ext, plans))
+
+        self._reference(monkeypatch)
+        for lengths, width, cap, ext, plans in cases:
+            ref = packed_extent(lengths, width, rate, of, specs)
+            for name in ("lengths", "out_frames", "rows"):
+                assert torch.equal(
+                    torch.from_numpy(getattr(ext, name)), torch.from_numpy(getattr(ref, name))
+                ), name
+            assert dataclasses.astuple(ext)[3:] == dataclasses.astuple(ref)[3:]
+            refs = [layout_from_extent(ref, torch.device("cpu"), cap)] if cap is not None else []
+            if ref.num_tokens:
+                refs.append(layout_from_extent(ref, torch.device("cpu")))
+            assert len(refs) == len(plans)
+            for got, want in zip(plans, refs):
+                for name in LAYOUT_TENSORS:
+                    assert torch.equal(getattr(got, name), getattr(want, name)), (name, lengths)
+                for name in ("batch", "out_width", "num_segs", "num_tokens", "valid_tokens"):
+                    assert getattr(got, name) == getattr(want, name), name
+
+    def test_a_batch_its_dims_do_not_hold_is_refused_not_written(self):
+        """The binding checks every extent it writes through: a caller's mistake
+        is an error, not a heap overrun."""
+        from oasr.models.conformer import packing
+
+        sub = Conv2dSubsampling4(80, 32)
+        ext = packed_extent([400, 300], 400, 4, sub.output_frames, sub._conv_specs)
+        words = torch.zeros(1 << 16, dtype=torch.int64)
+        args = (ext.lengths, ext.out_frames, ext.rows, 400, 4, ext.out_width)
+        dims = (ext.num_tokens, ext.num_segs, ext.batch, ext.input_frames, ext.max_seg_len)
+        packing._NATIVE.fill_layout(*args, *dims, words)
+        too_small = [
+            (ext.num_tokens - 1, *dims[1:]),
+            (dims[0], ext.num_segs - 1, *dims[2:]),
+            (*dims[:2], ext.batch - 1, *dims[3:]),
+            (*dims[:3], ext.input_frames - 1, dims[4]),
+        ]
+        for bad in too_small:
+            with pytest.raises(RuntimeError, match="does not fit"):
+                packing._NATIVE.fill_layout(*args, *bad, words)
+        with pytest.raises(RuntimeError, match="int64 words"):
+            packing._NATIVE.fill_layout(*args, *dims, words[:10])
+        # Padding with no segment length to cut it into, and a row whose
+        # encoder frames would unpack past it: refused, not laid out.
+        padded = (ext.num_tokens + 5, ext.num_segs + 1, *dims[2:4], 0)
+        with pytest.raises(RuntimeError, match="segment length"):
+            packing._NATIVE.fill_layout(*args, *padded, words)
+        long_row = ext.out_frames.copy()
+        long_row[0] = ext.out_width + 1
+        with pytest.raises(RuntimeError, match="output width"):
+            packing._NATIVE.fill_layout(
+                ext.lengths, long_row, ext.rows, 400, 4, ext.out_width, *dims, words
+            )
 
 
 # ---------------------------------------------------------------------------
 # The stem: one row of stride-aligned segments
 # ---------------------------------------------------------------------------
-
-
-STEMS = [Conv2dSubsampling2, Conv2dSubsampling4, Conv2dSubsampling6, Conv2dSubsampling8]
 
 
 def _packed_stem(embed, xs: torch.Tensor, layout) -> torch.Tensor:

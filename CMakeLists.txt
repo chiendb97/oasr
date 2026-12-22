@@ -142,6 +142,7 @@ endif()
 # ---------------------------------------------------------------------------
 set(OASR_SOURCES
     csrc/alignment/word_timings.cc
+    csrc/packing/packed_layout.cc
     csrc/tokenizers/symbol_table.cc
     csrc/decoder/ctc/cpu/common/utils.cc
     csrc/decoder/ctc/cpu/context_graph.cc
@@ -152,6 +153,8 @@ set(OASR_SOURCES
 set(OASR_HEADERS
     # Post-decode alignment + tokenizer rendering (CPU, no torch dependency)
     csrc/alignment/word_timings.h
+    # A sequence-packed forward's host planning (CPU, no torch dependency)
+    csrc/packing/packed_layout.h
     csrc/tokenizers/symbol_table.h
 
     # Common headers (used by JIT-compiled kernels at runtime)

@@ -567,6 +567,7 @@ def depthwise_conv1d_varlen(
     cu_seqlens: torch.Tensor,
     max_seqlen: int,
     fill: Optional[torch.Tensor] = None,
+    seq_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Depthwise 1D convolution over sequence-packed segments, each convolved alone.
 
@@ -582,9 +583,15 @@ def depthwise_conv1d_varlen(
             ``[cu_seqlens[s], cu_seqlens[s + 1])``.  Rows outside every segment
             are not written.
         max_seqlen: Host-side bound on the longest segment; positions past it
-            are not written.
+            are not written.  Unused with ``seq_ids``.
         fill: Optional ``[channels]`` value that a tap before a segment's first
             row reads (zero when ``None``); a tap past its last row reads zero.
+        seq_ids: Optional ``[total]`` int32 segment of each row.  The launch is
+            then one block per row instead of one per segment and position up
+            to ``max_seqlen``, so its only extent is the row count -- what a
+            CUDA graph captured at a row capacity needs, with no idle block per
+            empty segment slot.  A row whose id names no segment, or one it
+            does not lie in, is written as zero.  The values are the same either way.
 
     Returns:
         Output ``[total, channels]``.  Per segment it is, bit for bit,
@@ -601,6 +608,7 @@ def depthwise_conv1d_varlen(
         bias,
         fill,
         cu_seqlens,
+        seq_ids,
         int(max_seqlen),
         padding_left,
         padding_right,

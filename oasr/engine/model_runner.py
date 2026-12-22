@@ -14,7 +14,17 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from typing import Callable, ContextManager, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Callable,
+    ContextManager,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import torch
 
@@ -29,6 +39,7 @@ from .offline_graph import (
     GraphedOfflineForward,
     resolve_batch_buckets,
 )
+from .packed_graph import PackedOfflineGraphs
 from .request import Request
 from .streaming_backend import StreamingEncoderBackend, build_streaming_backend
 
@@ -72,6 +83,14 @@ class ModelRunner:
         #: integers from tensor shapes, never a device read.  The packed
         #: forward is not counted here; its caller knows its valid frames.
         self.offline_encoded_frames = 0
+        #: Whether the offline forward is the packed one: the engine packs, and
+        #: the decode family consumes the head's log-probs, which is the forward
+        #: packing serves (the engine refuses an encoder that cannot pack).
+        self._packs = bool(
+            getattr(config, "enable_sequence_packing", False)
+            and consumes == "log_probs"
+            and getattr(model.encoder, "supports_packing", False)
+        )
 
         # Pick the streaming runtime from the encoder's declared cache model.
         # ``consumes`` (the active decode strategy's declared input) routes the
@@ -99,11 +118,26 @@ class ModelRunner:
         # each capture family owns its own pool, because sharing one across
         # families once put a feature graph's output at the same device address
         # as the encoder graph's and a replay clobbered the other's result.
-        # Within this cache the pool is still shared across shape buckets.
+        # Within this cache the pool is still shared across shape buckets.  A
+        # packing engine captures the packed forward instead, keyed by token
+        # bucket; it never runs the padded one, so it builds no padded cache.
         self._offline_graphs: Optional[GraphedOfflineForward] = None
+        self._packed_graphs: Optional[PackedOfflineGraphs] = None
         if config.use_cuda_graphs and config.use_offline_cuda_graphs:
             device = torch.device(config.device)
-            if device.type == "cuda":
+            if device.type == "cuda" and self._packs:
+                self._packed_graphs = PackedOfflineGraphs(
+                    model=model,
+                    device=device,
+                    max_tokens=config.max_packed_frames,
+                    max_rows=config.max_batch_size,
+                    max_frames=config.offline_graph_max_frames,
+                    capture_mode=getattr(config, "offline_graph_capture", "lazy"),
+                    max_captures=config.offline_graph_max_captures,
+                    capture_after=config.offline_graph_capture_after,
+                    evict_lru=config.offline_graph_evict,
+                )
+            elif device.type == "cuda":
                 # A fixed-window frontend (``whisper_logmel``, shared by
                 # Qwen2-Audio) already pads *and trims* every utterance to one
                 # width, so there is nothing to bucket -- and rounding it up is
@@ -153,8 +187,19 @@ class ModelRunner:
         return self._streaming_backend
 
     @property
-    def offline_graphs(self) -> Optional[GraphedOfflineForward]:
-        """The offline forward graph cache, or ``None`` when capture is off."""
+    def packs_offline(self) -> bool:
+        """Whether the offline forward is the packed one (:meth:`forward_offline_packed`)."""
+        return self._packs
+
+    @property
+    def offline_graphs(self) -> Optional[Union[GraphedOfflineForward, PackedOfflineGraphs]]:
+        """The offline forward graph cache, or ``None`` when capture is off.
+
+        The packed one (:class:`PackedOfflineGraphs`) when the offline forward
+        is packed, else the padded one; both report the same :meth:`stats`.
+        """
+        if self._packed_graphs is not None:
+            return self._packed_graphs
         return self._offline_graphs
 
     def deferring_offline_captures(self, defer: bool) -> ContextManager[None]:
@@ -162,20 +207,23 @@ class ModelRunner:
 
         See :meth:`GraphedOfflineForward.deferring`.  A no-op without the cache.
         """
-        if self._offline_graphs is None:
+        cache = self.offline_graphs
+        if cache is None:
             return contextlib.nullcontext()
-        return self._offline_graphs.deferring(defer)
+        return cache.deferring(defer)
 
     def recover_capture_state(self) -> None:
         """Undo an aborted capture's process-global damage across every cache."""
-        if self._offline_graphs is not None:
-            self._offline_graphs.recover_after_failed_capture()
+        cache = self.offline_graphs
+        if cache is not None:
+            cache.recover_after_failed_capture()
         self._streaming_backend.recover_capture_state()
 
     def release_graphs(self) -> None:
         """Free every CUDA-graph pool the runner and its backend hold."""
-        if self._offline_graphs is not None:
-            self._offline_graphs.release()
+        cache = self.offline_graphs
+        if cache is not None:
+            cache.release()
         self._streaming_backend.release_graphs()
 
     @property
@@ -278,11 +326,20 @@ class ModelRunner:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Sequence-packing offline forward: the batch as one gapless row.
 
-        Returns what :meth:`forward_offline` does.  Eager: no offline graph
-        serves it.  ``host_lengths`` are ``lengths`` on the host, when the
-        caller knows them exactly; without them the forward reads ``lengths``
-        back, which waits for everything queued before it.
+        Returns what :meth:`forward_offline` does, the log-probs zero past each
+        row's length.  With offline graphs on, the batch runs at its token
+        bucket's capacity -- replayed, or eagerly where its graph is missing,
+        both the same computation (:class:`PackedOfflineGraphs`) -- and only a
+        batch no bucket holds runs the exact packed forward.  ``host_lengths``
+        are ``lengths`` on the host, when the caller knows them exactly; without
+        them the forward reads ``lengths`` back, which waits for everything
+        queued before it.
         """
+        cache = self._packed_graphs
+        if cache is not None:
+            served = cache.run(features, lengths, host_lengths)
+            if served is not None:
+                return served
         return self._model.forward_offline_packed(features, lengths, host_lengths)
 
     @torch.no_grad()
@@ -319,7 +376,22 @@ class ModelRunner:
         startup capture takes it.  Captured in :meth:`GraphedOfflineForward.plan`
         order.  A fixed-window frontend has one frame width, so only that is
         captured.  Returns the number of shapes captured.
+
+        A packing engine captures token buckets instead: every bucket up to the
+        tokens ``batch_sizes`` rows of ``max_frames`` frames give, or the whole
+        ladder (:meth:`PackedOfflineGraphs.prewarm`).
         """
+        packed = self._packed_graphs
+        if packed is not None:
+            if not packed.enabled:
+                return 0
+            up_to = None
+            if batch_sizes is not None and max_frames is not None:
+                seg = self._model.encoder.packed_extent([int(max_frames)], int(max_frames))
+                up_to = max(int(b) for b in batch_sizes) * int(seg.max_seg_len)
+            return packed.prewarm(
+                int(feat_dim), dtype, up_to=up_to, keep_free_bytes=int(keep_free_bytes)
+            )
         cache = self._offline_graphs
         if cache is None or not cache.enabled:
             return 0

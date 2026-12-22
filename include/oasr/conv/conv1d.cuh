@@ -131,8 +131,14 @@ __global__ void depthwiseConv1DKernel(
 //
 // Taps accumulate in the order depthwiseConv1DKernel's do over the same
 // segment with `fill` rows prepended, and a fill tap is the same product, so
-// the two agree bit for bit.  Grid: (max segment length, segments); a block
-// past its segment's end returns.
+// the two agree bit for bit.
+//
+// Grid, without `seq_ids`: (max segment length, segments), and a block past
+// its segment's end returns.  With `seq_ids` ([total], each row's segment):
+// one block per row, which takes its segment from `seq_ids` -- a launch then
+// has the rows as its only extent, so a CUDA graph captured at a row capacity
+// runs no idle block per segment slot and position.  A row whose id names no
+// segment, or one it does not lie in, is written as zero.
 template <typename T, int VecSize>
 __global__ void depthwiseConv1DVarlenKernel(
     const T* __restrict__ input,          // [total, channels]
@@ -140,15 +146,35 @@ __global__ void depthwiseConv1DVarlenKernel(
     const T* __restrict__ bias,           // [channels] or nullptr
     const T* __restrict__ fill,           // [channels] or nullptr
     const int* __restrict__ cu_seqlens,   // [segments + 1]
+    const int* __restrict__ seq_ids,      // [total] or nullptr
     T* __restrict__ output,               // [total, channels]
-    int channels, int kernel_size, int padding_left) {
-    const int t = blockIdx.x;  // position within the segment
-    const int start = cu_seqlens[blockIdx.y];
-    const int len = cu_seqlens[blockIdx.y + 1] - start;
+    int num_segs, int channels, int kernel_size, int padding_left) {
+    const int c_offset = threadIdx.x * VecSize;
+    int seg = blockIdx.y;
+    int t = blockIdx.x;  // position within the segment
+    if (seq_ids != nullptr) {
+        const int row = blockIdx.x;
+        seg = seq_ids[row];
+        bool inside = seg >= 0 && seg < num_segs;
+        if (inside) {
+            t = row - cu_seqlens[seg];
+            inside = t >= 0 && t < cu_seqlens[seg + 1] - cu_seqlens[seg];
+        }
+        if (!inside) {
+            Vec<T, VecSize> zero_vec;
+#pragma unroll
+            for (int v = 0; v < VecSize; v++) {
+                zero_vec[v] = static_cast<T>(0.0f);
+            }
+            zero_vec.store(output + static_cast<int64_t>(row) * channels + c_offset);
+            return;
+        }
+    }
+    const int start = cu_seqlens[seg];
+    const int len = cu_seqlens[seg + 1] - start;
     if (t >= len) {
         return;
     }
-    const int c_offset = threadIdx.x * VecSize;
 
     // Taps [0, k_start) fall before the segment; the rest read rows
     // [s_start, s_end) of it, and those past its end are skipped.
@@ -454,9 +480,12 @@ cudaError_t DepthwiseConv1D(const T* input, const T* weight, const T* bias, cons
  * @param bias        Optional bias [channels], nullptr to skip
  * @param fill        Optional left context [channels], nullptr for zero
  * @param cu_seqlens  [num_segs + 1] int32 segment boundaries in rows
+ * @param seq_ids     Optional [total] int32 segment of each row: one block per
+ *                    row, and max_seqlen unused; nullptr for one per position
  * @param output      Output [total, channels]
  * @param num_segs    Number of segments
  * @param max_seqlen  At least the longest segment: positions past it are not written
+ * @param total       Rows of input and output
  * @param channels    Number of channels
  * @param kernel_size Convolution kernel size
  * @param padding_left Taps before the current position
@@ -464,13 +493,16 @@ cudaError_t DepthwiseConv1D(const T* input, const T* weight, const T* bias, cons
  */
 template <typename T>
 cudaError_t DepthwiseConv1DVarlen(const T* input, const T* weight, const T* bias, const T* fill,
-                                  const int* cu_seqlens, T* output, int num_segs, int max_seqlen,
-                                  int channels, int kernel_size, int padding_left,
-                                  cudaStream_t stream) {
-    if (num_segs == 0 || max_seqlen == 0) {
+                                  const int* cu_seqlens, const int* seq_ids, T* output,
+                                  int num_segs, int max_seqlen, int total, int channels,
+                                  int kernel_size, int padding_left, cudaStream_t stream) {
+    dim3 grid_size(max_seqlen, num_segs);
+    if (seq_ids != nullptr) {
+        grid_size = dim3(total);
+    }
+    if (grid_size.x == 0 || grid_size.y == 0) {
         return cudaSuccess;
     }
-    dim3 grid_size(max_seqlen, num_segs);
     constexpr int kVecSize = VecTypeTrait<T>::VecSize;
     // Every operand is read in vectors, so every base must sit on one.
     const bool aligned =
@@ -480,10 +512,12 @@ cudaError_t DepthwiseConv1DVarlen(const T* input, const T* weight, const T* bias
         (fill == nullptr || oasr::isAligned<T, kVecSize>(fill));
     if (aligned && channels % kVecSize == 0 && (channels / kVecSize) <= 1024) {
         depthwiseConv1DVarlenKernel<T, kVecSize><<<grid_size, channels / kVecSize, 0, stream>>>(
-            input, weight, bias, fill, cu_seqlens, output, channels, kernel_size, padding_left);
+            input, weight, bias, fill, cu_seqlens, seq_ids, output, num_segs, channels,
+            kernel_size, padding_left);
     } else {
         depthwiseConv1DVarlenKernel<T, 1><<<grid_size, channels, 0, stream>>>(
-            input, weight, bias, fill, cu_seqlens, output, channels, kernel_size, padding_left);
+            input, weight, bias, fill, cu_seqlens, seq_ids, output, num_segs, channels,
+            kernel_size, padding_left);
     }
     return cudaGetLastError();
 }

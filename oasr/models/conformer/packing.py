@@ -21,15 +21,256 @@ three that mix frames keep each utterance -- a *segment* -- to itself:
 :func:`build_packed_layout` computes where every frame goes on the host, from
 host lengths, and sends the indices to the device in one copy: nothing in a
 packed forward reads the device back.
+
+Fixed extents
+-------------
+A CUDA graph replays the shapes it was captured with, so a packed forward that
+a graph serves runs at a :class:`PackedCapacity` -- a token count, segment
+slots, the longest segment the attention launch covers, and the stem's input
+frames -- whatever the batch.  :func:`layout_from_extent` lays a batch out at
+one: its tokens first, then the tokens that fill the row to capacity, which
+form segments of their own -- one, unless they are longer than a segment may
+be.  Every row of the forward then belongs to exactly one segment, so the
+padding is computed like an utterance -- finite, and kept from every real
+segment by the same isolation -- and nothing it holds reaches a real token.
+The segment slots past it are empty, which costs the attention launch idle
+blocks only; the convolution runs one block per row (``seq_ids``), so it has
+none.  A batch with no tokens at all is all padding, which is how a capture
+is taken before any batch has arrived.
+
+Planned in C++
+--------------
+Under a CUDA graph the planning is most of what the host does for a packed
+forward, and in numpy it is a few dozen array operations whose cost is their
+binding overhead: ~130 us of the step-loop thread per micro-batch at one row.
+``_C.packing`` (``csrc/packing/packed_layout.cc``) computes the extent and
+writes the layout in one call each.  The numpy code here is the reference and
+the fallback for a build without ``_C``; the two agree exactly
+(``tests/models/arch/test_conformer_packing.py``).  ``OASR_PACKING_NATIVE=0``
+forces the numpy planner, for an A/B or a rollback.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
-from typing import Callable, Sequence
+from typing import Callable, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+
+_INT32_MAX = 2**31 - 1
+
+#: The C++ planner, when ``_C`` was built; ``None`` plans in numpy (the reference).
+_NATIVE = None
+if os.environ.get("OASR_PACKING_NATIVE", "1") != "0":
+    try:
+        from oasr import _C as _oasr_C  # type: ignore[attr-defined]
+
+        _NATIVE = _oasr_C.packing
+    except (ImportError, AttributeError):  # pragma: no cover - a build without _C
+        _NATIVE = None
+
+#: ``0, 1, 2, ...``, shared and grown on demand: a layout's indices are offsets
+#: into it, so planning one allocates no ``arange`` of its own.
+_ARANGE = np.arange(1 << 16, dtype=np.int64)
+
+
+def _arange(n: int) -> np.ndarray:
+    global _ARANGE
+    if n > _ARANGE.size:
+        _ARANGE = np.arange(max(n, 2 * _ARANGE.size), dtype=np.int64)
+    return _ARANGE[:n]
+
+
+@dataclass(frozen=True)
+class PackedExtent:
+    """A micro-batch's packed shape, from its host lengths alone.
+
+    Cheap to compute, and all a caller needs to choose a capacity
+    (:meth:`PackedCapacity.holds`) before laying the batch out.
+
+    Attributes
+    ----------
+    lengths : ndarray
+        ``(B,)`` valid input frames per row, capped at ``input_width``.
+    out_frames : ndarray
+        ``(B,)`` encoder frames per row.
+    rows : ndarray
+        The rows with at least one encoder frame -- the segments -- in batch order.
+    input_width, rate, out_width : int
+        ``T_in`` of the padded features, the stem's stride, and the padded
+        output's frames per row.
+    num_tokens, max_seg_len, input_frames : int
+        The segments' encoder frames together, the longest segment's, and the
+        packed input row's frames (each segment's span rounded up to the rate).
+    """
+
+    lengths: np.ndarray
+    out_frames: np.ndarray
+    rows: np.ndarray
+    input_width: int
+    rate: int
+    out_width: int
+    num_tokens: int
+    max_seg_len: int
+    input_frames: int
+
+    @property
+    def batch(self) -> int:
+        return int(self.lengths.size)
+
+    @property
+    def num_segs(self) -> int:
+        return int(self.rows.size)
+
+
+def packed_extent(
+    lengths: Sequence[int],
+    input_width: int,
+    rate: int,
+    out_frames: Callable[[int], int],
+    conv_specs: Optional[Sequence[Tuple[int, int]]] = None,
+) -> PackedExtent:
+    """The packed shape of a batch of ``lengths`` input frames (see :func:`build_packed_layout`).
+
+    ``conv_specs`` -- the stem's ``(kernel, stride)`` per valid convolution,
+    which ``out_frames`` applies -- lets the C++ planner compute it.
+    """
+    if _NATIVE is not None and conv_specs is not None:
+        lens, outs, rows, n, tm, frames, width = _NATIVE.packed_extent(
+            [int(t) for t in lengths], int(input_width), int(rate), conv_specs
+        )
+        return PackedExtent(
+            lengths=lens,
+            out_frames=outs,
+            rows=rows,
+            input_width=int(input_width),
+            rate=int(rate),
+            out_width=width,
+            num_tokens=n,
+            max_seg_len=tm,
+            input_frames=frames,
+        )
+    lens = np.clip(np.asarray(lengths, dtype=np.int64), 0, input_width)
+    batch = int(lens.size)
+    outs = np.fromiter(map(out_frames, lens.tolist()), dtype=np.int64, count=batch)
+    rows = np.flatnonzero(outs > 0)
+    seg_out = outs[rows]
+    span = -(-lens[rows] // rate) * rate
+    return PackedExtent(
+        lengths=lens,
+        out_frames=outs,
+        rows=rows,
+        input_width=int(input_width),
+        rate=int(rate),
+        out_width=max(int(out_frames(int(input_width))), 0),
+        num_tokens=int(seg_out.sum()),
+        max_seg_len=int(seg_out.max()) if rows.size else 0,
+        input_frames=int(span.sum()),
+    )
+
+
+def segment_input_slack(rate: int, out_frames: Callable[[int], int]) -> int:
+    """Most input frames a segment's span holds past ``rate`` per encoder frame.
+
+    A segment of ``n`` input frames spans ``n`` rounded up to the rate and gives
+    ``out_frames(n)`` encoder frames, so the packed input row of ``S`` segments
+    and ``N`` encoder frames has at most ``rate * N + S * slack`` frames.  The
+    difference is periodic in ``n`` with period ``rate`` once ``out_frames``
+    steps by one per ``rate`` frames, so a few periods past the stem's window
+    find its maximum.
+    """
+    slack, first = 0, None
+    for n in range(1, 64 * rate + 1):
+        k = out_frames(n)
+        if k <= 0:
+            continue
+        first = n if first is None else first
+        slack = max(slack, -(-n // rate) * rate - rate * k)
+        if n >= first + 8 * rate:
+            break
+    return slack
+
+
+@dataclass(frozen=True)
+class PackedCapacity:
+    """The fixed extents of a packed forward: what a CUDA graph is captured at.
+
+    Attributes
+    ----------
+    tokens : int
+        Rows of the packed row ``N_cap``; a batch's tokens, then padding tokens.
+    rows : int
+        Batch rows whose lengths the layout carries (``out_lengths``).
+    segments : int
+        Segment slots: the batch's segments, the padding's, then empty ones.
+    seg_len : int
+        The longest segment the attention launch covers, padding included.
+    input_frames : int
+        Frames of the stem's input row.
+    """
+
+    tokens: int
+    rows: int
+    segments: int
+    seg_len: int
+    input_frames: int
+
+    def holds(self, extent: PackedExtent) -> bool:
+        """Whether ``extent`` lays out at this capacity (:func:`layout_from_extent`)."""
+        pad = self.tokens - extent.num_tokens
+        return (
+            pad >= 0
+            and extent.batch <= self.rows
+            and extent.num_segs + _pad_segments(pad, self.seg_len) <= self.segments
+            and extent.max_seg_len <= self.seg_len
+            and extent.input_frames <= self.input_frames
+        )
+
+    @property
+    def layout_words(self) -> int:
+        """int64 words of a layout at this capacity (:func:`layout_from_extent`'s ``into``)."""
+        return _layout_words(self.tokens, self.segments, self.rows, self.input_frames)
+
+
+def packed_capacity(
+    tokens: int,
+    rows: int,
+    seg_len: int,
+    rate: int,
+    out_frames: Callable[[int], int],
+) -> PackedCapacity:
+    """The capacity for ``tokens`` packed tokens from at most ``rows`` batch rows.
+
+    One segment slot per row a batch can have -- never more than its tokens --
+    and one for the padding, or as many as a row of padding alone needs; the
+    attention launch covers ``seg_len`` positions, no more than the tokens; the
+    stem's input row holds what the most segments' spans can
+    (:func:`segment_input_slack`).
+    """
+    tokens, rows = max(1, int(tokens)), max(1, int(rows))
+    seg_len = max(1, min(int(seg_len), tokens))
+    segs = min(rows, tokens)
+    return PackedCapacity(
+        tokens=tokens,
+        rows=rows,
+        segments=max(segs, _pad_segments(tokens, seg_len)) + 1,
+        seg_len=seg_len,
+        input_frames=rate * tokens + segs * segment_input_slack(rate, out_frames),
+    )
+
+
+def _pad_segments(pad: int, seg_len: int) -> int:
+    """Segments ``pad`` padding tokens form, none longer than ``seg_len``."""
+    return -(-pad // seg_len) if pad > 0 else 0
+
+
+def _layout_words(tokens: int, segments: int, rows: int, input_frames: int) -> int:
+    # ``unpack_index`` (int64), then the int32 arrays: stem index, positions,
+    # segment ids, cu_seqlens, output lengths, input index.
+    n32 = 3 * tokens + segments + 1 + rows + input_frames
+    return tokens + (n32 + 1) // 2
 
 
 @dataclass(frozen=True)
@@ -37,7 +278,9 @@ class PackedLayout:
     """Where every utterance's frames sit in one packed forward.
 
     A segment is a batch row with at least one encoder frame, in batch order: a
-    row too short to give one has none, and its output row is all padding.
+    row too short to give one has none, and its output row is all padding.  At
+    a capacity the row continues past the batch's tokens with padding tokens,
+    one more segment, and empty segment slots after it.
 
     Attributes
     ----------
@@ -46,28 +289,32 @@ class PackedLayout:
     out_width : int
         Encoder frames per row of the padded output: the padded forward's width.
     num_segs : int
-        ``S``, the segments.
+        ``S``, the segment slots the forward launches over.
     num_tokens : int
-        ``N``, the encoder frames of all segments together.
+        ``N``, the rows of the packed row, padding tokens included.
+    valid_tokens : int
+        The batch's own tokens: the first ``valid_tokens`` rows.
     max_seg_len : int
-        The longest segment's encoder frames.
+        The longest segment the forward's attention covers.
     input_frames : int
         Frames of the packed input row the stem runs on.
     cu_seqlens : Tensor
         ``(S + 1,)`` int32: segment ``s`` is rows ``[cu_seqlens[s],
         cu_seqlens[s + 1])`` of the packed row.
     positions : Tensor
-        ``(N,)`` int64: each token's position within its segment.
+        ``(N,)`` int32: each token's position within its segment.
+    seq_ids : Tensor
+        ``(N,)`` int32: each token's segment.
     input_index : Tensor
-        ``(input_frames,)`` int64: the flat ``b * T_in + t`` row of the padded
+        ``(input_frames,)`` int32: the flat ``b * T_in + t`` row of the padded
         ``(B, T_in, F)`` features each frame of the packed input row is read
-        from.  A frame between two segments reads any row: no kept output
-        reads it.
+        from.  A frame between two segments, or past the last, reads any row:
+        no kept output reads it.
     stem_index : Tensor
-        ``(N,)`` int64: the row of the stem's output each token is.
+        ``(N,)`` int32: the row of the stem's output each token is.
     unpack_index : Tensor
-        ``(N,)`` int64: the flat ``b * out_width + t`` row of the padded
-        output each token goes to.
+        ``(valid_tokens,)`` int64: the flat ``b * out_width + t`` row of the
+        padded output each of the batch's tokens goes to.
     out_lengths : Tensor
         ``(B,)`` int32 encoder frames per batch row.
     """
@@ -76,10 +323,12 @@ class PackedLayout:
     out_width: int
     num_segs: int
     num_tokens: int
+    valid_tokens: int
     max_seg_len: int
     input_frames: int
     cu_seqlens: torch.Tensor
     positions: torch.Tensor
+    seq_ids: torch.Tensor
     input_index: torch.Tensor
     stem_index: torch.Tensor
     unpack_index: torch.Tensor
@@ -93,7 +342,7 @@ def build_packed_layout(
     out_frames: Callable[[int], int],
     device: torch.device,
 ) -> PackedLayout:
-    """The layout of one packed forward, from host lengths.
+    """The layout of one packed forward, from host lengths, at the batch's own extents.
 
     Parameters
     ----------
@@ -112,62 +361,156 @@ def build_packed_layout(
         Where the indices go.  On CUDA they are copied from page-locked memory,
         asynchronously, in one copy.
     """
-    lens = np.minimum(np.maximum(np.asarray(lengths, dtype=np.int64), 0), input_width)
-    batch = int(lens.size)
-    outs = np.fromiter((out_frames(int(t)) for t in lens), dtype=np.int64, count=batch)
-    out_width = max(int(out_frames(int(input_width))), 0)
-    rows = np.flatnonzero(outs > 0)
-    seg_in, seg_out = lens[rows], outs[rows]
-    num_segs = int(rows.size)
-    num_tokens = int(seg_out.sum())
-    max_seg = int(seg_out.max()) if num_segs else 0
+    return layout_from_extent(packed_extent(lengths, input_width, rate, out_frames), device)
 
-    # Each segment starts at a multiple of the stride, and takes whole strides.
-    span = -(-seg_in // rate) * rate
+
+def _fill_layout_numpy(
+    ext: PackedExtent, n_cap: int, s_cap: int, b_cap: int, f_cap: int, tm_cap: int, buf: np.ndarray
+) -> None:
+    """The reference planner: ``ext`` laid out at the given extents into ``buf``.
+
+    ``buf`` holds ``_layout_words(n_cap, s_cap, b_cap, f_cap)`` int64 words:
+    ``unpack`` int64[n_cap], then as int32 ``stem | positions | seq_ids``
+    [n_cap each], ``cu_seqlens`` [s_cap + 1], ``out_lengths`` [b_cap] and
+    ``input_index`` [f_cap].  ``_C.packing.fill_layout`` writes the same.
+    """
+    N, S, B = ext.num_tokens, ext.num_segs, ext.batch
+    unpack = buf[:n_cap]
+    i32 = buf[n_cap:].view(np.int32)
+    o_cu = 3 * n_cap
+    o_olen = o_cu + s_cap + 1
+    o_inp = o_olen + b_cap
+    stem, pos, sid = i32[:n_cap], i32[n_cap : 2 * n_cap], i32[2 * n_cap : o_cu]
+    cu, olen, inp = i32[o_cu:o_olen], i32[o_olen:o_inp], i32[o_inp : o_inp + f_cap]
+
+    # Each index is the token's offset in the row plus a per-segment term, so
+    # every one is a single ``repeat`` of that term over the segments' tokens.
+    rows = ext.rows
+    seg_out = ext.out_frames[rows]
+    span = -(-ext.lengths[rows] // ext.rate) * ext.rate
     in_off = np.cumsum(span) - span
-    input_frames = int(span.sum())
-    cu = np.zeros(num_segs + 1, dtype=np.int64)
-    np.cumsum(seg_out, out=cu[1:])
-
-    # One int64 buffer: the four indices, then the int32 cu_seqlens and lengths.
-    n32 = num_segs + 1 + batch
-    sizes = (input_frames, num_tokens, num_tokens, num_tokens)
-    pinned = device.type == "cuda"
-    host = torch.empty(sum(sizes) + (n32 + 1) // 2, dtype=torch.int64, pin_memory=pinned)
-    buf = host.numpy()
-    ends = np.cumsum(sizes)
-    in_idx, stem_idx, pos, unpack_idx = np.split(buf[: ends[-1]], ends[:-1])
-    i32 = buf[ends[-1] :].view(np.int32)
-
+    F = ext.input_frames
+    ar = _arange(max(N, F, n_cap - N + 1))
+    cu[0] = 0
+    np.cumsum(seg_out, out=cu[1 : S + 1])
+    start = cu[:S].astype(np.int64)
+    np.subtract(ar[:N], np.repeat(start, seg_out), out=pos[:N], casting="unsafe")
+    sid[:N] = np.repeat(ar[:S], seg_out)
+    np.add(ar[:N], np.repeat(in_off // ext.rate - start, seg_out), out=stem[:N], casting="unsafe")
+    np.add(ar[:N], np.repeat(rows * ext.out_width - start, seg_out), out=unpack[:N])
     # A frame past its segment's span reads on into the next row, or the last
     # frame of the batch: the value is never used, the read must only be valid.
-    np.add(
-        np.repeat(rows * input_width - in_off, span),
-        np.arange(input_frames),
-        out=in_idx,
-    )
-    np.minimum(in_idx, max(batch * input_width - 1, 0), out=in_idx)
-    seg_of = np.repeat(np.arange(num_segs), seg_out)
-    np.subtract(np.arange(num_tokens), cu[:-1][seg_of], out=pos)
-    np.add(pos, (in_off // rate)[seg_of], out=stem_idx)
-    np.add(pos, (rows * out_width)[seg_of], out=unpack_idx)
-    i32[: num_segs + 1] = cu
-    i32[num_segs + 1 : n32] = outs
+    flat = np.repeat(rows * ext.input_width - in_off, span)
+    np.add(flat, ar[:F], out=flat)
+    np.minimum(flat, max(B * ext.input_width - 1, 0), out=inp[:F], casting="unsafe")
+    olen[:B] = ext.out_frames
+    # The capacity's padding: tokens in segments of their own, at most
+    # ``tm_cap`` long; empty slots after them; input frames that read row 0;
+    # and rows of no length.
+    pad = n_cap - N
+    k = _pad_segments(pad, tm_cap)
+    if pad:
+        stem[N:] = 0
+        unpack[N:] = 0
+        if k == 1:
+            pos[N:] = ar[:pad]
+            sid[N:] = S
+            cu[S + 1] = n_cap
+        else:
+            np.remainder(ar[:pad], tm_cap, out=pos[N:], casting="unsafe")
+            np.add(ar[:pad] // tm_cap, S, out=sid[N:], casting="unsafe")
+            cu[S + 1 : S + k + 1] = N + np.minimum(ar[1 : k + 1] * tm_cap, pad)
+    cu[S + k + 1 :] = n_cap
+    olen[B:] = 0
+    inp[F:] = 0
 
-    dev = host.to(device, non_blocking=True) if pinned else host
-    views = torch.split(dev[: int(ends[-1])], list(sizes))
-    dev32 = dev[int(ends[-1]) :].view(torch.int32)
+
+def layout_from_extent(
+    extent: PackedExtent,
+    device: torch.device,
+    capacity: Optional[PackedCapacity] = None,
+    into: Optional[torch.Tensor] = None,
+) -> PackedLayout:
+    """Lay ``extent``'s batch out, at its own extents or at ``capacity``.
+
+    At a capacity the batch's tokens are followed by padding tokens up to
+    ``capacity.tokens``: more segments -- one, unless the padding is longer
+    than ``capacity.seg_len`` -- with positions from 0 and the stem's first row
+    for every token, so they compute like short utterances that nothing reads.
+    The segment slots after them are empty, and the input frames past the
+    batch's read row 0.  The forward then launches at the capacity whatever the
+    batch.
+
+    ``into`` is a device buffer of at least ``capacity.layout_words`` int64
+    words -- a captured graph's static input -- that the indices are copied
+    into, and that the returned tensors view.  Without it they get a buffer of
+    their own.  Either way the copy is one, from page-locked memory on CUDA.
+    """
+    ext = extent
+    N, S, B = ext.num_tokens, ext.num_segs, ext.batch
+    if capacity is None:
+        n_cap, s_cap, b_cap, f_cap, tm_cap = N, S, B, ext.input_frames, ext.max_seg_len
+    else:
+        if not capacity.holds(ext):
+            raise ValueError(f"a batch of {N} tokens in {S} segments does not fit {capacity}")
+        n_cap, s_cap, b_cap = capacity.tokens, capacity.segments, capacity.rows
+        f_cap, tm_cap = capacity.input_frames, capacity.seg_len
+    if max(B * ext.input_width, B * ext.out_width, f_cap) > _INT32_MAX:
+        raise ValueError("a packed layout indexes its rows in int32")
+
+    words = _layout_words(n_cap, s_cap, b_cap, f_cap)
+    pinned = device.type == "cuda"
+    host = torch.empty(words, dtype=torch.int64, pin_memory=pinned)
+    if _NATIVE is not None:
+        _NATIVE.fill_layout(
+            ext.lengths,
+            ext.out_frames,
+            ext.rows,
+            ext.input_width,
+            ext.rate,
+            ext.out_width,
+            n_cap,
+            s_cap,
+            b_cap,
+            f_cap,
+            tm_cap,
+            host,
+        )
+    else:
+        _fill_layout_numpy(ext, n_cap, s_cap, b_cap, f_cap, tm_cap, host.numpy())
+    o_cu = 3 * n_cap
+    o_olen = o_cu + s_cap + 1
+    o_inp = o_olen + b_cap
+
+    if into is not None:
+        if into.dtype != torch.int64 or into.numel() < words:
+            raise ValueError(
+                f"a layout needs {words} int64 words, `into` is {into.shape} {into.dtype}"
+            )
+        dev = into[:words]
+        dev.copy_(host, non_blocking=pinned)
+    else:
+        dev = host.to(device, non_blocking=True) if pinned else host
+    dev32 = dev[n_cap:].view(torch.int32)
+    stem_t, pos_t, sid_t = dev32[:n_cap], dev32[n_cap : 2 * n_cap], dev32[2 * n_cap : o_cu]
+    cu_t, olen_t, inp_t = (
+        dev32[o_cu:o_olen],
+        dev32[o_olen : o_olen + B],
+        dev32[o_inp : o_inp + f_cap],
+    )
     return PackedLayout(
-        batch=batch,
-        out_width=out_width,
-        num_segs=num_segs,
-        num_tokens=num_tokens,
-        max_seg_len=max_seg,
-        input_frames=input_frames,
-        cu_seqlens=dev32[: num_segs + 1],
-        positions=views[2],
-        input_index=views[0],
-        stem_index=views[1],
-        unpack_index=views[3],
-        out_lengths=dev32[num_segs + 1 : n32],
+        batch=B,
+        out_width=ext.out_width,
+        num_segs=s_cap,
+        num_tokens=n_cap,
+        valid_tokens=N,
+        max_seg_len=tm_cap,
+        input_frames=f_cap,
+        cu_seqlens=cu_t,
+        positions=pos_t,
+        seq_ids=sid_t,
+        input_index=inp_t,
+        stem_index=stem_t,
+        unpack_index=dev[:N],
+        out_lengths=olen_t,
     )

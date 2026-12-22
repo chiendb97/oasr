@@ -61,14 +61,17 @@ Frame bucketing (the T axis) -- **the only real lever, and nearly free.**
     :attr:`GraphedOfflineForward.pad_overhead` reports what it cost rather than
     leaving it assumed.
 
-Sequence packing -- **not served here.**
+Sequence packing -- **served by a cache of its own.**
     A packed micro-batch is one gapless row of its utterances' frames
     (``forward_offline_packed``), so its shape is a token count and a longest
-    segment, not a ``(B, T)`` pair: no key of this cache describes it.  It runs
-    eager, and is not counted here.  Capturing it needs keys of its own rather
-    than more buckets in this cache; its layout is planned on the host
-    (:func:`~oasr.models.conformer.packing.build_packed_layout`) from the
-    exact frame counts the frontend declares, and reaches the device in one copy.
+    segment, not a ``(B, T)`` pair: no key of this cache describes it.  An
+    engine that packs builds :class:`~oasr.engine.packed_graph.PackedOfflineGraphs`
+    in place of this cache: one graph per token bucket, every batch run at its
+    bucket's capacity whether a graph serves it or not, with the capture modes,
+    cap, eviction, deferral, memory budget and counters of this one.  Its layout
+    is planned on the host (:func:`~oasr.models.conformer.packing.layout_from_extent`)
+    from the exact frame counts the frontend declares, and reaches the device in
+    one copy.
 
 So the shipped answer is: the space was small to begin with, frame granularity
 is what bounds it, and everything that misses falls back to eager and is

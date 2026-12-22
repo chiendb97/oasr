@@ -80,7 +80,11 @@
         "gapless row (enable_sequence_packing): no layer computes a padded",
         "frame, and no utterance reads another's frames. Recorded on an H100,",
         "where the counts are the padded row's and every one of 2703",
-        "LibriSpeech dev-clean transcripts matched the padded forward's."
+        "LibriSpeech dev-clean transcripts matched the padded forward's.",
+        "With offline graphs on, as here, the packed forward replays a CUDA",
+        "graph per token bucket (oasr/engine/packed_graph.py); re-measured",
+        "through them, the counts are these and no transcript differs from",
+        "the padded row's."
       ]
     },
     {
