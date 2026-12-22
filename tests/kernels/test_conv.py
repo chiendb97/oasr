@@ -353,6 +353,82 @@ class TestDepthwiseConv1DVarlen:
                 ref = oasr.depthwise_conv1d(segment, weight, bias, (left, right))
             assert torch.equal(out[start:end], ref[0])
 
+    @staticmethod
+    def _seq_ids(cu, total):
+        """Each row's segment, ``-1`` past the last one."""
+        ids = torch.full((total,), -1, dtype=torch.int32)
+        bounds = cu.tolist()
+        for s, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
+            ids[start:end] = s
+        return ids.to(cu.device)
+
+    @pytest.mark.parametrize("channels", [256, 13])
+    @pytest.mark.parametrize("kernel_size,padding", [(15, (14, 0)), (15, (7, 7)), (3, (1, 1))])
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_one_block_per_row_is_the_per_segment_launch(
+        self, channels, kernel_size, padding, dtype
+    ):
+        """``seq_ids`` changes the grid, not a value: bit for bit the same rows,
+        and the rows past the last segment -- a capacity's padding -- zero."""
+        torch.manual_seed(3)
+        x, cu = self._segments(self.LENGTHS, channels, dtype)
+        total = int(cu[-1])
+        padded = torch.cat((x, torch.randn(9, channels, device="cuda", dtype=dtype)))
+        weight = torch.randn(kernel_size, channels, device="cuda", dtype=dtype) * 0.3
+        bias = torch.randn(channels, device="cuda", dtype=dtype)
+        fill = torch.randn(channels, device="cuda", dtype=dtype)
+
+        by_segment = oasr.depthwise_conv1d_varlen(
+            x, weight, bias, padding, cu_seqlens=cu, max_seqlen=max(self.LENGTHS), fill=fill
+        )
+        by_row = oasr.depthwise_conv1d_varlen(
+            padded,
+            weight,
+            bias,
+            padding,
+            cu_seqlens=cu,
+            max_seqlen=0,
+            fill=fill,
+            seq_ids=self._seq_ids(cu, total + 9),
+        )
+        assert torch.equal(by_row[:total], by_segment)
+        assert torch.equal(by_row[total:], torch.zeros_like(by_row[total:]))
+
+    def test_a_row_its_id_does_not_hold_is_zero(self):
+        """An id past the segments, or naming a segment the row is not in, is
+        written as zero rather than read out of bounds."""
+        x, cu = self._segments([4, 3], 64, torch.float16)
+        weight = torch.randn(3, 64, device="cuda", dtype=torch.float16)
+        ids = torch.tensor([0, 0, 0, 0, 1, 7, 0], device="cuda", dtype=torch.int32)
+        out = oasr.depthwise_conv1d_varlen(
+            x, weight, None, 1, cu_seqlens=cu, max_seqlen=0, seq_ids=ids
+        )
+        ref = oasr.depthwise_conv1d_varlen(x, weight, None, 1, cu_seqlens=cu, max_seqlen=4)
+        assert torch.equal(out[:5], ref[:5])
+        assert torch.equal(out[5:], torch.zeros_like(out[5:]))
+
+    def test_seq_ids_must_cover_every_row(self):
+        x, cu = self._segments([5], 64, torch.float16)
+        weight = torch.randn(3, 64, device="cuda", dtype=torch.float16)
+        ids = torch.zeros(4, device="cuda", dtype=torch.int32)
+        with pytest.raises(Exception, match="one entry per row"):
+            oasr.depthwise_conv1d_varlen(
+                x, weight, None, 1, cu_seqlens=cu, max_seqlen=5, seq_ids=ids
+            )
+
+    def test_one_block_per_row_takes_more_segments_than_a_grid_has_rows(self):
+        """The 65535-segment limit is the per-segment grid's; a launch by row has none."""
+        weight = torch.randn(3, 64, device="cuda", dtype=torch.float16)
+        cu = torch.arange(70001, device="cuda", dtype=torch.int32)
+        x = torch.randn(70000, 64, device="cuda", dtype=torch.float16)
+        ids = torch.arange(70000, device="cuda", dtype=torch.int32)
+        out = oasr.depthwise_conv1d_varlen(
+            x, weight, None, 1, cu_seqlens=cu, max_seqlen=0, seq_ids=ids
+        )
+        # Every segment is one row, so only the centre tap reads it.
+        ref = (x.float() * weight[1].float()).to(torch.float16)
+        assert torch.equal(out, ref)
+
     def test_destination_passing_and_rows_outside_every_segment(self):
         """``out`` is written in place, and only the segments' rows of it."""
         x, cu = self._segments([5, 9], 64, torch.float16)
@@ -398,6 +474,23 @@ class TestDepthwiseConv1DVarlen:
         torch.testing.assert_close(
             kernel.index_select(0, rows), torch_path.index_select(0, rows), rtol=1e-2, atol=1e-2
         )
+
+    def test_the_layer_torch_path_agrees_by_row(self):
+        """With ``seq_ids`` both paths zero the rows outside every segment."""
+        from oasr.layers._backend import layers_backend_override
+        from oasr.layers.conv import DepthwiseConv1d
+
+        torch.manual_seed(2)
+        layer = DepthwiseConv1d(64, 15).to("cuda", torch.float16)
+        x, cu = self._segments(self.LENGTHS, 64, torch.float16)
+        x = torch.cat((x, torch.randn(5, 64, device="cuda", dtype=torch.float16)))
+        ids = self._seq_ids(cu, x.size(0))
+        fill = torch.randn(64, device="cuda", dtype=torch.float16)
+        kernel = layer.forward_varlen(x, cu, 0, fill=fill, padding=(14, 0), seq_ids=ids)
+        with layers_backend_override("torch"):
+            torch_path = layer.forward_varlen(x, cu, 0, fill=fill, padding=(14, 0), seq_ids=ids)
+        torch.testing.assert_close(kernel, torch_path, rtol=1e-2, atol=1e-2)
+        assert torch.equal(kernel[-5:], torch.zeros_like(kernel[-5:]))
 
 
 class TestCausalConv1D:

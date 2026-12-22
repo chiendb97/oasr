@@ -377,6 +377,7 @@ class DepthwiseConv1d(nn.Module):
         max_seqlen: int,
         fill: torch.Tensor | None = None,
         padding: tuple[int, int] | None = None,
+        seq_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Convolve each segment of sequence-packed rows as if it were alone.
 
@@ -392,6 +393,12 @@ class DepthwiseConv1d(nn.Module):
         and must be length-preserving (``left + right == kernel_size - 1``): the
         output keeps the input's packing.  Rows outside every segment are not
         written.
+
+        ``seq_ids`` (``(total,)`` int32, each row's segment) launches the kernel
+        one block per row, so its only extent is the row count: a CUDA graph
+        captured at a row capacity then runs no idle block per empty segment
+        slot (see :func:`oasr.depthwise_conv1d_varlen`).  The values are the
+        same; a row outside every segment is then zero.
         """
         left, right = self.padding if padding is None else padding
         if left + right != self.kernel_size - 1:
@@ -412,9 +419,10 @@ class DepthwiseConv1d(nn.Module):
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
                 fill=fill,
+                seq_ids=seq_ids,
             )
         # The reference: one dense call per segment, its left context prepended.
-        out = torch.empty_like(x)
+        out = torch.empty_like(x) if seq_ids is None else torch.zeros_like(x)
         bounds = cu_seqlens.tolist()
         for start, end in zip(bounds[:-1], bounds[1:]):
             if end == start:

@@ -1,0 +1,71 @@
+// Copyright 2024 OASR Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Host planning of a sequence-packed encoder row: the batch's packed extent and
+// the layout of indices the packed forward reads (oasr/models/conformer/packing.py).
+//
+// It lives in C++ because a CUDA graph leaves the planning as most of what the
+// host does for a packed forward.  In numpy the layout is ~40 array operations,
+// each costing its binding overhead rather than its arithmetic: ~130 us per
+// micro-batch on the step-loop thread at one row, which is what serving a lone
+// request pays.  Here it is one pass over the tokens and the input frames.
+//
+// The numpy implementation stays the reference: the two must agree exactly
+// (tests/models/arch/test_conformer_packing.py), and it serves a build without
+// ``_C``.  No torch: this is integer arithmetic on caller-owned buffers.
+
+#pragma once
+
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+namespace oasr {
+namespace packing {
+
+/// ``(kernel, stride)`` of each valid convolution of a subsampling stem, in order.
+using ConvSpecs = std::vector<std::pair<int64_t, int64_t>>;
+
+/// Output frames of ``frames`` valid input frames through ``specs``: the frames
+/// whose whole window is valid, as Python computes them (floor division).
+int64_t outputFrames(int64_t frames, const ConvSpecs& specs);
+
+/// The packed shape of a batch (``PackedExtent``).
+struct Extent {
+    std::vector<int64_t> lengths;     ///< input frames per row, clamped to [0, input_width]
+    std::vector<int64_t> out_frames;  ///< encoder frames per row
+    std::vector<int64_t> rows;        ///< rows with at least one encoder frame: the segments
+    int64_t num_tokens = 0;
+    int64_t max_seg_len = 0;
+    int64_t input_frames = 0;  ///< the stem's input row: each segment's span rounded to ``rate``
+    int64_t out_width = 0;     ///< ``outputFrames(input_width)``, at least 0
+};
+
+Extent packedExtent(const std::vector<int64_t>& lengths, int64_t input_width, int64_t rate,
+                    const ConvSpecs& specs);
+
+/// Sizes a layout is laid out at: the batch's own, or a capacity's.
+struct LayoutDims {
+    int64_t tokens;        ///< ``num_tokens`` of the layout (>= the batch's)
+    int64_t segments;      ///< segment slots (>= the batch's segments, plus the padding's)
+    int64_t rows;          ///< batch rows the out-lengths slot holds (>= the batch's)
+    int64_t input_frames;  ///< the stem's input row (>= the batch's)
+    int64_t seg_len;       ///< longest segment; padding tokens are cut to it
+};
+
+/// int64 words of a layout at ``dims`` (``_layout_words`` in packing.py).
+int64_t layoutWords(const LayoutDims& dims);
+
+/// Writes the layout of a batch into ``words`` (``layoutWords(dims)`` int64s):
+/// ``unpack`` int64[tokens], then as int32 ``stem | positions | seq_ids``
+/// [tokens each], ``cu_seqlens`` [segments + 1], ``out_lengths`` [rows] and
+/// ``input_index`` [input_frames] -- the order and the values of
+/// ``layout_from_extent``.  ``lengths`` / ``out_frames`` have ``batch`` entries
+/// and ``rows`` ``num_rows``, all as ``packedExtent`` gives them.  The caller
+/// has checked that ``dims`` holds the batch.
+void fillLayout(const int64_t* lengths, const int64_t* out_frames, int64_t batch,
+                const int64_t* rows, int64_t num_rows, int64_t input_width, int64_t rate,
+                int64_t out_width, const LayoutDims& dims, int64_t* words);
+
+}  // namespace packing
+}  // namespace oasr

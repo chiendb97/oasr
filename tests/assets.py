@@ -244,9 +244,12 @@ _ASSET_LIST: List[Asset] = [
     Asset(
         env="OASR_C",
         kind=BUILD,
-        what="the compiled oasr._C extension (CPU decoders, word alignment, feature appends)",
+        what=(
+            "the compiled oasr._C extension (CPU decoders, word alignment, feature appends, "
+            "packed-layout planning)"
+        ),
         module="oasr._C",
-        attrs=("alignment", "decoder", "streaming"),
+        attrs=("alignment", "decoder", "packing", "streaming"),
         how="pip install -e . builds it; a fresh checkout or `git clean -x` has none",
     ),
     Asset(

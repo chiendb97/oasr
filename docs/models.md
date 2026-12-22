@@ -308,14 +308,19 @@ segment, without gap frames:
 
 The layout -- `cu_seqlens`, per-token positions and the gathers that place
 the stem's input, its outputs and the hidden states -- is planned on the host
-(`packing.build_packed_layout`) and reaches the device in one pinned copy. The
+(`packing.layout_from_extent`) and reaches the device in one pinned copy. The
 executor passes the rows' frame counts from admission when the frontend
 declares them exact (`ExtractorSpec.frame_counter`; Kaldi fbank and MFCC with
 `snip_edges`), so the plan never reads the lengths back. Without them the
 forward reads them back, which waits for whatever is queued ahead of it. The
 hidden states are scattered back to `(B, T', D)` for the head and the decoders.
 
-A packed forward is eager. Grouped-query attention is not packed
+With the engine's offline graphs on, the packed forward is captured by token
+count. Each bucket runs at a fixed capacity, and the padding that fills it
+forms segments of its own (`packing.PackedCapacity`). A batch runs at its
+bucket's capacity whether a graph serves it or not; see
+[engine.md](engine.md), *The packed forward is captured by token count*.
+Grouped-query attention is not packed
 (`supports_packing` is false), and the engine refuses `enable_sequence_packing`
 at construction for an encoder that cannot pack.
 `tests/models/arch/test_conformer_packing.py` checks each layer against a row

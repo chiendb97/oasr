@@ -487,6 +487,42 @@ class BaseEncoder(nn.Module, ABC):
         del xs, xs_lens, host_lens
         raise NotImplementedError(f"{type(self).__name__} does not support sequence packing")
 
+    # -- packing at fixed extents (the packed CUDA graphs) ----------------------
+    # An encoder with ``supports_packing`` implements these four as well: the
+    # engine's packed graph cache plans a batch's packed shape on the host
+    # (``packed_extent``), picks a fixed ``packed_capacity`` for it, lays the
+    # batch out at that capacity into a graph's static buffer
+    # (``packed_layout``), and replays ``forward_packed_row`` -- the whole
+    # forward over one packed input row, which reads no device value on the
+    # host.  The objects are the encoder's own; the engine reads only the
+    # attributes :mod:`oasr.models.conformer.packing` documents.
+
+    def packed_extent(self, lengths: Sequence[int], input_width: int) -> Any:
+        """The packed shape of rows of ``lengths`` valid input frames, on the host."""
+        del lengths, input_width
+        raise NotImplementedError(f"{type(self).__name__} does not support sequence packing")
+
+    def packed_capacity(self, tokens: int, rows: int, seg_len: int) -> Any:
+        """Fixed packed extents for ``tokens`` tokens from at most ``rows`` rows."""
+        del tokens, rows, seg_len
+        raise NotImplementedError(f"{type(self).__name__} does not support sequence packing")
+
+    def packed_layout(
+        self,
+        extent: Any,
+        device: torch.device,
+        capacity: Any = None,
+        into: Optional[torch.Tensor] = None,
+    ) -> Any:
+        """Lay ``extent`` out on ``device``, at its own extents or at ``capacity``."""
+        del extent, device, capacity, into
+        raise NotImplementedError(f"{type(self).__name__} does not support sequence packing")
+
+    def forward_packed_row(self, x: torch.Tensor, layout: Any) -> torch.Tensor:
+        """The encoder over one packed input row → ``(1, layout.num_tokens, D)``."""
+        del x, layout
+        raise NotImplementedError(f"{type(self).__name__} does not support sequence packing")
+
     # -- introspection used to build CacheSpec ------------------------------
     @property
     @abstractmethod
@@ -961,6 +997,30 @@ class BaseAsrModel(nn.Module, ABC):
         """Sequence-packing offline forward → ``(log_probs, out_lengths)``."""
         hidden, out_lengths = self.encode_offline_packed(features, lengths, host_lengths)
         return self.head(hidden), out_lengths
+
+    def encode_packed_row(self, row: torch.Tensor, layout: Any) -> torch.Tensor:
+        """The encoder over one packed input row → ``(1, N, D)`` hidden, every token's.
+
+        The fixed-extent half of :meth:`encode_offline_packed`: ``row`` is the
+        packed input row ``layout`` describes, and nothing is unpacked.  What
+        the engine's packed CUDA graphs capture.
+        """
+        return self.encoder.forward_packed_row(row, layout)
+
+    def forward_packed_row(
+        self, row: torch.Tensor, layout: Any, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """:meth:`encode_packed_row` and the head → ``(1, N, V)`` log-probs, every token's.
+
+        ``out`` is as in :meth:`forward_offline`: where a head that declares
+        :attr:`BaseHead.takes_out` writes them.
+        """
+        hidden = self.encode_packed_row(row, layout)
+        if out is not None and getattr(self.head, "takes_out", False):
+            log_probs: torch.Tensor = self.head(hidden, out=out)
+        else:
+            log_probs = self.head(hidden)
+        return log_probs
 
     def forward_chunk_paged(
         self,

@@ -165,6 +165,30 @@ policy (`"window"`, `"bucket"`, `"sjf"`):
 
   A configured `max_offline_pad_ratio` tighter than it is kept. `None` turns
   it off.
+- **Neither guard applies under sequence packing.** When the packed forward
+  serves the decode family (`enable_sequence_packing`, a family that reads
+  log-probs), no layer computes a padded frame, so the engine switches the
+  scheduler to padding-free selection (`Scheduler.set_offline_padding_free`):
+  the policy sees `max_offline_pad_ratio = 0` and no backlog guard, and a batch
+  is as wide as `max_batch_size`, the partitioner's `max_packed_frames` and the
+  pipeline share below allow. `max_batch_frames` and every other bound still
+  apply, and the policy reads the rest of the configuration live.
+- **A packed selection takes its share of the pipeline.** The pipelined offline
+  tick forwards the batch staged last tick, stages the next and collects the one
+  before, so a closed loop's requests sit in three groups that move up a stage
+  each tick. A selection that takes the whole queue keeps whatever split the
+  groups had, and once one is empty the pipeline drains: every request returns
+  together and the next tick collates with the GPU idle. The padded guards
+  happen to prevent that by leaving requests queued; without them, the token
+  budget's uneven split of a drained queue (64 requests into 46 + 18 at 8192
+  tokens) empties a group again. So under packing the executor passes
+  `ceil(load / stages)` rows as the selection's `limit`
+  (`OfflineExecutor._pipeline_share`): three stages with the decode read-back
+  overlapped, two without, and the load is every offline request the engine
+  holds, a front-end's intake included. A share under 8 rows is not applied, and
+  a lighter load runs one batch at a time. U2++ on an H100 at 64 closed-loop
+  clients drained 17 times in 112 ticks without it, and once in 129 with it, at
+  1.21x the throughput.
 
 Padding costs little while the host is the bottleneck, because a step's host
 cost does not depend on how many rows are padding. Once the GPU is the

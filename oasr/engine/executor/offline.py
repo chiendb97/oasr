@@ -67,6 +67,13 @@ logger = logging.getLogger(__name__)
 #: next tick admits regardless, so admission cannot starve indefinitely.
 _MAX_SKIPPED_ADMITS = 8
 
+#: The narrowest batch :meth:`OfflineExecutor._pipeline_share` splits a packed
+#: load into.  Below it a split costs more per-tick host work than the overlap
+#: it buys, and the selection takes the whole queue instead: measured on U2++,
+#: 16 closed-loop clients ran 1.07x faster as one batch than as two of 8, and
+#: 32 ran 1.30x faster as three of 11 than taking the queue whole.
+_PIPELINE_MIN_ROWS = 8
+
 
 @dataclass
 class _StagedBatch:
@@ -119,8 +126,9 @@ class OfflineExecutor(Executor):
     With ``enable_packing=True`` the scheduler partitions by a packed frame
     budget and the forward runs each micro-batch as one gapless row
     (``forward_offline_packed``): no layer computes a padded frame, and no
-    utterance reads another's.  It is eager -- no offline graph serves it --
-    and plans its row from :meth:`_host_lengths`.
+    utterance reads another's.  It plans its row from :meth:`_host_lengths`;
+    under a log-probs family with offline graphs on, a CUDA graph per token
+    bucket serves it (:class:`~oasr.engine.packed_graph.PackedOfflineGraphs`).
     """
 
     streaming: ClassVar[bool] = False
@@ -770,9 +778,11 @@ class OfflineExecutor(Executor):
         if not self._queued:
             if not (self._may_admit(False) and self._batch_wide_enough()):
                 return []
-            batch = self._scheduler.schedule_offline(
-                limit=self._admission_limit(), backlog=self._offline_backlog()
-            )
+            limit = self._admission_limit()
+            share = self._pipeline_share()
+            if share is not None:
+                limit = share if limit is None else min(limit, share)
+            batch = self._scheduler.schedule_offline(limit=limit, backlog=self._offline_backlog())
             if not batch:
                 return []
             # Stamped where the request stops waiting — the scheduler has just
@@ -1205,6 +1215,37 @@ class OfflineExecutor(Executor):
             + self._rows_behind
             + self.upstream_waiting
         )
+
+    def _pipeline_share(self) -> Optional[int]:
+        """Rows one packed selection may take: the load's share of a pipeline stage.
+
+        The pipelined tick forwards the batch staged last tick, stages the next
+        one, and collects the one before, so a closed loop's requests sit in
+        three groups -- queued, staged, forwarding or decoding -- that move up a
+        stage each tick, and the queue a tick stages from is what the tick
+        before returned.  A selection that takes the whole queue keeps the
+        groups as they were split; once one is empty the pipeline drains:
+        nothing is staged behind a forward, so its read-back is collected at
+        once, every request returns together, and the next tick collates with
+        the GPU idle.  A padded selection rarely gets there -- its guards narrow
+        a batch by its length mix and leave requests queued -- but a packed one
+        has no padding to guard, and the token budget splits a drained queue
+        unevenly (64 requests into 46 + 18 at ``max_packed_frames`` 8192),
+        which empties a group again.  U2++ at 64 closed-loop clients drained 17
+        times in 112 ticks this way, and took 1.21x as long as with this share.
+
+        So a packed selection takes at most ``ceil(load / stages)`` rows -- three
+        stages with the decode read-back overlapped, two without -- which keeps
+        every group non-empty, and the token budget then rarely splits one.
+        Below :data:`_PIPELINE_MIN_ROWS` rows a share is not worth its ticks:
+        ``None``, and the selection takes the queue whole, as it does for a
+        padded forward.
+        """
+        if not self._packed(self._op.strategy.consumes):
+            return None
+        stages = 3 if self._decode_overlap else 2
+        share = -(-self._offline_backlog() // stages)
+        return share if share >= _PIPELINE_MIN_ROWS else None
 
     def _offline_backlog(self) -> int:
         """Offline requests the engine holds, for the scheduler's padding guard.

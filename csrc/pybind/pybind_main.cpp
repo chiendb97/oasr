@@ -10,6 +10,7 @@
 #include <oasr/common/types.h>
 #include "pybind_alignment.h"
 #include "pybind_decoder.h"
+#include "pybind_packing.h"
 #include "pybind_streaming.h"
 
 namespace py = pybind11;
@@ -98,4 +99,9 @@ PYBIND11_MODULE(_C, m) {
     // Streaming step-loop host helpers
     // =========================================================================
     oasr::pybind::registerStreamingBindings(m);
+
+    // =========================================================================
+    // Sequence packing: a packed forward's host planning (oasr.models.conformer.packing)
+    // =========================================================================
+    oasr::pybind::registerPackingBindings(m);
 }

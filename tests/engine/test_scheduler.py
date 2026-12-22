@@ -1055,6 +1055,44 @@ class TestBackloggedPadGuard:
         assert seen == [4.0]
 
 
+class TestPaddingFreeSelection:
+    """A sequence-packed forward computes no padded frame, so neither padding
+    guard has anything to save it: the engine turns both off for it."""
+
+    @pytest.mark.parametrize("policy", ["bucket", "sjf", "window"])
+    def test_neither_guard_narrows_a_padding_free_batch(self, policy):
+        sched = _guarded(policy, TestBackloggedPadGuard.FRAMES, max_offline_pad_ratio=1.1)
+        sched.set_offline_padding_free(True)
+        assert len(sched.schedule_offline(backlog=10_000)) == 4
+
+    def test_switched_back_the_guards_return(self):
+        sched = _guarded("bucket", TestBackloggedPadGuard.FRAMES)
+        sched.set_offline_padding_free(True)
+        sched.set_offline_padding_free(False)
+        assert _pad_ratio(sched.schedule_offline(backlog=8)) <= 1.25
+
+    def test_the_guards_that_are_never_defaulted_still_apply(self):
+        """``max_batch_frames`` is a memory bound someone set, not a padding
+        default: it still narrows the batch."""
+        sched = _window_scheduler(mb=4, factor=2, max_batch_frames=1000)
+        sched.set_offline_padding_free(True)
+        for r in _make_requests([400, 300, 300, 300, 300]):
+            sched.add_request(r)
+        batch = sched.schedule_offline()
+        assert max(r.num_frames for r in batch) * len(batch) <= 1000
+
+    def test_the_policy_reads_the_config_live(self):
+        """A view, not a copy: a field set on the config after the switch is the
+        one the policy reads."""
+        cfg = _make_config(max_batch_size=4, schedule_policy="window", max_offline_pad_ratio=4.0)
+        sched = Scheduler(cfg)
+        sched.set_offline_padding_free(True)
+        cfg.max_batch_size = 2
+        for r in _make_requests([100] * 4):
+            sched.add_request(r)
+        assert len(sched.schedule_offline()) == 2
+
+
 # ---------------------------------------------------------------------------
 # Priority: lower is sooner, clamped at the default, and bounded by the wait
 # ---------------------------------------------------------------------------

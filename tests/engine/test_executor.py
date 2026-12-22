@@ -1986,6 +1986,152 @@ class TestOfflineDecodeOverlap:
         assert seen == {"bad": "error", "good": None}
 
 
+class _ClosedLoopScheduler:
+    """A FIFO queue that honours ``limit`` and splits a selection into chunks of
+    at most ``budget`` rows, as the packed partitioner splits one at
+    ``max_packed_frames``."""
+
+    def __init__(self, budget: int):
+        self.waiting: deque = deque()
+        self.budget = budget
+        self.limits: list = []
+
+    def schedule_offline(self, limit=None, backlog=0):
+        self.limits.append(limit)
+        n = len(self.waiting) if limit is None else min(len(self.waiting), int(limit))
+        return [self.waiting.popleft() for _ in range(n)]
+
+    def split_offline_batch(self, batch):
+        size = self.budget
+        return [batch[i : i + size] for i in range(0, len(batch), size)], None
+
+    @property
+    def num_waiting_offline(self):
+        return len(self.waiting)
+
+    def abort_request(self, request_id):
+        return None
+
+
+def _closed_loop_executor(*, packing: bool, budget: int):
+    """``_overlap_executor`` over :class:`_ClosedLoopScheduler`, packed or not."""
+    ex = _overlap_executor(_OrderRecorder(), [])
+    sched = _ClosedLoopScheduler(budget)
+    ex._scheduler = sched
+    ex._enable_packing = packing
+    ex._max_batch_size = 64
+    ex._inp = SimpleNamespace(frame_counts_exact=False)
+    ex._mr.forward_offline_packed = lambda features, lengths, host_lengths: (
+        SimpleNamespace(ids=list(features)),
+        lengths,
+    )
+    return ex, sched
+
+
+def _closed_loop(ex, sched, clients: int, ticks: int):
+    """Run ``clients`` closed-loop requests for ``ticks`` ticks: every request that
+    comes back is replaced at once, as a client sends its next one.  Returns the
+    ticks that began with nothing staged -- a drained pipeline, collating with
+    the GPU idle -- and the ids that came back."""
+    made = 0
+
+    def submit():
+        nonlocal made
+        sched.waiting.append(_request(f"r{made}"))
+        made += 1
+
+    for _ in range(clients):
+        submit()
+    drained, back = [], []
+    for tick in range(ticks):
+        if ex._staged is None:
+            drained.append(tick)
+        for out in ex.step():
+            back.append(out.request_id)
+            submit()
+    return drained, back
+
+
+class TestPackedPipelineShare:
+    """A packed selection takes at most its share of the load per pipeline stage.
+
+    The pipelined tick holds a closed loop's requests in three groups that move
+    up a stage each tick; a selection that takes the whole queue keeps whatever
+    split they had, and the token budget's uneven split of a drained queue
+    leaves a group empty, which drains the pipeline again (U2++ at 64 clients:
+    17 drains in 112 ticks, 1.21x the wall).  Padded selection is left alone:
+    its guards already narrow a batch by its length mix.
+    """
+
+    @staticmethod
+    def _executor(load, *, overlap=True, packing=True, consumes="log_probs"):
+        ex = OfflineExecutor.__new__(OfflineExecutor)
+        ex._enable_packing = packing
+        ex._decode_overlap = overlap
+        ex._op = SimpleNamespace(strategy=SimpleNamespace(consumes=consumes))
+        ex._scheduler = SimpleNamespace(num_waiting_offline=load)
+        ex._queued = deque()
+        ex._rows_behind = 0
+        ex._rows_forwarding = 0
+        return ex
+
+    @pytest.mark.parametrize(
+        "load,overlap,share",
+        [
+            (64, True, 22),  # three stages: ceil(64 / 3)
+            (22, True, 8),
+            (21, True, None),  # a share under 8 rows: the queue is taken whole
+            (16, True, None),
+            (15, False, 8),  # two stages without the decode read-back overlapped
+            (14, False, None),
+            (1000, True, 334),  # a backlog: max_batch_size binds first
+        ],
+    )
+    def test_the_share_is_the_load_over_the_stages(self, load, overlap, share):
+        assert self._executor(load, overlap=overlap)._pipeline_share() == share
+
+    def test_the_load_is_everything_the_engine_holds(self):
+        ex = self._executor(20)
+        ex._queued = deque([([_request("q1"), _request("q2")], None)])
+        ex._rows_behind = 21
+        ex._rows_forwarding = 19
+        ex.upstream_waiting = 4
+        assert ex._pipeline_share() == 22  # ceil((20 + 2 + 21 + 19 + 4) / 3)
+
+    @pytest.mark.parametrize(
+        "packing,consumes", [(False, "log_probs"), (True, "hidden"), (True, "both")]
+    )
+    def test_only_a_packed_forward_takes_a_share(self, packing, consumes):
+        assert self._executor(64, packing=packing, consumes=consumes)._pipeline_share() is None
+
+    def test_the_share_reaches_the_scheduler_as_its_limit(self):
+        ex, sched = _closed_loop_executor(packing=True, budget=64)
+        sched.waiting.extend(_request(f"r{i}") for i in range(30))
+        ex.step()
+        # Priming sees the 30 queued; the next selection, during the first
+        # forward, sees them and the 10 rows in it.
+        assert sched.limits == [10, 10]
+        assert [len(c) for c, _ in ex._queued] == []
+        assert len(ex._staged.chunk) == 10
+
+    @pytest.mark.parametrize("clients", [24, 48, 64])
+    def test_a_packed_closed_loop_keeps_a_batch_in_every_stage(self, clients):
+        ex, sched = _closed_loop_executor(packing=True, budget=46)
+        drained, back = _closed_loop(ex, sched, clients, ticks=60)
+        assert drained == [0], "only the first tick may start with nothing staged"
+        assert len(back) == len(set(back)), "every request comes back once"
+        assert len(back) >= 55 * clients // 3
+
+    def test_without_the_share_the_budget_split_drains_it(self):
+        """The same loop with the whole queue taken: 64 requests split 46 + 18,
+        and the empty third group drains the pipeline every few ticks."""
+        ex, sched = _closed_loop_executor(packing=True, budget=46)
+        ex._pipeline_share = lambda: None
+        drained, back = _closed_loop(ex, sched, 64, ticks=60)
+        assert len(drained) > 10
+        assert len(back) == len(set(back))
+
+
 class TestOfflinePrefetchOrdering:
     """The partitioner's length sort must still be undone per micro-batch.
 
