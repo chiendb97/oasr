@@ -113,6 +113,21 @@ class TestDeclaredProperties:
             expected = max(0, (n - 400) // 160 + 1) if n >= 400 else 0
             assert framing.frames_for(n) == expected
 
+    def test_the_kaldi_frame_count_is_declared_where_it_is_exact(self):
+        """``snip_edges=True`` is the framing grid's count; without it the
+        frontend pads the edges and declares nothing."""
+        for kind in ("fbank", "mfcc"):
+            cfg = FeatureConfig(feature_type=kind, num_mel_bins=80)
+            spec = build_extractor(cfg)
+            counter = spec.frame_counter_for(cfg)
+            framing = spec.framing_for(cfg)
+            for n in (0, 399, 400, 401, 560, 16000):
+                assert counter(n) == framing.frames_for(n)
+            no_snip = FeatureConfig(feature_type=kind, num_mel_bins=80, snip_edges=False)
+            assert spec.frame_counter_for(no_snip) is None
+        whisper = FeatureConfig(feature_type="whisper_logmel", num_mel_bins=128)
+        assert build_extractor(whisper).frame_counter_for(whisper) is None
+
     def test_framing_frame_count_and_min_samples_agree(self):
         from oasr.features import StreamingFraming
 

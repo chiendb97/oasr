@@ -61,31 +61,18 @@ Frame bucketing (the T axis) -- **the only real lever, and nearly free.**
     :attr:`GraphedOfflineForward.pad_overhead` reports what it cost rather than
     leaving it assumed.
 
-Sequence packing -- **enlarges the space, and is capturable but not wired.**
-    The intuition is that packing concatenates utterances into one gapless row,
-    pinning ``B`` at 1 and bounding ``T`` by ``max_packed_frames``: one graph for
-    the whole service.  Measured, that is backwards.  A packed key is
-    ``(S, T_total, max_seg, bias_size)``, and ``T_total`` is a *sum* of segment
-    lengths while ``bias_size`` is a sum of *squares*, so both scatter -- the same
-    200 utterances that need **3** keys unpacked need **6** packed, with every
-    packed row a unique length.
-
-    It is, however, capturable: see
-    :func:`~oasr.models.conformer.packing.build_packed_layout_device`, which
-    rebuilds the layout with no host round-trip and no data-dependent shape and is
-    verified field-identical to the host builder.  Fully captured on realistic
-    batches it beats this cache's non-packed path by **13-15% at B=32** and
-    **7-13% at B=64** -- exactly the widths where capture alone does least (1.33x
-    and 0.977x) -- while *losing* ~10% at B=8.  Wiring it needs a packed-specific
-    4-axis key here plus bucket padding of the packed row, and that padding is not
-    numerically free: past a kernel-selection threshold it moves the real segments
-    by ~1.9e-1 in bf16, so a bucketed packed forward is bit-exact to itself rather
-    than to ``B=1``.  Until that is wired, packed batches run eager here and are
-    counted under ``fallback_failed``.
+Sequence packing -- **not served here.**
+    A packed micro-batch is one gapless row of its utterances' frames
+    (``forward_offline_packed``), so its shape is a token count and a longest
+    segment, not a ``(B, T)`` pair: no key of this cache describes it.  It runs
+    eager, and is not counted here.  Capturing it needs keys of its own rather
+    than more buckets in this cache; its layout is planned on the host
+    (:func:`~oasr.models.conformer.packing.build_packed_layout`) from the
+    exact frame counts the frontend declares, and reaches the device in one copy.
 
 So the shipped answer is: the space was small to begin with, frame granularity
-is what bounds it, packing would make it larger rather than smaller, and
-everything that misses falls back to eager and is counted -- never silently.
+is what bounds it, and everything that misses falls back to eager and is
+counted -- never silently.
 
 Capture constraints
 -------------------

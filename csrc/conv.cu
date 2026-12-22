@@ -141,6 +141,94 @@ void depthwise_conv1d(TensorView output, TensorView input, TensorView weight, Op
 }
 
 // =============================================================================
+// Depthwise Conv1D over sequence-packed segments
+// =============================================================================
+
+// `input` holds the segments back to back, segment `s` being rows
+// [cu_seqlens[s], cu_seqlens[s + 1]); each is convolved alone, with `fill`
+// (zero when absent) before it and zero after it.  Length-preserving only:
+// that is what lets the output share the input's packing.  `max_seqlen` is a
+// host bound on the longest segment -- positions past it are not written.
+void depthwise_conv1d_varlen(TensorView output, TensorView input, TensorView weight,
+                             Optional bias_opt, Optional fill_opt, TensorView cu_seqlens,
+                             int64_t max_seqlen, int64_t padding_left, int64_t padding_right) {
+    CHECK_INPUT(input);
+    CHECK_INPUT(output);
+    CHECK_INPUT(weight);
+    CHECK_INPUT(cu_seqlens);
+    CHECK_DIM(2, input);
+    CHECK_DIM(2, output);
+    CHECK_DIM(1, cu_seqlens);
+    CHECK_CONTIGUOUS_INPUT(input);
+    CHECK_CONTIGUOUS_INPUT(output);
+    CHECK_CONTIGUOUS_INPUT(weight);
+    CHECK_CONTIGUOUS_INPUT(cu_seqlens);
+    CHECK_DEVICE(input, output);
+    CHECK_DEVICE(input, weight);
+    CHECK_DEVICE(input, cu_seqlens);
+
+    const int64_t total = input.size(0);
+    const int64_t channels = input.size(1);
+    const int64_t kernel_size = weight.size(0);
+    TVM_FFI_ICHECK(weight.ndim() == 2 || weight.ndim() == 3)
+        << "DepthwiseConv1DVarlen weight must be [K, C] or [K, 1, C]";
+    TVM_FFI_ICHECK(weight.numel() == kernel_size * channels)
+        << "DepthwiseConv1DVarlen weight/channel mismatch";
+    TVM_FFI_ICHECK(padding_left >= 0 && padding_right >= 0 &&
+                   padding_left + padding_right == kernel_size - 1)
+        << "DepthwiseConv1DVarlen is length-preserving: padding (" << padding_left << ", "
+        << padding_right << ") must sum to kernel_size - 1 = " << kernel_size - 1;
+    TVM_FFI_ICHECK(output.size(0) == total && output.size(1) == channels)
+        << "DepthwiseConv1DVarlen output shape mismatch";
+    TVM_FFI_ICHECK(same_dtype(input, output) && same_dtype(input, weight))
+        << "DepthwiseConv1DVarlen input, weight, and output dtypes must match";
+    TVM_FFI_ICHECK(cu_seqlens.dtype().code == kDLInt && cu_seqlens.dtype().bits == 32)
+        << "DepthwiseConv1DVarlen cu_seqlens must be int32";
+    TVM_FFI_ICHECK(cu_seqlens.size(0) >= 1) << "DepthwiseConv1DVarlen cu_seqlens is empty";
+    // One grid row per segment, and a grid has at most 65535 of them.
+    TVM_FFI_ICHECK(cu_seqlens.size(0) - 1 <= 65535)
+        << "DepthwiseConv1DVarlen takes at most 65535 segments, got " << cu_seqlens.size(0) - 1;
+    // Rows are int32 (cu_seqlens is); offsets into them are formed in 64 bits.
+    TVM_FFI_ICHECK(total <= 0x7fffffff && max_seqlen >= 0 && max_seqlen <= 0x7fffffff)
+        << "DepthwiseConv1DVarlen rows past int32: total " << total << ", max_seqlen "
+        << max_seqlen;
+    auto check_channel_vector = [&](const Optional& opt) {
+        if (!opt.has_value()) {
+            return;
+        }
+        TensorView t = opt.value();
+        CHECK_INPUT(t);
+        CHECK_DIM(1, t);
+        CHECK_CONTIGUOUS_INPUT(t);
+        CHECK_DEVICE(input, t);
+        TVM_FFI_ICHECK(t.size(0) == channels && same_dtype(input, t))
+            << "DepthwiseConv1DVarlen bias and fill must be [channels] in the input dtype";
+    };
+    check_channel_vector(bias_opt);
+    check_channel_vector(fill_opt);
+
+    cudaStream_t stream = get_stream(input.device());
+    DISPATCH_DLPACK_HALF_DTYPE(input.dtype(), c_type, [&] {
+        const c_type* bias_ptr = bias_opt.has_value()
+                                     ? static_cast<const c_type*>(bias_opt.value().data_ptr())
+                                     : nullptr;
+        const c_type* fill_ptr = fill_opt.has_value()
+                                     ? static_cast<const c_type*>(fill_opt.value().data_ptr())
+                                     : nullptr;
+        cudaError_t status = conv::DepthwiseConv1DVarlen<c_type>(
+            static_cast<const c_type*>(input.data_ptr()),
+            static_cast<const c_type*>(weight.data_ptr()), bias_ptr, fill_ptr,
+            static_cast<const int*>(cu_seqlens.data_ptr()), static_cast<c_type*>(output.data_ptr()),
+            static_cast<int>(cu_seqlens.size(0) - 1), static_cast<int>(max_seqlen),
+            static_cast<int>(channels), static_cast<int>(kernel_size),
+            static_cast<int>(padding_left), stream);
+        TVM_FFI_ICHECK(status == cudaSuccess)
+            << "DepthwiseConv1DVarlen kernel failed: " << cudaGetErrorString(status);
+        return true;
+    });
+}
+
+// =============================================================================
 // Depthwise Conv1D + SiLU launcher
 // =============================================================================
 

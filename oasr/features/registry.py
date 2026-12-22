@@ -109,6 +109,13 @@ class ExtractorSpec:
     #: this — which is what makes a new fixed-window frontend a registration rather
     #: than an edit to the shared config.
     window_seconds_attr: Optional[str] = None
+    #: ``fn``'s frame count under a config, on the host: a function from ``n``
+    #: samples to the frames ``fn`` emits for them, exactly -- or ``None`` where
+    #: that config's count is not vouched for.  A caller that plans work from
+    #: frame counts (a packed forward lays out its row from them) can then use
+    #: them without reading ``fn``'s lengths back from the device.  ``None`` for
+    #: the field itself: no config's count is known.
+    frame_counter: Optional[Callable[[FeatureConfig], Optional[Callable[[int], int]]]] = None
 
     @property
     def supports_streaming(self) -> bool:
@@ -119,6 +126,12 @@ class ExtractorSpec:
         self, waveforms: torch.Tensor, lengths: torch.Tensor, config: FeatureConfig
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.fn(waveforms, lengths, config)
+
+    def frame_counter_for(self, config: FeatureConfig) -> Optional[Callable[[int], int]]:
+        """``fn``'s exact frame count for ``config`` (samples to frames), or ``None``."""
+        if self.frame_counter is None:
+            return None
+        return self.frame_counter(config)
 
     def framing_for(self, config: FeatureConfig) -> StreamingFraming:
         """This frontend's streaming frame grid for ``config``."""

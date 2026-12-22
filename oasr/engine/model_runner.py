@@ -274,13 +274,16 @@ class ModelRunner:
         self,
         features: torch.Tensor,
         lengths: torch.Tensor,
+        host_lengths: Optional[Sequence[int]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Sequence-packing offline forward (gapless varlen attention).
+        """Sequence-packing offline forward: the batch as one gapless row.
 
-        Same signature/return shapes as :meth:`forward_offline`; bit-exact to
-        ``B=1`` inference.
+        Returns what :meth:`forward_offline` does.  Eager: no offline graph
+        serves it.  ``host_lengths`` are ``lengths`` on the host, when the
+        caller knows them exactly; without them the forward reads ``lengths``
+        back, which waits for everything queued before it.
         """
-        return self._model.forward_offline_packed(features, lengths)
+        return self._model.forward_offline_packed(features, lengths, host_lengths)
 
     @torch.no_grad()
     def encode_offline(

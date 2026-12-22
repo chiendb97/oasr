@@ -116,9 +116,11 @@ class OfflineExecutor(Executor):
     micro-batch of *features* is then in flight between ticks — ``_staged``,
     with ``_queued`` holding any further chunks of the same scheduled batch.
 
-    With ``enable_packing=True`` the scheduler partitions into packed rows and
-    the forward runs the gapless varlen attention — zero attention padding,
-    bit-exact to ``B=1`` inference.
+    With ``enable_packing=True`` the scheduler partitions by a packed frame
+    budget and the forward runs each micro-batch as one gapless row
+    (``forward_offline_packed``): no layer computes a padded frame, and no
+    utterance reads another's.  It is eager -- no offline graph serves it --
+    and plans its row from :meth:`_host_lengths`.
     """
 
     streaming: ClassVar[bool] = False
@@ -1015,22 +1017,8 @@ class OfflineExecutor(Executor):
             for req in chunk:
                 outputs.extend(self._run_micro_batch([req]))
             return outputs
-        if self._enable_packing:
-            # Packed rows are a gapless concatenation, not one row per request,
-            # so there is nothing to slice per request.  Reject with the real
-            # error rather than a misleading one.
-            logger.warning(
-                "packed offline micro-batch of %d failed (%s: %s); rejecting it — "
-                "a packed row cannot be split per request to isolate the cause",
-                len(chunk),
-                type(exc).__name__,
-                exc,
-                exc_info=logger.isEnabledFor(logging.DEBUG),
-            )
-            return [
-                self._reject(req, f"{type(exc).__name__}: {exc}", stage="offline_forward")
-                for req in chunk
-            ]
+        # A packed forward takes the padded features too, one row per request,
+        # and packs them itself: a row re-runs alone either way.
         logger.warning(
             "offline micro-batch of %d failed after collation (%s: %s); re-running "
             "one row at a time over the features already built",
@@ -1094,9 +1082,9 @@ class OfflineExecutor(Executor):
     ) -> List[RequestOutput]:
         """Forward + CTC decode + finalise on the default stream.
 
-        Packing mode runs the gapless varlen ``forward_offline_packed`` over
-        the one packed row; otherwise the padded ``forward_offline``.  Decode
-        and finalisation are identical for both.
+        Packing mode runs ``forward_offline_packed``, the micro-batch as one
+        gapless row; otherwise the padded ``forward_offline``.  Decode and
+        finalisation are identical for both.
         """
         enc_out, output_lengths = self._encode_stage(chunk, features, lengths)
         if self._op.strategy.incremental:
@@ -1125,8 +1113,11 @@ class OfflineExecutor(Executor):
         conditioning = None if hook is None else hook(chunk, features.device)
         extra = () if conditioning is None else (conditioning,)
         encoded_before = getattr(self._mr, "offline_encoded_frames", 0)
+        host_lengths = self._host_lengths(chunk, features, consumes)
         with self._capture_deferral():
-            enc_out, output_lengths = self._forward_for(consumes, features, lengths, extra)
+            enc_out, output_lengths = self._forward_for(
+                consumes, features, lengths, extra, host_lengths
+            )
         nvtx_pop()
         self._metrics.observe_stage("offline.encode", time.perf_counter() - t0)
         self._count_frames(chunk, features, consumes, encoded_before)
@@ -1151,7 +1142,8 @@ class OfflineExecutor(Executor):
         rows, frames = int(features.size(0)), int(features.size(1))
         valid = sum(min(int(r.num_frames), frames) for r in chunk)
         if self._packed(consumes):
-            # Gapless: the packed row holds the valid frames and nothing else.
+            # Gapless: the packed row holds the valid frames, and at the stem
+            # fewer than ``subsampling_rate`` more per utterance, to align them.
             encoded = valid
         else:
             encoded = getattr(self._mr, "offline_encoded_frames", 0) - encoded_before
@@ -1160,6 +1152,23 @@ class OfflineExecutor(Executor):
     def _packed(self, consumes: str) -> bool:
         """Whether :meth:`_forward_for` takes the packed forward for ``consumes``."""
         return self._enable_packing and consumes not in ("hidden", "both")
+
+    def _host_lengths(
+        self, chunk: List[Request], features: torch.Tensor, consumes: str
+    ) -> Optional[List[int]]:
+        """The rows' feature frames on the host, for a packed forward to plan from.
+
+        ``num_frames`` was stamped at admission, and is the count extraction
+        gives wherever the frontend declares that count
+        (:attr:`~oasr.engine.input_processor.InputProcessor.frame_counts_exact`);
+        with it the packed forward lays out its row without reading ``lengths``
+        back, which would wait for the forward queued ahead of this one.
+        ``None`` elsewhere, and for a padded forward, which has no use for it.
+        """
+        if not self._packed(consumes) or not self._inp.frame_counts_exact:
+            return None
+        frames = int(features.size(1))
+        return [min(int(r.num_frames), frames) for r in chunk]
 
     def _capture_deferral(self) -> ContextManager[None]:
         """Defer new offline-graph captures while a full batch waits behind this one.
@@ -1213,8 +1222,12 @@ class OfflineExecutor(Executor):
         features: torch.Tensor,
         lengths: torch.Tensor,
         extra: Tuple[Any, ...],
+        host_lengths: Optional[List[int]] = None,
     ) -> Tuple[Any, torch.Tensor]:
-        """The forward ``consumes`` names, without the stage's timing around it."""
+        """The forward ``consumes`` names, without the stage's timing around it.
+
+        ``host_lengths`` (:meth:`_host_lengths`) reach the packed forward only.
+        """
         if consumes == "hidden":
             # Autoregressive families (transducer/AED/LLM) consume raw encoder
             # hidden states and own their decoder; CTC consumes the fused-head
@@ -1228,7 +1241,9 @@ class OfflineExecutor(Executor):
             enc_out = EncodeOutput(hidden=hidden, log_probs=self._mr.apply_head(hidden))
         elif self._packed(consumes):
             # The engine refuses packing for a model that conditions its encoder.
-            enc_out, output_lengths = self._mr.forward_offline_packed(features, lengths)
+            enc_out, output_lengths = self._mr.forward_offline_packed(
+                features, lengths, host_lengths
+            )
         else:
             enc_out, output_lengths = self._mr.forward_offline(features, lengths, *extra)
         return enc_out, output_lengths

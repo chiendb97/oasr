@@ -272,6 +272,45 @@ class TestOfflineTranscribe:
         assert cache is not None
         assert cache.planned == 0 and cache.captures == 0, cache.stats()
 
+    def test_sequence_packing_plans_from_the_hosts_frame_counts(
+        self, device, ckpt_dir: str, wav_dir: str
+    ):
+        """The packed forward gets each row's feature frames from the host --
+        the counts admission computed, which the frontend declares exact -- so it
+        lays its row out without reading the lengths back.  They must be the
+        lengths extraction produced, or every later segment of the row moves."""
+        from helpers.engine import make_engine
+
+        assets.require_wavs(6)  # before an engine is built
+        engine = make_engine(
+            ckpt_dir,
+            device=str(device),
+            decoder_type="ctc_cuda",
+            enable_sequence_packing=True,
+        )
+        assert engine._input_processor.frame_counts_exact
+        runner = engine._model_runner
+        seen = []
+        packed = runner.forward_offline_packed
+
+        def spy(features, lengths, host_lengths=None):
+            seen.append((lengths.tolist(), host_lengths))
+            return packed(features, lengths, host_lengths)
+
+        runner.forward_offline_packed = spy
+        texts = engine.transcribe_offline(waveforms(wav_dir, 6))
+        assert seen and all(host == device_lengths for device_lengths, host in seen), seen
+        assert all(isinstance(t, str) and t for t in texts)
+
+    def test_sequence_packing_refuses_an_encoder_with_no_packed_forward(self, device):
+        """Refused at construction, naming the encoder, rather than by the
+        first request's forward."""
+        from helpers.engine import make_engine
+
+        zipformer = assets.require("ZIPFORMER_CKPT")
+        with pytest.raises(ValueError, match="declares no packed forward"):
+            make_engine(zipformer, device=str(device), enable_sequence_packing=True)
+
     def test_audio_in_a_pinned_buffer_transcribes_identically(
         self, device, ckpt_dir: str, wav_dir: str
     ):

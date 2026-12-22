@@ -52,10 +52,11 @@ register_extractor(ExtractorSpec(
     framing=...,                # StreamingFraming | None
     streaming_fn=...,           # incremental variant of fn, if the grid needs one
     window_seconds_attr="...",  # names the FeatureConfig field holding the window
+    frame_counter=...,          # FeatureConfig -> (samples -> frames) | None
 ))
 ```
 
-Two declarations carry real consequences.
+Three declarations carry real consequences.
 
 ### `framing` — how to reproduce this grid from a growing buffer
 
@@ -92,6 +93,21 @@ It names the `FeatureConfig` field holding the window, which
   does not exist), and
 - lets the engine reject over-long audio **at admission** rather than silently
   transcribing a prefix.
+
+### `frame_counter` — a frame count the engine may plan from
+
+Given the config, a function from a waveform's samples to the frames `fn`
+returns for it, or `None` where the frontend cannot promise one. The engine
+estimates every offline request's frame count at admission, for batching. Where
+the frontend declares a counter, the estimate is that count, and LFR's
+arithmetic on top of it is exact too. `InputProcessor.frame_counts_exact` then
+holds, so a caller may plan from the count instead of reading the extracted
+lengths back: the packed forward lays out its row from it
+([models.md](models.md#sequence-packing)). Kaldi fbank and MFCC declare their
+`snip_edges` grid, and `snip_edges=False` declares nothing, since that count is
+a hop-based estimate that can run one long. A wrong counter misplaces every
+later utterance of a packed row, so declare one only for a count `fn` is held
+to (`tests/engine/test_input_processor.py::TestExactFrameCounts`).
 
 ### LFR is deliberately not per-extractor
 
@@ -225,7 +241,7 @@ against the registry.
    `(padded_waveforms (B, T), lengths (B,), FeatureConfig) → (features (B, T', F) fp32, feat_lengths (B,))`.
    LFR stacking is **not** part of it.
 2. `register_extractor(ExtractorSpec(kind="my_kind", fn=..., ...))`, setting
-   `framing` and `window_seconds_attr` deliberately — see above.
+   `framing`, `window_seconds_attr` and `frame_counter` deliberately — see above.
 3. Emit `FeatureSpec(kind=...)` from the checkpoint converter so the engine
    materializes the matching `FeatureConfig` automatically.
 

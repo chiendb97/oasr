@@ -2,369 +2,172 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sequence-packing layout for the Conformer encoder.
 
-Packing concatenates several utterances (post-subsampling hidden states) into
-one gapless packed row ``(1, T_total, D)`` so the expensive 16-layer encoder
-runs once with attention restricted to same-utterance tokens (``cu_seqlens``)
-instead of padding every utterance to the batch max length.
+Packing runs a micro-batch's utterances as one gapless row ``(1, N, D)``: ``N``
+is the sum of their encoder frames and nothing else, so no layer computes a
+padded frame.  Every per-frame operator runs on the row unchanged, and the
+three that mix frames keep each utterance -- a *segment* -- to itself:
 
-Two time-mixing operators need per-segment isolation:
+* **Subsampling** runs on one input row holding the segments back to back, each
+  starting at a multiple of the subsampling rate.  The stem is a valid
+  convolution, so an output frame of a segment reads that segment's input
+  frames only, and it lands on the row's output grid at the segment's offset
+  over the rate: one gather keeps a segment's outputs and drops the frames
+  between them.
+* **Attention** is ``fmha_varlen`` over ``cu_seqlens``, with the rel-pos term
+  folded into the keys at each token's position *within its segment*.
+* **The depthwise convolution** is the varlen kernel, a segment's left context
+  what the padded forward pads that row with.
 
-* **Attention** consumes the *gapless* packed row + ``cu_seqlens`` — each
-  segment attends only to ``[cu_seqlens[s], cu_seqlens[s+1])``.
-* **Depthwise conv** (kernel ``K``, non-causal ``padding=(K-1)//2``) mixes
-  ``(K-1)//2`` frames each side, so a gapless row would leak across segment
-  boundaries.  We scatter the post-GLU activations into a *gapped* layout with
-  ``(K-1)//2`` zero frames between segments, run one depthwise conv, then
-  gather the valid frames back.  With the gap frames zeroed at the conv input,
-  every segment sees clean conv-internal-zero padding at its boundaries —
-  making the packed result **bit-exact to single-utterance (B=1) inference**.
-
-All index tensors are built once per packed batch and reused across all layers.
+:func:`build_packed_layout` computes where every frame goes on the host, from
+host lengths, and sends the indices to the device in one copy: nothing in a
+packed forward reads the device back.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable, Sequence
 
+import numpy as np
 import torch
 
 
-@dataclass
+@dataclass(frozen=True)
 class PackedLayout:
-    """Precomputed index tensors describing one packed encoder forward.
+    """Where every utterance's frames sit in one packed forward.
+
+    A segment is a batch row with at least one encoder frame, in batch order: a
+    row too short to give one has none, and its output row is all padding.
 
     Attributes
     ----------
+    batch : int
+        Rows of the padded batch the segments came from.
+    out_width : int
+        Encoder frames per row of the padded output: the padded forward's width.
     num_segs : int
-        Number of original utterances packed into this row.
-    total_tokens : int
-        Summed post-subsampling length ``sum(seg_lengths)`` (host int).
-    seg_lengths : Tensor
-        ``(S,)`` int32 per-segment post-subsampling lengths.
-    cu_seqlens : Tensor
-        ``(S+1,)`` int32 prefix sum of ``seg_lengths`` — segment boundaries in
-        the gapless packed row.  Feeds the varlen attention kernel.
+        ``S``, the segments.
+    num_tokens : int
+        ``N``, the encoder frames of all segments together.
     max_seg_len : int
-        ``max(seg_lengths)`` (host int) — sizes the per-segment pos-emb slice.
-    pack_src_idx : Tensor
-        ``(total_tokens,)`` int64.  Flat ``b * Tp + t`` source index of each
-        valid frame in the padded ``(B, Tp, D)`` embed output, ordered
-        ``(segment, frame)``.  ``packed = embed.reshape(B*Tp, D)[pack_src_idx]``
-        and the inverse ``index_copy_`` unpacks.
-    conv_gather_idx : Tensor
-        ``(total_tokens,)`` int64.  Gapped position of each gapless token
-        (``token + conv_half * segment_id``); scatters into / gathers out of
-        the gapped depthwise-conv buffer (non-causal conv).
-    gapped_len : int
-        Length of the gapped depthwise-conv buffer (host int, non-causal conv).
-    conv_batched_idx : Tensor
-        ``(total_tokens,)`` int64.  Flat ``segment * max_seg_len + local_pos``
-        position of each gapless token in a ``(num_segs, max_seg_len)`` grid;
-        scatters into / gathers out of the batched-per-segment conv buffer
-        (causal conv, which has no right-context contamination).
-    seg_valid_mask : Tensor
-        ``(num_segs, max_seg_len)`` bool — valid (non-pad) frames of the
-        batched-per-segment conv grid.
-    bias_offsets : Tensor or None
-        ``(num_segs+1,)`` int64 prefix sum of ``H * T_s * T_s`` — start of each
-        segment's block in the packed block-diagonal varlen attention bias.
-        int64 because the sum passes 2**31 at 256 segments of 1024 frames and 8
-        heads.
-        ``None`` when ``num_heads`` was not provided (conv-only layouts).
-    bias_gather_idx : Tensor or None
-        ``(sum H*T_s*T_s,)`` int64.  Source index into a batched
-        ``(num_segs, H, max_seg_len, max_seg_len)`` rel-pos matrix that gathers
-        each segment's valid ``(H, T_s, T_s)`` block into the packed bias.
-        ``None`` when ``num_heads`` was not provided (conv-only layouts).
-    src_rows : int
-        ``B * Tp`` — row count of the flattened embed output (unpack reshape).
-    padded_t : int
-        ``Tp`` — padded post-subsampling length of the embed output.
+        The longest segment's encoder frames.
+    input_frames : int
+        Frames of the packed input row the stem runs on.
+    cu_seqlens : Tensor
+        ``(S + 1,)`` int32: segment ``s`` is rows ``[cu_seqlens[s],
+        cu_seqlens[s + 1])`` of the packed row.
+    positions : Tensor
+        ``(N,)`` int64: each token's position within its segment.
+    input_index : Tensor
+        ``(input_frames,)`` int64: the flat ``b * T_in + t`` row of the padded
+        ``(B, T_in, F)`` features each frame of the packed input row is read
+        from.  A frame between two segments reads any row: no kept output
+        reads it.
+    stem_index : Tensor
+        ``(N,)`` int64: the row of the stem's output each token is.
+    unpack_index : Tensor
+        ``(N,)`` int64: the flat ``b * out_width + t`` row of the padded
+        output each token goes to.
+    out_lengths : Tensor
+        ``(B,)`` int32 encoder frames per batch row.
     """
 
+    batch: int
+    out_width: int
     num_segs: int
-    total_tokens: int
-    seg_lengths: torch.Tensor
-    cu_seqlens: torch.Tensor
+    num_tokens: int
     max_seg_len: int
-    pack_src_idx: torch.Tensor
-    conv_gather_idx: torch.Tensor
-    gapped_len: int
-    conv_batched_idx: torch.Tensor
-    seg_valid_mask: torch.Tensor
-    bias_offsets: "torch.Tensor | None"
-    bias_gather_idx: "torch.Tensor | None"
-    src_rows: int
-    padded_t: int
+    input_frames: int
+    cu_seqlens: torch.Tensor
+    positions: torch.Tensor
+    input_index: torch.Tensor
+    stem_index: torch.Tensor
+    unpack_index: torch.Tensor
+    out_lengths: torch.Tensor
 
 
 def build_packed_layout(
-    valid_mask: torch.Tensor,
-    conv_kernel: int,
-    num_heads: "int | None" = None,
+    lengths: Sequence[int],
+    input_width: int,
+    rate: int,
+    out_frames: Callable[[int], int],
+    device: torch.device,
 ) -> PackedLayout:
-    """Build a :class:`PackedLayout` from a padding mask.
+    """The layout of one packed forward, from host lengths.
 
     Parameters
     ----------
-    valid_mask : Tensor
-        ``(B, Tp)`` bool — ``True`` where a post-subsampling frame is valid
-        (not padding).  This is ``encoder_masks.squeeze(1)``.
-    conv_kernel : int
-        Depthwise-conv kernel size (non-causal); the per-segment gap is
-        ``(conv_kernel - 1) // 2`` zero frames.
-    num_heads : int, optional
-        Number of attention heads.  When given, the packed block-diagonal
-        varlen attention bias index tensors (``bias_offsets`` /
-        ``bias_gather_idx``) are built; pass ``None`` for conv-only layouts
-        (e.g. the conv-module unit test) that never run attention.
-
-    Notes
-    -----
-    Performs **one** D2H sync: the per-segment lengths are pulled once
-    (``total``/``max_seg`` derived from them) so the block-diagonal bias index
-    build needs no further host round-trip.  The layout is built once and
-    reused across all encoder layers.
+    lengths : sequence of int
+        Valid input frames of each batch row, on the host.  Each is capped at
+        ``input_width``.
+    input_width : int
+        ``T_in``, the padded features' frames per row.
+    rate : int
+        The stem's total stride.  Each segment starts at a multiple of it, so
+        its outputs fall on the row's output grid.
+    out_frames : callable
+        Encoder frames the stem gives for ``n`` valid input frames: the count
+        the padded forward's subsampled mask gives a row of ``n``.
+    device : torch.device
+        Where the indices go.  On CUDA they are copied from page-locked memory,
+        asynchronously, in one copy.
     """
-    assert valid_mask.dtype == torch.bool and valid_mask.dim() == 2
-    device = valid_mask.device
-    B, Tp = valid_mask.shape
-    conv_half = (conv_kernel - 1) // 2
+    lens = np.minimum(np.maximum(np.asarray(lengths, dtype=np.int64), 0), input_width)
+    batch = int(lens.size)
+    outs = np.fromiter((out_frames(int(t)) for t in lens), dtype=np.int64, count=batch)
+    out_width = max(int(out_frames(int(input_width))), 0)
+    rows = np.flatnonzero(outs > 0)
+    seg_in, seg_out = lens[rows], outs[rows]
+    num_segs = int(rows.size)
+    num_tokens = int(seg_out.sum())
+    max_seg = int(seg_out.max()) if num_segs else 0
 
-    seg_lengths = valid_mask.sum(dim=1).to(torch.int32)  # (B,)
-    seg_lengths_i64 = seg_lengths.to(torch.int64)
-    cu_seqlens = torch.zeros(B + 1, dtype=torch.int32, device=device)
-    cu_seqlens[1:] = torch.cumsum(seg_lengths, dim=0).to(torch.int32)
+    # Each segment starts at a multiple of the stride, and takes whole strides.
+    span = -(-seg_in // rate) * rate
+    in_off = np.cumsum(span) - span
+    input_frames = int(span.sum())
+    cu = np.zeros(num_segs + 1, dtype=np.int64)
+    np.cumsum(seg_out, out=cu[1:])
 
-    # Single D2H sync: pull the per-segment lengths once (the block-diagonal
-    # bias index build needs them host-side) and derive total / max_seg.
-    if B == 0:
-        seg_list: "list[int]" = []
-        total, max_seg = 0, 0
-    else:
-        seg_list = seg_lengths.tolist()
-        total, max_seg = sum(seg_list), max(seg_list)
+    # One int64 buffer: the four indices, then the int32 cu_seqlens and lengths.
+    n32 = num_segs + 1 + batch
+    sizes = (input_frames, num_tokens, num_tokens, num_tokens)
+    pinned = device.type == "cuda"
+    host = torch.empty(sum(sizes) + (n32 + 1) // 2, dtype=torch.int64, pin_memory=pinned)
+    buf = host.numpy()
+    ends = np.cumsum(sizes)
+    in_idx, stem_idx, pos, unpack_idx = np.split(buf[: ends[-1]], ends[:-1])
+    i32 = buf[ends[-1] :].view(np.int32)
 
-    # Flat source index (b * Tp + t) of every valid frame, ordered (b, t).
-    flat_src = torch.arange(B, device=device, dtype=torch.int64).unsqueeze(1) * Tp + torch.arange(
-        Tp, device=device, dtype=torch.int64
-    ).unsqueeze(
-        0
-    )  # (B, Tp)
-    pack_src_idx = flat_src[valid_mask]  # (total,)
+    # A frame past its segment's span reads on into the next row, or the last
+    # frame of the batch: the value is never used, the read must only be valid.
+    np.add(
+        np.repeat(rows * input_width - in_off, span),
+        np.arange(input_frames),
+        out=in_idx,
+    )
+    np.minimum(in_idx, max(batch * input_width - 1, 0), out=in_idx)
+    seg_of = np.repeat(np.arange(num_segs), seg_out)
+    np.subtract(np.arange(num_tokens), cu[:-1][seg_of], out=pos)
+    np.add(pos, (in_off // rate)[seg_of], out=stem_idx)
+    np.add(pos, (rows * out_width)[seg_of], out=unpack_idx)
+    i32[: num_segs + 1] = cu
+    i32[num_segs + 1 : n32] = outs
 
-    arange_total = torch.arange(total, device=device, dtype=torch.int64)
-    seg_id = torch.repeat_interleave(
-        torch.arange(B, device=device, dtype=torch.int64), seg_lengths_i64
-    )  # (total,)
-
-    # Non-causal: gapped position = token + conv_half * segment_id.
-    conv_gather_idx = arange_total + conv_half * seg_id
-    gapped_len = total + conv_half * (B - 1) if B > 1 else total
-
-    # Causal: flat (segment, local_pos) position in a (B, max_seg) grid.
-    seg_start = cu_seqlens.to(torch.int64)[seg_id]  # (total,)
-    local_pos = arange_total - seg_start
-    conv_batched_idx = seg_id * max_seg + local_pos
-    seg_valid_mask = torch.arange(max_seg, device=device, dtype=torch.int64).unsqueeze(
-        0
-    ) < seg_lengths_i64.unsqueeze(
-        1
-    )  # (B, max_seg)
-
-    # Varlen packed block-diagonal bias index tensors: gather each segment's
-    # valid (H, T_s, T_s) block out of a batched (B, H, max_seg, max_seg)
-    # rel-pos matrix into the flat packed bias the cute varlen kernel reads.
-    # Built from the host ``seg_list`` already synced above (no extra round-trip).
-    bias_offsets = None
-    bias_gather_idx = None
-    if num_heads is not None and B > 0:
-        H = int(num_heads)
-        # int64: the sum outgrows int32 at 256 segments of 1024 frames and 8
-        # heads, where the int32 prefix sum wrapped negative and the kernel
-        # read a block from before the buffer.
-        block_sizes = torch.tensor(
-            [H * t * t for t in seg_list],
-            dtype=torch.int64,
-            device=device,
-        )
-        bias_offsets = torch.zeros(B + 1, dtype=torch.int64, device=device)
-        bias_offsets[1:] = torch.cumsum(block_sizes, dim=0)
-        h_ar = torch.arange(H, device=device, dtype=torch.int64)
-        idx_chunks = []
-        for s, t in enumerate(seg_list):
-            if t == 0:
-                continue
-            ar = torch.arange(t, device=device, dtype=torch.int64)
-            src = ((s * H + h_ar).view(H, 1, 1) * max_seg + ar.view(1, t, 1)) * max_seg + ar.view(
-                1, 1, t
-            )  # (H, t, t)
-            idx_chunks.append(src.reshape(-1))
-        bias_gather_idx = (
-            torch.cat(idx_chunks)
-            if idx_chunks
-            else torch.zeros(0, dtype=torch.int64, device=device)
-        )
-
+    dev = host.to(device, non_blocking=True) if pinned else host
+    views = torch.split(dev[: int(ends[-1])], list(sizes))
+    dev32 = dev[int(ends[-1]) :].view(torch.int32)
     return PackedLayout(
-        num_segs=B,
-        total_tokens=total,
-        seg_lengths=seg_lengths,
-        cu_seqlens=cu_seqlens,
+        batch=batch,
+        out_width=out_width,
+        num_segs=num_segs,
+        num_tokens=num_tokens,
         max_seg_len=max_seg,
-        pack_src_idx=pack_src_idx,
-        conv_gather_idx=conv_gather_idx,
-        gapped_len=gapped_len,
-        conv_batched_idx=conv_batched_idx,
-        seg_valid_mask=seg_valid_mask,
-        bias_offsets=bias_offsets,
-        bias_gather_idx=bias_gather_idx,
-        src_rows=B * Tp,
-        padded_t=Tp,
+        input_frames=input_frames,
+        cu_seqlens=dev32[: num_segs + 1],
+        positions=views[2],
+        input_index=views[0],
+        stem_index=views[1],
+        unpack_index=views[3],
+        out_lengths=dev32[num_segs + 1 : n32],
     )
-
-
-def build_packed_layout_device(
-    seg_lengths: torch.Tensor,
-    padded_t: int,
-    conv_kernel: int,
-    num_heads: "int | None" = None,
-    *,
-    total_capacity: "int | None" = None,
-    max_seg_capacity: "int | None" = None,
-    bias_capacity: "int | None" = None,
-) -> PackedLayout:
-    """GPU-resident, fixed-shape twin of :func:`build_packed_layout`.
-
-    Same layout, built without a single host round-trip and without a single
-    data-dependent shape, so the packed forward becomes CUDA-graph capturable.
-    :func:`build_packed_layout` cannot be captured, and measurement showed the
-    blocker is not one thing but four, all of them in the layout build (the
-    16-layer body captures unchanged):
-
-    ==============================================  ===============================
-    construct in :func:`build_packed_layout`         replaced here by
-    ==============================================  ===============================
-    ``seg_lengths.tolist()``  (D2H sync)             capacities passed in by caller
-    ``flat_src[valid_mask]``  (bool index)           rank scatter, ``cu[b] + t``
-    ``repeat_interleave(tensor)``                    ``searchsorted(cu_seqlens)``
-    per-segment Python loop over ``seg_list``        arithmetic decomposition of a
-                                                     flat index into ``(s,h,i,j)``
-    ==============================================  ===============================
-
-    The three capacities replace what the D2H was for.  They must be **at least**
-    the true ``sum``, ``max`` and ``sum_s H*T_s^2`` of ``seg_lengths``; pass exact
-    values for an eager call, or bucket constants for a capture.  ``None`` means
-    "derive the exact value", which costs the D2H back and is only useful for
-    testing this function against the host builder.
-
-    Padding beyond the true extent is inert but not free of consequence: a
-    trailing dead region is isolated the same way a real segment is (verified —
-    scaling the dead frames by 100x leaves every real segment bit-exact), yet
-    once it grows past a kernel-selection threshold the *shapes* change and the
-    real segments move by ~1.9e-1 in bf16.  So a bucketed packed forward is
-    bit-exact to itself, not to the unbucketed one.
-
-    Parameters
-    ----------
-    seg_lengths : Tensor
-        ``(S,)`` int32 post-subsampling length per segment.  Trailing zeros are
-        allowed and cost nothing (empty ranges in ``cu_seqlens``, no bias block),
-        which is how the segment axis is padded to a capture bucket.
-    padded_t : int
-        ``Tp``, the padded post-subsampling width of the source batch.
-    conv_kernel, num_heads
-        As :func:`build_packed_layout`.
-    """
-    assert seg_lengths.dim() == 1
-    device = seg_lengths.device
-    S = int(seg_lengths.numel())
-    conv_half = (conv_kernel - 1) // 2
-    sl64 = seg_lengths.to(torch.int64)
-
-    cu_seqlens = torch.zeros(S + 1, dtype=torch.int32, device=device)
-    cu_seqlens[1:] = torch.cumsum(seg_lengths, dim=0).to(torch.int32)
-    cu64 = cu_seqlens.to(torch.int64)
-
-    TT = int(total_capacity) if total_capacity is not None else int(cu_seqlens[S])
-    TM = int(max_seg_capacity) if max_seg_capacity is not None else int(sl64.max())
-    TM = max(1, TM)
-
-    # pack_src_idx: every valid (b, t) knows its own packed rank without a
-    # cumulative count over the mask, because segments are laid out in order --
-    # rank = cu_seqlens[b] + t.  Invalid frames scatter into a dump slot that is
-    # sliced off, which is what replaces the boolean mask index.
-    pos = torch.arange(S * padded_t, device=device, dtype=torch.int64)
-    b = pos // padded_t
-    t = pos - b * padded_t
-    rank = torch.where(t < sl64[b], cu64[b] + t, torch.full_like(pos, TT))
-    scratch = torch.zeros(TT + 1, dtype=torch.int64, device=device)
-    scratch.scatter_(0, rank.clamp_(max=TT), pos)
-    pack_src_idx = scratch[:TT]
-
-    ar = torch.arange(TT, device=device, dtype=torch.int64)
-    seg_id = torch.searchsorted(cu64[1:].contiguous(), ar, right=True).clamp_(max=S - 1)
-    local_pos = ar - cu64[seg_id]
-
-    conv_gather_idx = ar + conv_half * seg_id
-    gapped_len = TT + conv_half * (S - 1) if S > 1 else TT
-    conv_batched_idx = (seg_id * TM + local_pos).clamp_(0, S * TM - 1)
-    seg_valid_mask = torch.arange(TM, device=device, dtype=torch.int64).unsqueeze(
-        0
-    ) < sl64.unsqueeze(1)
-
-    bias_offsets = None
-    bias_gather_idx = None
-    if num_heads is not None and S > 0:
-        H = int(num_heads)
-        block = H * sl64 * sl64
-        # int64, as in the host builder: an int32 prefix sum wraps.
-        bias_offsets = torch.zeros(S + 1, dtype=torch.int64, device=device)
-        bias_offsets[1:] = torch.cumsum(block, dim=0)
-        BB = int(bias_capacity) if bias_capacity is not None else int(bias_offsets[S])
-        # Decompose a flat packed-bias position into (segment, head, i, j) with
-        # arithmetic instead of concatenating one arange per segment.  Segment
-        # lengths are clamped to >= 1 so a padding segment cannot divide by zero;
-        # its entries are never read, because ``bias_offsets`` bounds each block.
-        p_ar = torch.arange(BB, device=device, dtype=torch.int64)
-        s_id = torch.searchsorted(bias_offsets[1:].contiguous(), p_ar, right=True).clamp_(max=S - 1)
-        t_s = sl64[s_id].clamp(min=1)
-        rem = p_ar - bias_offsets[s_id]
-        t_sq = t_s * t_s
-        head = (rem // t_sq).clamp_(0, H - 1)
-        within = rem - head * t_sq
-        row = within // t_s
-        col = within - row * t_s
-        bias_gather_idx = (
-            ((s_id * H + head) * TM + row.clamp_(max=TM - 1)) * TM + col.clamp_(max=TM - 1)
-        ).clamp_(0, S * H * TM * TM - 1)
-
-    return PackedLayout(
-        num_segs=S,
-        total_tokens=TT,
-        seg_lengths=seg_lengths,
-        cu_seqlens=cu_seqlens,
-        max_seg_len=TM,
-        pack_src_idx=pack_src_idx,
-        conv_gather_idx=conv_gather_idx,
-        gapped_len=gapped_len,
-        conv_batched_idx=conv_batched_idx,
-        seg_valid_mask=seg_valid_mask,
-        bias_offsets=bias_offsets,
-        bias_gather_idx=bias_gather_idx,
-        src_rows=S * padded_t,
-        padded_t=padded_t,
-    )
-
-
-def pack_hidden(xs: torch.Tensor, layout: PackedLayout) -> torch.Tensor:
-    """Gather valid frames of padded ``(B, Tp, D)`` into gapless ``(1, T_total, D)``."""
-    B, Tp, D = xs.shape
-    return xs.reshape(B * Tp, D).index_select(0, layout.pack_src_idx).unsqueeze(0)
-
-
-def unpack_hidden(packed: torch.Tensor, layout: PackedLayout, D: int) -> torch.Tensor:
-    """Scatter gapless ``(1, T_total, D)`` back to padded ``(B, Tp, D)`` (zeros in padding)."""
-    out = packed.new_zeros(layout.src_rows, D)
-    out.index_copy_(0, layout.pack_src_idx, packed.squeeze(0))
-    return out.reshape(layout.num_segs, layout.padded_t, D)

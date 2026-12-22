@@ -280,8 +280,17 @@ def test_wer_has_not_regressed(spec, device, tmp_path_factory):
     # an unforwarded key would leave the row silently measuring fp16.
     if spec.get("quantization"):
         cfg_kwargs["quantization"] = dict(spec["quantization"])
+    # The packed offline forward, where the row names it.
+    if spec.get("enable_sequence_packing"):
+        cfg_kwargs["enable_sequence_packing"] = True
 
     engine = ASREngine(EngineConfig(**cfg_kwargs))
+    if spec.get("enable_sequence_packing"):
+        # Packing serves a decode family that reads log-probs, and is ignored
+        # (with a warning) by one that reads hidden states: a row of the second
+        # kind would measure the padded forward under the packed row's name.
+        consumes = engine._output_processor.strategy.consumes
+        assert consumes == "log_probs", f"{spec['key']} measured a padded forward"
     quant = dict(spec.get("quantization") or {})
     if quant.get("scheme") or spec.get("quantize_recipe"):
         assert engine.quantization_info() is not None, f"{spec['key']} measured an fp model"

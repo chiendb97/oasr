@@ -53,6 +53,7 @@ from .functionals.conv import (
     conv2d_activation,
     depthwise_conv1d,
     depthwise_conv1d_silu,
+    depthwise_conv1d_varlen,
 )
 from .functionals.ctc_decode import (
     GpuDecoderConfig,
@@ -272,6 +273,7 @@ __all__ = [
     "conv1d_activation",
     "conv2d",
     "depthwise_conv1d_silu",
+    "depthwise_conv1d_varlen",
     "causal_conv1d",
     "conv2d_activation",
     "gemm",

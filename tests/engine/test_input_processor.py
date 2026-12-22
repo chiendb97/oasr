@@ -417,6 +417,56 @@ def _processor(sample_rate: int = 16000, **fcfg) -> InputProcessor:
     return InputProcessor(cfg, torch.device("cpu"))
 
 
+class TestExactFrameCounts:
+    """``num_frames`` is what extraction gives, wherever the frontend declares its count.
+
+    A packed forward lays its row out from these counts on the host rather than
+    read the lengths back, so there an off-by-one is not a bucketing error: it
+    shifts every later segment of the row.  Sample counts straddle the window
+    (400) and the hop (160), and include one too short for any frame.
+    """
+
+    SAMPLES = [1, 399, 400, 401, 559, 560, 561, 16000, 16001, 23456]
+
+    @pytest.mark.parametrize(
+        "device",
+        [
+            "cpu",
+            pytest.param(
+                "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("lfr", [(1, 1), (7, 6)])
+    @pytest.mark.parametrize("feature_type", ["fbank", "mfcc"])
+    def test_num_frames_is_the_extracted_length(self, device, lfr, feature_type):
+        cfg = EngineConfig(
+            ckpt_dir="/nonexistent",
+            feature_config=FeatureConfig(
+                sample_rate=16000,
+                num_mel_bins=80,
+                feature_type=feature_type,
+                lfr_m=lfr[0],
+                lfr_n=lfr[1],
+            ),
+        )
+        proc = InputProcessor(cfg, torch.device(device))
+        assert proc.frame_counts_exact
+        reqs = [
+            Request(audio=torch.randn(n), streaming=False, sample_rate=16000) for n in self.SAMPLES
+        ]
+        for req in reqs:
+            proc.prepare_offline(req)
+        expected = [req.num_frames for req in reqs]
+        _, lengths = proc.collate(reqs)
+        assert lengths.tolist() == expected
+
+    def test_without_snip_edges_it_is_an_estimate(self):
+        """The hop-based estimate can run one long, so nothing may plan from it."""
+        assert not _processor(snip_edges=False).frame_counts_exact
+        assert not _processor(feature_type="whisper_logmel").frame_counts_exact
+
+
 class TestCheckSampleRate:
     def test_matching_rate_is_accepted(self):
         _processor().check_sample_rate(16000)

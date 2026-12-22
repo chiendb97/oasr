@@ -9,7 +9,7 @@ a caller-owned post-transform, not an extractor property.
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Callable, Optional, Tuple
 
 import torch
 
@@ -25,6 +25,7 @@ from .registry import ExtractorSpec, StreamingFraming, register_extractor
 
 __all__ = [
     "kaldi_extract",
+    "kaldi_frame_counter",
     "kaldi_framing",
     "nemotron_extract",
     "nemotron_extract_streaming",
@@ -109,8 +110,28 @@ def kaldi_framing(config: FeatureConfig) -> StreamingFraming:
     )
 
 
-register_extractor(ExtractorSpec(kind="fbank", fn=kaldi_extract, framing=kaldi_framing))
-register_extractor(ExtractorSpec(kind="mfcc", fn=kaldi_extract, framing=kaldi_framing))
+def kaldi_frame_counter(config: FeatureConfig) -> Optional[Callable[[int], int]]:
+    """:func:`kaldi_extract`'s frame count: the ``snip_edges`` grid's.
+
+    Both of its paths count that grid -- the fused one through
+    ``kaldi_feat_lengths``, the per-utterance one through its backend -- so the
+    count is exact.  ``snip_edges=False`` is another grid, not vouched for here.
+    """
+    if not config.snip_edges:
+        return None
+    return kaldi_framing(config).frames_for
+
+
+register_extractor(
+    ExtractorSpec(
+        kind="fbank", fn=kaldi_extract, framing=kaldi_framing, frame_counter=kaldi_frame_counter
+    )
+)
+register_extractor(
+    ExtractorSpec(
+        kind="mfcc", fn=kaldi_extract, framing=kaldi_framing, frame_counter=kaldi_frame_counter
+    )
+)
 register_extractor(
     ExtractorSpec(
         kind="whisper_logmel",

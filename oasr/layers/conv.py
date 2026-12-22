@@ -370,6 +370,64 @@ class DepthwiseConv1d(nn.Module):
             out = out * mask
         return out
 
+    def forward_varlen(
+        self,
+        x: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        fill: torch.Tensor | None = None,
+        padding: tuple[int, int] | None = None,
+    ) -> torch.Tensor:
+        """Convolve each segment of sequence-packed rows as if it were alone.
+
+        ``x`` is ``(total, C)``, segment ``s`` being rows ``[cu_seqlens[s],
+        cu_seqlens[s + 1])`` (int32; ``max_seqlen`` is a host bound on the
+        longest).  A tap before a segment's first row reads ``fill`` (``(C,)``,
+        zero when ``None``) and one past its last reads zero: per segment,
+        :meth:`forward` over it with ``left`` rows of ``fill`` prepended.  That
+        is a causal convolution whose left context is not zero -- the Conformer
+        pads its convolution module's input, ahead of a biased projection.
+
+        ``padding`` overrides the constructed padding, as in :meth:`forward`,
+        and must be length-preserving (``left + right == kernel_size - 1``): the
+        output keeps the input's packing.  Rows outside every segment are not
+        written.
+        """
+        left, right = self.padding if padding is None else padding
+        if left + right != self.kernel_size - 1:
+            raise ValueError(
+                f"forward_varlen is length-preserving: padding ({left}, {right}) must sum "
+                f"to kernel_size - 1 = {self.kernel_size - 1}"
+            )
+        if use_conv_kernel(x):
+            assert x.is_contiguous(), (
+                f"DepthwiseConv1d.forward_varlen needs a contiguous input on the kernel path, "
+                f"got shape={tuple(x.shape)} strides={x.stride()}"
+            )
+            return oasr.depthwise_conv1d_varlen(
+                x,
+                self.weight,
+                self.bias,
+                (left, right),
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                fill=fill,
+            )
+        # The reference: one dense call per segment, its left context prepended.
+        out = torch.empty_like(x)
+        bounds = cu_seqlens.tolist()
+        for start, end in zip(bounds[:-1], bounds[1:]):
+            if end == start:
+                continue
+            segment = x[start:end].unsqueeze(0)
+            if fill is not None and left > 0:
+                context = fill.view(1, 1, -1).expand(1, left, -1)
+                segment = torch.cat((context, segment), dim=1)
+                out[start:end] = self.forward(segment, padding=(0, right))[0]
+            else:
+                out[start:end] = self.forward(segment, padding=(left, right))[0]
+        return out
+
     def extra_repr(self) -> str:
         return (
             f"{self.channels}, kernel_size={self.kernel_size}, padding={self.padding}, "

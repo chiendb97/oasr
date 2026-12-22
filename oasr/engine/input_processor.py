@@ -164,6 +164,9 @@ class InputProcessor:
         # construction — for an unregistered ``feature_type`` rather than on the
         # first request.
         self._extractor = build_extractor(self._feature_config)
+        # The frontend's exact frame count, where it declares one: admission then
+        # stamps each request with the frames extraction will give it.
+        self._frame_counter = self._extractor.frame_counter_for(self._feature_config)
         # Resolved on first streaming use, not here: a frontend's framing carries
         # preconditions (Kaldi's ``snip_edges``) that an offline-only engine has no
         # business paying.
@@ -256,19 +259,32 @@ class InputProcessor:
     # Batched offline processing
     # ------------------------------------------------------------------
 
-    def _estimate_num_frames(self, num_samples: int) -> int:
-        """Cheap bucketing estimate of feature-frame count from sample count.
+    @property
+    def frame_counts_exact(self) -> bool:
+        """Whether an offline request's ``num_frames`` is the count extraction gives.
 
-        Uses the Kaldi ``snip_edges`` formula so scheduler bucketing matches
-        the exact length the subsequent batched extraction will produce, but
-        without running the actual windowing / FFT.  Bucketing never needs
-        frame-perfect accuracy, so we fall back to a simple hop-based
-        estimate when ``snip_edges=False``.
+        True where the frontend declares its frame count
+        (:attr:`~oasr.features.ExtractorSpec.frame_counter`): ``num_frames`` is
+        then that count (after LFR, which is exact arithmetic), and a caller may
+        plan from it -- a packed forward lays out its row -- rather than read the
+        lengths back.  Elsewhere it is an estimate, good for bucketing only.
+        """
+        return self._frame_counter is not None
+
+    def _estimate_num_frames(self, num_samples: int) -> int:
+        """Feature-frame count from sample count, without running the frontend.
+
+        The frontend's own count where it declares one
+        (:attr:`frame_counts_exact`).  Otherwise the Kaldi ``snip_edges``
+        formula, or a hop-based estimate when ``snip_edges=False``: bucketing
+        never needs frame-perfect accuracy.
         """
         cfg = self._feature_config
         frame_length = cfg.frame_length_samples
         frame_shift = cfg.frame_shift_samples
-        if cfg.snip_edges:
+        if self._frame_counter is not None:
+            est = self._frame_counter(num_samples)
+        elif cfg.snip_edges:
             if num_samples < frame_length:
                 return 0
             est = (num_samples - frame_length) // frame_shift + 1

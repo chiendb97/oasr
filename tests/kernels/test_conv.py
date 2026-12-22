@@ -299,6 +299,107 @@ class TestDepthwiseConv1D:
         torch.testing.assert_close(output, expected, rtol=1e-2, atol=1e-2)
 
 
+class TestDepthwiseConv1DVarlen:
+    """``oasr.depthwise_conv1d_varlen``: each packed segment convolved alone.
+
+    The oracle is the dense kernel over the segment by itself, with ``left``
+    rows of ``fill`` prepended -- the context a padded forward gives a row --
+    and the two must agree bit for bit: the varlen kernel accumulates the same
+    taps in the same order.  An empty segment, a one-frame one and one shorter
+    than the kernel sit among the others.
+    """
+
+    LENGTHS = [37, 1, 0, 120, 15, 14, 3]
+
+    @staticmethod
+    def _segments(lengths, channels, dtype):
+        cu = [0]
+        for t in lengths:
+            cu.append(cu[-1] + t)
+        x = torch.randn(cu[-1], channels, device="cuda", dtype=dtype)
+        return x, torch.tensor(cu, device="cuda", dtype=torch.int32)
+
+    @pytest.mark.parametrize("channels", [256, 72, 13])
+    @pytest.mark.parametrize(
+        "kernel_size,padding", [(15, (14, 0)), (15, (7, 7)), (3, (1, 1)), (31, (30, 0))]
+    )
+    @pytest.mark.parametrize("with_fill", [True, False])
+    @pytest.mark.parametrize("with_bias", [True, False])
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_each_segment_is_the_dense_kernel_alone(
+        self, channels, kernel_size, padding, with_fill, with_bias, dtype
+    ):
+        torch.manual_seed(0)
+        x, cu = self._segments(self.LENGTHS, channels, dtype)
+        weight = torch.randn(kernel_size, channels, device="cuda", dtype=dtype) * 0.3
+        bias = torch.randn(channels, device="cuda", dtype=dtype) if with_bias else None
+        fill = torch.randn(channels, device="cuda", dtype=dtype) if with_fill else None
+
+        out = oasr.depthwise_conv1d_varlen(
+            x, weight, bias, padding, cu_seqlens=cu, max_seqlen=max(self.LENGTHS), fill=fill
+        )
+
+        left, right = padding
+        bounds = cu.tolist()
+        for start, end in zip(bounds[:-1], bounds[1:]):
+            if start == end:
+                continue
+            segment = x[start:end].unsqueeze(0)
+            if fill is not None:
+                context = fill.view(1, 1, -1).expand(1, left, -1)
+                segment = torch.cat((context, segment), dim=1).contiguous()
+                ref = oasr.depthwise_conv1d(segment, weight, bias, (0, right))
+            else:
+                ref = oasr.depthwise_conv1d(segment, weight, bias, (left, right))
+            assert torch.equal(out[start:end], ref[0])
+
+    def test_destination_passing_and_rows_outside_every_segment(self):
+        """``out`` is written in place, and only the segments' rows of it."""
+        x, cu = self._segments([5, 9], 64, torch.float16)
+        weight = torch.randn(3, 64, device="cuda", dtype=torch.float16)
+        out = torch.full((16, 64), 7.0, device="cuda", dtype=torch.float16)
+        got = oasr.depthwise_conv1d_varlen(
+            torch.cat((x, x[:2])), weight, None, 1, out, cu_seqlens=cu, max_seqlen=9
+        )
+        assert got.data_ptr() == out.data_ptr()
+        assert torch.equal(out[14:], torch.full_like(out[14:], 7.0))
+
+    def test_a_padding_that_changes_the_length_is_refused(self):
+        x, cu = self._segments([5], 64, torch.float16)
+        weight = torch.randn(15, 64, device="cuda", dtype=torch.float16)
+        with pytest.raises(Exception, match="length-preserving"):
+            oasr.depthwise_conv1d_varlen(x, weight, None, (14, 2), cu_seqlens=cu, max_seqlen=5)
+
+    def test_more_segments_than_a_grid_has_rows_are_refused(self):
+        x = torch.empty(0, 64, device="cuda", dtype=torch.float16)
+        weight = torch.randn(3, 64, device="cuda", dtype=torch.float16)
+        cu = torch.zeros(65537, device="cuda", dtype=torch.int32)
+        with pytest.raises(Exception, match="at most 65535 segments"):
+            oasr.depthwise_conv1d_varlen(x, weight, None, 1, cu_seqlens=cu, max_seqlen=0)
+
+    @pytest.mark.parametrize("left", [14, 0])
+    def test_the_layer_torch_path_agrees(self, left):
+        """``DepthwiseConv1d.forward_varlen``'s per-segment torch path is the
+        kernel's oracle on CPU; here both run on the same CUDA input."""
+        from oasr.layers._backend import layers_backend_override
+        from oasr.layers.conv import DepthwiseConv1d
+
+        torch.manual_seed(1)
+        layer = DepthwiseConv1d(64, 15).to("cuda", torch.float16)
+        x, cu = self._segments(self.LENGTHS, 64, torch.float16)
+        fill = torch.randn(64, device="cuda", dtype=torch.float16) if left else None
+        padding = (left, 14 - left)
+        kernel = layer.forward_varlen(x, cu, max(self.LENGTHS), fill=fill, padding=padding)
+        with layers_backend_override("torch"):
+            torch_path = layer.forward_varlen(x, cu, max(self.LENGTHS), fill=fill, padding=padding)
+        rows = torch.cat(
+            [torch.arange(a, b) for a, b in zip(cu.tolist()[:-1], cu.tolist()[1:])]
+        ).to("cuda")
+        torch.testing.assert_close(
+            kernel.index_select(0, rows), torch_path.index_select(0, rows), rtol=1e-2, atol=1e-2
+        )
+
+
 class TestCausalConv1D:
     """``oasr.causal_conv1d``: one streaming chunk, with its state carried in place.
 
