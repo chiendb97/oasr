@@ -17,10 +17,9 @@
 //    that may be `-inf`, an explicit empty-previous select, a fully masked row
 //    that comes back exactly zero, `Check_inf` on every tile.
 //  * **Top-left causal** and the per-stream key window `[seqstart_k,
-//    seqlen_k)` (`fmha_block.h`, `fmha_mask.h`), split four ways exactly as in
-//    `fmha_mainloop_sm80.h`: the first tile, the causal/local right edge, an
-//    unmasked interior, and the left edge where a window or `seqstart_k`
-//    applies.
+//    seqlen_k)` (`fmha_block.h`, `fmha_mask.h`), masked exactly as in
+//    `fmha_mainloop_sm80.h`: the first tile, the tiles an edge crosses, and an
+//    interior without a mask.
 //  * **An additive bias**, which FA3 does not have: read straight from global
 //    memory into the score accumulator's register layout, issued *before* the
 //    QK gemm is waited on so its latency hides behind the tensor cores
@@ -349,8 +348,7 @@ struct CollectiveFmhaMainloopSm90 {
                                                              SeqlenInfo_t const& info,
                                                              int const m_block,
                                                              int const split_idx) {
-        auto const mm = BlockMN_t::get_n_block_min_max(info, m_block, params.window_size_left,
-                                                       params.window_size_right);
+        auto const mm = BlockMN_t::get_n_block_min_max(info, m_block, params.window);
         int lo = get<0>(mm);
         int hi = get<1>(mm);
         if constexpr (Split) {
@@ -632,9 +630,8 @@ struct CollectiveFmhaMainloopSm90 {
         Tensor tOrV = wg_mma_pv.partition_fragment_B(sVt);
 
         int const seqlen_k = info.seqlen_k;
-        Mask<kBlockM, kBlockN, TiledMmaQK> mask(thread_idx, seqlen_k, info.seqstart_k,
-                                                params.window_size_left,
-                                                params.window_size_right);
+        Mask<kBlockM, kBlockN, TiledMmaQK, Is_causal, Is_local> const mask(
+            thread_idx, m_block, seqlen_k, info.seqstart_k, params.window);
 
         // --- bias ------------------------------------------------------------
         auto bias_plane = [&] {
@@ -729,8 +726,7 @@ struct CollectiveFmhaMainloopSm90 {
                                                        tSrK(_, _, _, smem_pipe_read.index()), tSrS);
         apply_bias(tSrS, smem_pipe_read.index());
         pipeline_k.consumer_release(smem_pipe_read);
-        mask.template apply</*Seqlenk_mask=*/true, Is_causal, Is_local, /*Seqstart_mask=*/true>(
-            tSrS, m_block, n_block);
+        mask.template apply</*Seqlenk_mask=*/true>(tSrS, n_block);
         {
             auto scores_scale =
                 softmax.template max_get_scale</*Is_first=*/true, /*Check_inf=*/true>(tSrS);
@@ -753,7 +749,9 @@ struct CollectiveFmhaMainloopSm90 {
         cute::clear(tOrO);
 
         // Each step: tile n's QK gemm, tile n+1's PV gemm, tile n's softmax.
-        auto fwd_step = [&](int const n_blk, auto mask_fn) {
+        // Inlined by force, as `kv_step` of `fmha_mainloop_sm80.h` is: a masked,
+        // biased step the compiler left out of line cost 0.9-1.0 KiB of stack.
+        auto fwd_step = [&](int const n_blk, auto mask_fn) CUTLASS_LAMBDA_FUNC_INLINE {
             PipelineState smem_pipe_read_v = smem_pipe_read;
             ++smem_pipe_read;
             Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
@@ -788,53 +786,27 @@ struct CollectiveFmhaMainloopSm90 {
             softmax.rescale_o(tOrO, scores_scale);
         };
 
-        // --- (b) the causal / local right edge -------------------------------
-        // Same bounds, and the same treatment of the tile straddling
-        // `seqstart_k`, as `fmha_mainloop_sm80.h` -- see the reasoning there.
+        // --- (b) the edges, masked, and (c) the interior, not ----------------
+        // Two copies of the step, as in `fmha_mainloop_sm80.h` -- see the
+        // reasoning there.
         int const n_block_right_masked = BlockMN_t::get_n_block_min_right_masked(
-            m_block, n_block_min, params.window_size_right);
-        if constexpr (Is_causal || Is_local) {
-            auto mask_fn = [&](auto& s, int nb) {
-                mask.template apply</*Seqlenk_mask=*/false, Is_causal, Is_local,
-                                    /*Seqstart_mask=*/false>(s, m_block, nb);
-            };
-            int const n_block_seqstart = BlockMN_t::get_n_block_seqstart(info);
-            int const n_block_right_unstarted =
-                std::max(n_block_right_masked, n_block_seqstart + 1);
-            CUTLASS_PRAGMA_NO_UNROLL
-            for (; n_block >= n_block_right_unstarted; --n_block) {
-                fwd_step(n_block, mask_fn);
-            }
-            if (n_block >= n_block_right_masked && n_block >= n_block_min) {
-                auto mask_start_fn = [&](auto& s, int nb) {
-                    mask.template apply</*Seqlenk_mask=*/false, Is_causal, Is_local,
-                                        /*Seqstart_mask=*/true>(s, m_block, nb);
-                };
-                fwd_step(n_block, mask_start_fn);
-                --n_block;
-            }
-        }
-
-        // --- (c) the interior: no predicate ----------------------------------
+            m_block, n_block_min, params.window);
         int const n_block_left_unmasked = BlockMN_t::get_n_block_min_left_unmasked(
-            info, m_block, n_block_min, params.window_size_left);
-        {
-            auto mask_fn = [](auto&, int) {};
-            CUTLASS_PRAGMA_NO_UNROLL
-            for (; n_block >= n_block_left_unmasked; --n_block) {
-                fwd_step(n_block, mask_fn);
-            }
-        }
-
-        // --- (d) the left edge: window and/or seqstart_k ---------------------
-        {
-            auto mask_fn = [&](auto& s, int nb) {
-                mask.template apply</*Seqlenk_mask=*/false, /*Causal_mask=*/false, Is_local,
-                                    /*Seqstart_mask=*/true>(s, m_block, nb);
-            };
-            CUTLASS_PRAGMA_NO_UNROLL
-            for (; n_block >= n_block_min; --n_block) {
-                fwd_step(n_block, mask_fn);
+            info, m_block, n_block_min, params.window);
+        auto edge_mask = [&](auto& s, int nb) {
+            mask.template apply</*Seqlenk_mask=*/false>(s, nb);
+        };
+        auto no_mask = [](auto&, int) {};
+        CUTLASS_PRAGMA_NO_UNROLL
+        while (n_block >= n_block_min) {
+            if (n_block >= n_block_right_masked || n_block < n_block_left_unmasked) {
+                fwd_step(n_block, edge_mask);
+                --n_block;
+            } else {
+                CUTLASS_PRAGMA_NO_UNROLL
+                do {
+                    fwd_step(n_block, no_mask);
+                } while (--n_block >= n_block_left_unmasked);
             }
         }
 

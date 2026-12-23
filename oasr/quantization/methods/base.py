@@ -88,7 +88,7 @@ class QuantMethod(ABC):
     @abstractmethod
     def apply(self, layer: "QuantizableLayer", x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         """The quantized forward; *kwargs* are the layer's own forward arguments
-        (a convolution's ``padding`` override)."""
+        (a convolution's ``padding`` override, a ``Linear``'s ``bias`` for the call)."""
 
     @abstractmethod
     def apply_reference(

@@ -200,7 +200,7 @@ class TestPacking:
                 -1,
             )
         else:
-            fn(out.view(B, H_kv, G, D), q, *args, 1 / math.sqrt(D), -1, -1)
+            fn(out.view(B, H_kv, G, D), q, *args, 1 / math.sqrt(D), -1, -1, 1, 0)
         assert torch.equal(routed, out)
 
     def test_a_strided_destination(self):

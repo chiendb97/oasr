@@ -253,7 +253,9 @@ class W8A8Method(QuantMethod):
         )
 
     # -- forward ---------------------------------------------------------------
-    def apply(self, layer: "QuantizableLayer", x: Activation) -> Activation:  # type: ignore[override]
+    def apply(  # type: ignore[override]
+        self, layer: "QuantizableLayer", x: Activation, bias: Optional[torch.Tensor] = None
+    ) -> Activation:
         dtype = x.dtype
         if (
             self.lane is None
@@ -261,7 +263,7 @@ class W8A8Method(QuantMethod):
             or dtype not in _SERVED
             or layers_backend() == "torch"
         ):
-            return self.apply_reference(layer, x)
+            return self.apply_reference(layer, x, bias=bias)
         module: nn.Module = layer  # type: ignore[assignment]
         if isinstance(x, QuantizedActivation):
             q, a_scale = self._check_format(x), x.scale
@@ -278,14 +280,15 @@ class W8A8Method(QuantMethod):
                 x, _optional(module, "smooth_inv"), dtype=self.storage_dtype
             )
         weight, w_scale = layer.quant_weight(), _tensor(module, "weight_scale")
-        bias, act = _optional(module, "bias"), layer.fused_activation
+        bias = _optional(module, "bias") if bias is None else bias
+        act = layer.fused_activation
         if self.emit is not None:
             data = self.lane.run_quant(q, weight, a_scale, w_scale, bias, act, self.emit.mul, dtype)
             return QuantizedActivation(data, self.emit.scale, dtype)
         return self.lane.run(q, weight, a_scale, w_scale, bias, act, dtype)
 
     def apply_reference(  # type: ignore[override]
-        self, layer: "QuantizableLayer", x: Activation
+        self, layer: "QuantizableLayer", x: Activation, bias: Optional[torch.Tensor] = None
     ) -> Activation:
         module: nn.Module = layer  # type: ignore[assignment]
         dtype = x.dtype
@@ -301,7 +304,8 @@ class W8A8Method(QuantMethod):
                 x, _optional(module, "smooth_inv"), dtype=self.storage_dtype
             )
         weight, w_scale = layer.quant_weight(), _tensor(module, "weight_scale")
-        bias, act = _optional(module, "bias"), layer.fused_activation
+        bias = _optional(module, "bias") if bias is None else bias
+        act = layer.fused_activation
         if self.emit is not None:
             mul = self.emit.mul.to(q.device)
             data = reference_scaled_mm_quant(q, weight, a_scale, w_scale, bias, act, mul, dtype)

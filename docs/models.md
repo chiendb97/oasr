@@ -410,8 +410,10 @@ vocabulary projection.
 cache-aware streaming. Reference release:
 `nvidia/nemotron-3.5-asr-streaming-0.6b`.
 
-Every subsampling-stage pointwise Conv2D fuses ReLU into its existing epilogue.
-The RNN-T joint still uses standalone `Relu` because activation applies to the
+Every subsampling-stage pointwise Conv2D fuses ReLU into its existing epilogue,
+and every depthwise one takes the stage's causal padding and the rows' valid
+lengths as arguments rather than a masked and padded copy of its input. The RNN-T
+joint still uses standalone `Relu` because activation applies to the
 sum of encoder and decoder projections before the vocabulary head.
 
 - 24-layer macaron Conformer over **causal depthwise-separable 8× Conv2d
@@ -424,16 +426,26 @@ sum of encoder and decoder projections before the vocabulary head.
   trained, not a streaming-only device: a query sees its own chunk of
   `num_lookahead_tokens + 1` frames plus `(sliding_window - 1) // chunk` earlier
   ones.
-- **Offline attention runs in query blocks.** The same window bounds what the
-  offline pass computes: each block of `OFFLINE_BLOCK_FRAMES` queries (64,
-  rounded up to whole chunks) is scored against its own frames plus the trained
-  history, i.e. one streaming step with `cache_t1 = left`, run for every block at
-  once. Scores and the relative table then grow with `T`, not `T²`. Upstream
-  builds the whole `T x (2T - 1)` table and masks almost all of it, which ran
-  long audio out of memory. An utterance that blocks would not cut to half the
-  dense scores (`T <= 2 * keys`, 240 frames on the release) stays one dense
-  block, because copying K and V into overlapping blocks costs more than it saves
-  there.
+- **The window bounds what attention computes, offline too**, so scores and the
+  relative table grow with `T`, not `T²`. Upstream builds the whole
+  `T x (2T - 1)` table and masks almost all of it, which ran long audio out of
+  memory. The encoder picks one of two plans per forward, from the attention lane
+  and the dtype alone:
+  - `WindowPlan`, wherever the C++ lane runs (fp16/bf16 on sm80/86/89/90/120): the
+    kernel takes the window itself (`AttentionWindow`, chunked, offset by the
+    cached frames when streaming) and the lengths, so there is no mask and no copy
+    of K or V. Each query is scored against the ~70 distances its window reaches,
+    `(q + u) · R + (v - u) · R`: `u` is the query projection's bias for the call,
+    the second term a constant of the weights kept per layer with the projected
+    table, and the relative shift a strided view the kernel reads as its bias.
+  - `BlockPlan` elsewhere (CPU, fp32, SDPA, the CuTeDSL lane, unlimited history,
+    `OASR_ATTN_WINDOW=0`): each block of `OFFLINE_BLOCK_FRAMES` queries (64,
+    rounded up to whole chunks) is scored against its own frames plus the trained
+    history under a materialized mask, i.e. one streaming step with
+    `cache_t1 = left`, run for every block at once. An utterance that blocks would
+    not cut to half the dense scores (`T <= 2 * keys`, 240 frames on the release)
+    stays one dense block, because copying K and V into overlapping blocks costs
+    more than it saves there.
 - `predictor.py` — 2-layer **LSTM** predictor on `oasr.layers.LSTM`'s fused
   recurrent kernels + additive joint
   `head(relu(enc_proj + dec_proj))` + the language-prompt projector, with **no

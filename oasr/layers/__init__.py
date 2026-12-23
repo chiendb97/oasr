@@ -26,7 +26,7 @@ from ._quantizable import (
     QuantizedActivation,
 )
 from .activation import Gelu, Relu, Sigmoid, SwooshL, SwooshR, Tanh
-from .attention import Attention, RelPositionMultiHeadedAttention
+from .attention import Attention, AttentionWindow, RelPositionMultiHeadedAttention
 from .conv import (
     Conv1d,
     Conv1dActivation,
@@ -72,6 +72,7 @@ __all__ = [
     "reset_backend_stats",
     # Attention
     "Attention",
+    "AttentionWindow",
     "RelPositionMultiHeadedAttention",
     # Activation
     "Gelu",

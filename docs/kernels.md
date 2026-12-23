@@ -84,7 +84,7 @@ by an arch-free kernel shell, and the dispatch is `*_launch_template.h` — see
 | GEMM, BMM, GroupGEMM | **jinja** | `cutlass_gemm_configs.h` | Jinja renders `.cu` with baked-in config |
 | Dense Conv1D / Conv2D | **jinja** | `cutlass_conv2d_configs.h` | Jinja renders `.cu` with baked-in config; each tactic exports strict BTC/KSC Conv1D and NHWC/KRSC Conv2D entry points. SM75–89 and SM120 use the CUTLASS 2.x implicit GEMM; SM90/SM100 use the 3.x `conv::CollectiveBuilder` — see [Conv2D on SM90/SM100](#conv2d-on-sm90--sm100) for why that config is *not* a copy of the GEMM one |
 | Depthwise / causal Conv1D | **dispatch** | `conv1d_dispatch.inc` | Direct compilation, VecSize macro |
-| Grouped / depthwise Conv2D | **direct** | `grouped_conv2d.cuh` | NHWC 3×3/7×7 specializations; bias and optional activation share the convolution launch. It also holds the subsampling stems' dense kernels (at most nine input taps, chosen over cuDNN on sm_90 by `_small_channel_eligible`): `smallChannelConv2d3x3Kernel` for the one-channel 3×3 window every in-tree front end opens with (U2++, Nemotron, Zipformer) -- input rows staged in shared memory, taps in registers, grid-stride tiles, an interior path with no bounds test; it writes at up to 1.8 TB/s on H100, 0.29–0.47× of cuDNN's time on U2++'s 1→256 -- and `smallChannelConv2dKernel` for any other window. Both accumulate in one order, bit-identical to the generic grouped kernel |
+| Grouped / depthwise Conv2D | **direct** | `grouped_conv2d.cuh` | NHWC 3×3/7×7 specializations; bias and optional activation share the convolution launch. Padding may be `(before, after)` on either axis, and `lengths` makes the rows of `x[n]` past `lengths[n]` read as zero: a causal stem's masked, padded copy of a 256-channel activation is then never written. It also holds the subsampling stems' dense kernels (at most nine input taps, chosen over cuDNN on sm_90 by `_small_channel_eligible`): `smallChannelConv2d3x3Kernel` for the one-channel 3×3 window every in-tree front end opens with (U2++, Nemotron, Zipformer) -- input rows staged in shared memory, taps in registers, grid-stride tiles, an interior path with no bounds test; it writes at up to 1.8 TB/s on H100, 0.29–0.47× of cuDNN's time on U2++'s 1→256 -- and `smallChannelConv2dKernel` for any other window. Both accumulate in one order, bit-identical to the generic grouped kernel |
 | Norm | **dispatch** | `norm_dispatch.inc` | Direct compilation, block/vec macro |
 | Activation | **dispatch** | `activation_dispatch.inc` | Direct compilation, VecSize macro |
 | Pooling | **direct** | `pooling.cuh` | 128-bit channel vectors in BTC layout; specialized 2×2, generic, and narrow-channel launches |
@@ -406,7 +406,7 @@ allocates its output tensor, and calls into the compiled module.
 | `oasr/functionals/gemm.py` | `gemm`, `bmm`, `group_gemm`, and the fused epilogues `gemm_activation` (RELU/tanh-GELU/exact-erf GELU/SWISH) and `gemm_log_softmax` (the CTC head fast path) |
 | `oasr/functionals/gemm_torch.py` | Torch/cuBLAS runners — `torch_gemm`, `torch_gemm_activation`, `torch_bmm`, `torch_gemm_log_softmax` — mirroring the CUTLASS launcher contract exactly (output-first, in-place / CUDA-graph-safe, `D = A @ Bᵀ`). Doubles as a `Tactic("torch")` autotuner candidate and as the production dispatch target. Deliberately free of any `oasr.tune` import. |
 | `oasr/functionals/norm.py` | `layer_norm`, `rms_norm`, `batch_norm1d`, `group_norm`, fused norm+activation |
-| `oasr/functionals/conv.py` | dense / depthwise / pointwise / causal Conv1D; dense, grouped and depthwise Conv2D. Dense NHWC 1×1 Conv2D dispatches as GEMM; Conv1D depthwise padding may be an integer or `(left, right)` pair. `depthwise_conv1d_varlen` convolves each segment of a packed `(total, C)` row alone, over `cu_seqlens`, reading an optional per-channel `fill` for the taps before a segment's start (a causal module's left context); length-preserving padding only, and bit-identical per segment to `depthwise_conv1d` over the segment with the fill rows prepended |
+| `oasr/functionals/conv.py` | dense / depthwise / pointwise / causal Conv1D; dense, grouped and depthwise Conv2D. Dense NHWC 1×1 Conv2D dispatches as GEMM; Conv1D depthwise padding may be an integer or `(left, right)` pair; a grouped Conv2D takes such a pair on either axis, and per-image valid `lengths`. `depthwise_conv1d_varlen` convolves each segment of a packed `(total, C)` row alone, over `cu_seqlens`, reading an optional per-channel `fill` for the taps before a segment's start (a causal module's left context); length-preserving padding only, and bit-identical per segment to `depthwise_conv1d` over the segment with the fill rows prepended |
 | `oasr/functionals/activation.py` | standalone exact-erf `gelu`, `sigmoid`, `tanh`, `relu`, `glu`, `swish`, `swoosh_l`, `swoosh_r` |
 | `oasr/functionals/pooling.py` | BTC/TC `avg_pool1d` and `max_pool1d`, including symmetric padding and ceil mode (`count_include_pad` for avg; `dilation` and `return_indices` are refused, not ignored) |
 | `oasr/functionals/slot_state.py` | `slot_state_gather` / `slot_state_scatter` — `index_select` / `index_copy_` over a list of slot-cached states in one launch, and `rows_dense`, the launcher's layout contract stated in Python |
@@ -692,7 +692,8 @@ Measurements, including the profile that produced the ladder:
 
 ```python
 oasr.fmha(q, k, v, *, softmax_scale, attn_bias, cache_seqlens, cache_seqstarts,
-          block_table, causal, window_left, window_right, out, backend)
+          block_table, causal, window_left, window_right, window_chunk,
+          window_offset, out, backend)
 ```
 
 Three cache modes share one signature:
@@ -738,8 +739,19 @@ Two capabilities exist on the `cxx` lane only:
 
 | Capability | Why not on `cute` |
 |---|---|
-| `window_left` / `window_right` — a per-row sliding window, top-left aligned | its `local` axis is the per-*stream* `[seqstart_k, seqlen_k)` pair, a different thing with no argument for this |
+| `window_left` / `window_right` — a per-row sliding window, top-left aligned; with `window_chunk`, one that moves a whole chunk of rows at a time, and with `window_offset`, one that starts behind a KV cache | its `local` axis is the per-*stream* `[seqstart_k, seqlen_k)` pair, a different thing with no argument for this |
 | causal and windowed **varlen**, and varlen at all without a second kernel | packed input there is a separate ~600-line `kernel_varlen`; here it is the same instantiation with a zero batch stride |
+
+A window costs nothing to build and skips the K tiles outside it. Row `r` reads
+keys `[offset + c - left, offset + c + chunk - 1 + right]`, where `c` is the
+first row of its chunk (`include/oasr/attention/fmha_window.h`, one definition
+for the block range and the mask). The mask *assigns* `-inf` after the bias is
+added, so an `attn_bias` may hold anything outside the window: a relative-position
+bias can then be a skewed view of its scores by distance rather than a
+`(T_q, T_k)` tensor. `oasr.layers.Attention` takes the window as an
+`AttentionWindow`, and `Attention.takes_window(x)` says whether a kernel will
+apply it, for a model with something better than a materialized mask to turn to
+(`OASR_ATTN_WINDOW=0` makes it say no: the A/B arm).
 
 The `cxx` lane also splits the K range when the grid cannot fill the machine
 (flash-decoding). `num_splits` is a pure function of `(shape, SM count)` —
@@ -886,7 +898,7 @@ Two rules in that header are load-bearing rather than stylistic:
 numbered items, each one a place where FlashAttention's reference is wrong for
 OASR's masking semantics, with the failure each one prevents.
 
-Two implementation notes, because nothing in the C++ says them:
+Three implementation notes:
 
 - **Every load is branch-free but one.** Q, every deeper K/V tile and the paged
   gather fold their predicates into the ZFILL `cp.async` (`cute_sm80::copy_zfill`);
@@ -902,6 +914,15 @@ Two implementation notes, because nothing in the C++ says them:
   registers. A one-tile-ahead register prefetch was built and measured: it
   bought 3–4% on streaming chunks and cost up to 6% on interior 2–4-tile CTAs,
   including a realistic Conformer batch, so it is not shipped (`fmha_bias.h`).
+- **A lambda in a loop is marked `CUTLASS_LAMBDA_FUNC_INLINE`.** The compiler
+  stops inlining into a function that has grown big enough, and a K step it
+  leaves out of line passes the tiles it captured through the stack: about
+  1 KiB a thread, a right answer, and seven times the time (a paged, biased,
+  windowed streaming step at head dim 128). `TestEveryLoopStepIsInlined` reads
+  the frame size of every built variant. Each call is then a copy of the step,
+  and a launch between other kernels finds the instruction cache cold, so the
+  calls are few: every tile an edge crosses shares one masked copy, and the
+  interior has a bare one.
 
 #### The single-query decode kernel (`fmha_decode.h`)
 

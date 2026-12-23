@@ -380,10 +380,10 @@ class NemotronModel(BaseAsrModel):
         ``relative_k_proj`` (its input is the sinusoidal table), the LSTM
         predictor (``decoder``), the ``joint`` and the language-prompt projector.
         Pinned batch-invariant when quantized: the subsampling projection
-        (``M = B x T``) and ``relative_k_proj`` (``M = 2L - 1`` with ``L`` the
-        padded length, or one attention block's keys once the offline pass runs
-        in blocks, so it can depend on what shares the batch) -- the two fp
-        GEMMs ahead of int8 layers.
+        (``M = B x T``) and ``relative_k_proj``, the two fp GEMMs ahead of int8
+        layers.  Attention by blocks of queries gives the latter ``M = 2L - 1``,
+        ``L`` the padded length or one block's keys, so it can depend on what
+        shares the batch; a windowed kernel's table is projected once per weights.
         """
         groups: List[SmoothGroup] = []
         chains: List[GemmChain] = []

@@ -552,9 +552,9 @@ class TestOnlineInt8:
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("arch", ARCHS)
     def test_every_kernel_agrees_with_its_reference_in_the_model(self, arch, dtype, scheme):
-        """Each quantized layer, on the input the real forward hands it (fused-norm
-        int8 included), against its torch emulation; then the whole model against
-        the all-torch path."""
+        """Each quantized layer, on what the real forward hands it (fused-norm int8
+        and a call's own bias included), against its torch emulation; then the whole
+        model against the all-torch path."""
         if scheme is FP8_W8A8 and torch.cuda.get_device_capability() < (8, 9):
             pytest.skip("fp8 tensor cores need sm89+")
         model = _quantize_online(_model(arch), scheme).to(device="cuda", dtype=dtype)
@@ -566,8 +566,8 @@ class TestOnlineInt8:
         checked: Dict[str, int] = {}
 
         def check(path):
-            def hook(module, args, output):
-                ref = module.quant_method.apply_reference(module, args[0])
+            def hook(module, args, kwargs, output):
+                ref = module.quant_method.apply_reference(module, args[0], **kwargs)
                 if isinstance(output, QuantizedActivation):
                     output, ref = output.data.float(), ref.data.float()
                 got, ref = output.float(), ref.float()
@@ -577,7 +577,9 @@ class TestOnlineInt8:
 
             return hook
 
-        handles = [layer.register_forward_hook(check(p)) for p, layer in layers.items()]
+        handles = [
+            layer.register_forward_hook(check(p), with_kwargs=True) for p, layer in layers.items()
+        ]
         try:
             with torch.no_grad():
                 got = PATHS[arch](model, device="cuda", dtype=dtype)

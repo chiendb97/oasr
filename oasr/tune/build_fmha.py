@@ -249,7 +249,7 @@ def _operands(pt: AttnPoint, shape: S.AttnShape, g: torch.Generator) -> Dict[str
         "starts": starts,
         "block_table": block_table,
         "causal": shape.mask == "causal",
-        "window": (pt.window_left, pt.window_right) if shape.mask == "window" else (-1, -1),
+        "window": pt.window if shape.mask == "window" else {},
         "scale": 1.0 / math.sqrt(D),
     }
 
@@ -265,8 +265,6 @@ def _bytes(ops: Dict[str, Any]) -> int:
 def _call(ops: Dict[str, Any], out: torch.Tensor, backend: Any):
     from oasr.functionals.attention import fmha
 
-    wl, wr = ops["window"]
-
     def run():
         return fmha(
             ops["q"],
@@ -278,8 +276,7 @@ def _call(ops: Dict[str, Any], out: torch.Tensor, backend: Any):
             cache_seqstarts=ops["starts"],
             block_table=ops["block_table"],
             causal=ops["causal"],
-            window_left=wl,
-            window_right=wr,
+            **ops["window"],
             out=out,
             validate=False,
             backend=backend,
@@ -302,14 +299,14 @@ def _reference(ops: Dict[str, Any], rows: int) -> Tuple[torch.Tensor, torch.Tens
     bias = None if ops["bias"] is None else ops["bias"][:rows]
     lens = None if ops["lens"] is None else ops["lens"][:rows]
     starts = None if ops["starts"] is None else ops["starts"][:rows]
-    wl, wr = ops["window"]
+    window = ops["window"]
     causal, scale = ops["causal"], ops["scale"]
     bias32 = None if bias is None else bias.float()
     ref = _sdpa_reference(
-        q.float(), k.float(), v.float(), scale, bias32, lens, causal, starts, wl, wr
+        q.float(), k.float(), v.float(), scale, bias32, lens, causal, starts, **window
     )
     lib = _sdpa_reference(
-        q, k.contiguous(), v.contiguous(), scale, bias, lens, causal, starts, wl, wr
+        q, k.contiguous(), v.contiguous(), scale, bias, lens, causal, starts, **window
     )
     return ref, lib
 

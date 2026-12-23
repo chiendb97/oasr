@@ -3,8 +3,9 @@
 """Causal 8x depthwise-separable subsampling for the Nemotron encoder.
 
 Stages stay in NHWC; checkpoint projection weights are permuted at load time to
-match its flattened ``(frequency, channel)`` order. Invalid time positions are
-re-zeroed after every biased convolution so padding cannot become signal.
+match its flattened ``(frequency, channel)`` order. Every biased convolution's
+output is read as zero past the row's valid length, so padding cannot become
+signal.
 """
 
 from __future__ import annotations
@@ -46,37 +47,15 @@ class _CausalPad:
         #: ``(left, right)`` on the frequency axis.
         self.freq = (kernel - 1, stride - 1)
 
-    def apply(self, x: torch.Tensor) -> torch.Tensor:
-        """Pad NHWC ``(B, T, F, C)``: ``F.pad`` counts dims from the last."""
-        return F.pad(x, (0, 0, self.freq[0], self.freq[1], self.time[0], self.time[1]))
+    def apply(self, x: torch.Tensor, time: Tuple[int, int]) -> torch.Tensor:
+        """A padded copy of NHWC ``(B, T, F, C)``: ``time`` and the frequency padding.
 
-    def apply_masked(self, x: torch.Tensor, lengths: Optional[torch.Tensor]) -> torch.Tensor:
-        """``apply(_mask_time(x, lengths))`` in one pass over ``x``.
-
-        The mask's product is written straight into the interior of the padded
-        buffer and only the thin borders are zeroed: the two-step form wrote the
-        masked activation and then copied all of it again into ``F.pad``'s
-        output -- 2.3 ms of a 64 x 16 s batch's stem output (1.7 GB) on H100.
-        The same values: each element is the same ``x * keep`` product.
+        For ``conv_in`` alone, whose dense kernel pads symmetrically and whose one
+        input channel makes the copy cheap.  A depthwise stage takes the padding,
+        and its rows' lengths, as arguments: a masked copy of what it reads (256
+        channels) cost more than its convolution.
         """
-        b, t, f, c = x.shape
-        (tl, tr), (fl, fr) = self.time, self.freq
-        out = x.new_empty((b, tl + t + tr, fl + f + fr, c))
-        out[:, :tl].zero_()
-        out[:, tl + t :].zero_()
-        out[:, tl : tl + t, :fl].zero_()
-        out[:, tl : tl + t, fl + f :].zero_()
-        interior = out[:, tl : tl + t, fl : fl + f]
-        if lengths is None:
-            interior.copy_(x)
-        else:
-            keep = torch.arange(t, device=x.device).unsqueeze(0) < lengths.unsqueeze(1)
-            torch.mul(x, keep[:, :, None, None], out=interior)
-        return out
-
-    def apply_freq(self, x: torch.Tensor) -> torch.Tensor:
-        """Frequency padding only — the streaming path supplies time context itself."""
-        return F.pad(x, (0, 0, self.freq[0], self.freq[1]))
+        return F.pad(x, (0, 0, *self.freq, *time))
 
     def out_length(self, lengths: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
         if lengths is None:
@@ -137,11 +116,11 @@ class NemotronSubsampling(nn.Module):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """``features (B, T, n_mels)`` → ``(embeddings (B, T', hidden), lengths)``."""
         x = features.unsqueeze(-1)  # (B, T, F, 1) NHWC, no copy
-        x = self.conv_in(self._pad.apply(x))
+        x = self.conv_in(self._pad.apply(x, self._pad.time))
         lengths = self._pad.out_length(lengths)
         for stage in self.layers:
-            # Each stage's input is the previous one's output, masked, then padded.
-            x = stage(self._pad.apply_masked(x, lengths))
+            # Each stage reads the previous one's output as masked, then padded.
+            x = stage(x, (self._pad.time, self._pad.freq), lengths)
             lengths = self._pad.out_length(lengths)
         x = _mask_time(x, lengths)
         b, t, f, c = x.shape
@@ -191,26 +170,28 @@ class NemotronSubsampling(nn.Module):
         audio for its whole width, which is why the offline path needs the masks and
         this one does not.
         """
+        no_time = (0, 0)  # the cached tail is the time context
         x = features.unsqueeze(-1)  # (B, T, F, 1) NHWC, no copy
-        x = self.conv_in(self._stage_input(x, states, 0))  # ReLU fused in the stem
+        x = self._with_tail(x, states, 0)
+        x = self.conv_in(self._pad.apply(x, no_time))  # ReLU fused in the stem
         for i, stage in enumerate(self.layers, start=1):
-            x = stage(self._stage_input(x, states, i))
+            x = stage(self._with_tail(x, states, i), (no_time, self._pad.freq))
         b, t, f, c = x.shape
         out: torch.Tensor = self.linear(x.reshape(b, t, f * c))
         return out
 
-    def _stage_input(
+    def _with_tail(
         self, x: torch.Tensor, states: Mapping[str, "SlotTensor"], stage: int
     ) -> torch.Tensor:
-        """Prepend stage ``stage``'s cached tail, store the new one, pad frequency."""
+        """``x`` behind stage ``stage``'s cached tail; stores the new tail."""
         view = states[f"{SUBSAMPLE_STATE}.{stage}"]
         left = self._pad.stream_left
         cached = view.gather().to(dtype=x.dtype)
-        padded = torch.cat([cached, x], dim=1)
+        joined = torch.cat([cached, x], dim=1)
         # The new tail comes from the *concatenation*, so a chunk shorter than
         # ``left`` carries part of the old cache forward rather than losing it.
-        view.scatter(padded[:, -left:].to(dtype=view.buffer.dtype))
-        return self._pad.apply_freq(padded)
+        view.scatter(joined[:, -left:].to(dtype=view.buffer.dtype))
+        return joined
 
     def flatten_order(self) -> Tuple[int, int]:
         """``(channels, freq_bins)`` of the pre-projection flatten.
@@ -236,8 +217,15 @@ class _SubsamplingStage(nn.Module):
             channels, channels, kernel_size=1, activation_type="relu"
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out: torch.Tensor = self.pointwise_conv(self.depthwise_conv(x))
+    def forward(
+        self,
+        x: torch.Tensor,
+        padding: Tuple[Tuple[int, int], Tuple[int, int]],
+        lengths: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """``padding`` is the ``(time, freq)`` pair; ``x`` past ``lengths`` reads as zero."""
+        x = self.depthwise_conv(x, padding=padding, lengths=lengths)
+        out: torch.Tensor = self.pointwise_conv(x)
         return out
 
 

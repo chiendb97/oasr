@@ -48,45 +48,48 @@ namespace {
 template <typename T, typename Activation>
 cudaError_t launch_grouped_conv2d(const T* input, const T* filter, const T* bias, T* output, int N,
                                   int H, int W, int IC, int K, int R, int S, int pad_h, int pad_w,
-                                  int stride_h, int stride_w, int dilation_h, int dilation_w,
-                                  int groups, cudaStream_t stream) {
-    return conv::GroupedConv2D<T, Activation>(input, filter, bias, output, N, H, W, IC, K, R, S,
-                                              pad_h, pad_w, stride_h, stride_w, dilation_h,
-                                              dilation_w, groups, stream);
+                                  int pad_h_end, int pad_w_end, int stride_h, int stride_w,
+                                  int dilation_h, int dilation_w, int groups, const int* lengths,
+                                  cudaStream_t stream) {
+    return conv::GroupedConv2D<T, Activation>(
+        input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, pad_h_end, pad_w_end,
+        stride_h, stride_w, dilation_h, dilation_w, groups, lengths, stream);
 }
 
 template <typename T>
 cudaError_t dispatch_grouped_conv2d_activation(const T* input, const T* filter, const T* bias,
                                                T* output, ActivationType activation, int N, int H,
                                                int W, int IC, int K, int R, int S, int pad_h,
-                                               int pad_w, int stride_h, int stride_w,
-                                               int dilation_h, int dilation_w, int groups,
+                                               int pad_w, int pad_h_end, int pad_w_end,
+                                               int stride_h, int stride_w, int dilation_h,
+                                               int dilation_w, int groups, const int* lengths,
                                                cudaStream_t stream) {
     switch (activation) {
         case ActivationType::RELU:
             return launch_grouped_conv2d<T, ReluActivation>(
-                input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, stride_h, stride_w,
-                dilation_h, dilation_w, groups, stream);
+                input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, pad_h_end,
+                pad_w_end, stride_h, stride_w, dilation_h, dilation_w, groups, lengths, stream);
         case ActivationType::GELU:
             return launch_grouped_conv2d<T, GeluActivation>(
-                input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, stride_h, stride_w,
-                dilation_h, dilation_w, groups, stream);
+                input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, pad_h_end,
+                pad_w_end, stride_h, stride_w, dilation_h, dilation_w, groups, lengths, stream);
         case ActivationType::SWISH:
             return launch_grouped_conv2d<T, SwishActivation>(
-                input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, stride_h, stride_w,
-                dilation_h, dilation_w, groups, stream);
+                input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, pad_h_end,
+                pad_w_end, stride_h, stride_w, dilation_h, dilation_w, groups, lengths, stream);
         case ActivationType::IDENTITY:
             return launch_grouped_conv2d<T, IdentityActivation>(
-                input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, stride_h, stride_w,
-                dilation_h, dilation_w, groups, stream);
+                input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, pad_h_end,
+                pad_w_end, stride_h, stride_w, dilation_h, dilation_w, groups, lengths, stream);
     }
     return cudaErrorInvalidValue;
 }
 
 void validate_grouped_conv2d(TensorView output, TensorView input, TensorView filter,
-                             Optional bias_opt, int64_t pad_h, int64_t pad_w, int64_t stride_h,
-                             int64_t stride_w, int64_t dilation_h, int64_t dilation_w,
-                             int64_t groups) {
+                             Optional bias_opt, int64_t pad_h, int64_t pad_w, int64_t pad_h_end,
+                             int64_t pad_w_end, int64_t stride_h, int64_t stride_w,
+                             int64_t dilation_h, int64_t dilation_w, int64_t groups,
+                             Optional lengths) {
     CHECK_INPUT(input);
     CHECK_INPUT(output);
     CHECK_INPUT(filter);
@@ -100,7 +103,8 @@ void validate_grouped_conv2d(TensorView output, TensorView input, TensorView fil
     CHECK_DEVICE(input, filter);
 
     TVM_FFI_ICHECK(groups > 0) << "groups must be positive, got " << groups;
-    TVM_FFI_ICHECK(pad_h >= 0 && pad_w >= 0) << "padding must be non-negative";
+    TVM_FFI_ICHECK(pad_h >= 0 && pad_w >= 0 && pad_h_end >= 0 && pad_w_end >= 0)
+        << "padding must be non-negative";
     TVM_FFI_ICHECK(stride_h > 0 && stride_w > 0) << "stride must be positive";
     TVM_FFI_ICHECK(dilation_h > 0 && dilation_w > 0) << "dilation must be positive";
 
@@ -118,8 +122,8 @@ void validate_grouped_conv2d(TensorView output, TensorView input, TensorView fil
         << "grouped Conv2D filter must be [K,R,S,IC/groups], got trailing dimension "
         << filter.size(3) << " for IC/groups=" << IC / groups;
     TVM_FFI_ICHECK(R > 0 && S > 0) << "filter dimensions must be positive";
-    int64_t P = (H + 2 * pad_h - dilation_h * (R - 1) - 1) / stride_h + 1;
-    int64_t Q = (W + 2 * pad_w - dilation_w * (S - 1) - 1) / stride_w + 1;
+    int64_t P = (H + pad_h + pad_h_end - dilation_h * (R - 1) - 1) / stride_h + 1;
+    int64_t Q = (W + pad_w + pad_w_end - dilation_w * (S - 1) - 1) / stride_w + 1;
     TVM_FFI_ICHECK(P > 0 && Q > 0) << "grouped Conv2D output dimensions must be positive";
     TVM_FFI_ICHECK(output.size(0) == N && output.size(1) == P && output.size(2) == Q &&
                    output.size(3) == K)
@@ -146,15 +150,27 @@ void validate_grouped_conv2d(TensorView output, TensorView input, TensorView fil
                        input.dtype().bits == bias.dtype().bits)
             << "input and bias dtypes must match";
     }
+    if (lengths.has_value()) {
+        CheckIntVector(lengths.value(), 32, N, "lengths", input);
+    }
 }
 
 }  // namespace
 
+/*!
+ * \brief Grouped / depthwise NHWC convolution.
+ *
+ * \param pad_h, pad_w          padding above and to the left of the image
+ * \param pad_h_end, pad_w_end  padding below and to the right of it
+ * \param lengths               optional (N,) int32: the input rows (H axis) image `n` has;
+ *                              those at or past `lengths[n]` read as zero
+ */
 void grouped_conv2d(TensorView output, TensorView input, TensorView filter, Optional bias_opt,
                     int64_t pad_h, int64_t pad_w, int64_t stride_h, int64_t stride_w,
-                    int64_t dilation_h, int64_t dilation_w, int64_t groups) {
-    validate_grouped_conv2d(output, input, filter, bias_opt, pad_h, pad_w, stride_h, stride_w,
-                            dilation_h, dilation_w, groups);
+                    int64_t dilation_h, int64_t dilation_w, int64_t groups, int64_t pad_h_end,
+                    int64_t pad_w_end, Optional lengths) {
+    validate_grouped_conv2d(output, input, filter, bias_opt, pad_h, pad_w, pad_h_end, pad_w_end,
+                            stride_h, stride_w, dilation_h, dilation_w, groups, lengths);
     cudaStream_t stream = get_stream(input.device());
     DISPATCH_DLPACK_HALF_DTYPE(input.dtype(), c_type, [&] {
         const c_type* bias = bias_opt.has_value()
@@ -164,8 +180,9 @@ void grouped_conv2d(TensorView output, TensorView input, TensorView filter, Opti
             static_cast<const c_type*>(input.data_ptr()),
             static_cast<const c_type*>(filter.data_ptr()), bias,
             static_cast<c_type*>(output.data_ptr()), input.size(0), input.size(1), input.size(2),
-            input.size(3), filter.size(0), filter.size(1), filter.size(2), pad_h, pad_w, stride_h,
-            stride_w, dilation_h, dilation_w, groups, stream);
+            input.size(3), filter.size(0), filter.size(1), filter.size(2), pad_h, pad_w, pad_h_end,
+            pad_w_end, stride_h, stride_w, dilation_h, dilation_w, groups,
+            OptionalDataPtr<const int>(lengths), stream);
         TVM_FFI_ICHECK(status == cudaSuccess)
             << "GroupedConv2D kernel failed: " << cudaGetErrorString(status);
         return true;
@@ -175,9 +192,10 @@ void grouped_conv2d(TensorView output, TensorView input, TensorView filter, Opti
 void grouped_conv2d_activation(TensorView output, TensorView input, TensorView filter,
                                Optional bias_opt, int64_t activation_type, int64_t pad_h,
                                int64_t pad_w, int64_t stride_h, int64_t stride_w,
-                               int64_t dilation_h, int64_t dilation_w, int64_t groups) {
-    validate_grouped_conv2d(output, input, filter, bias_opt, pad_h, pad_w, stride_h, stride_w,
-                            dilation_h, dilation_w, groups);
+                               int64_t dilation_h, int64_t dilation_w, int64_t groups,
+                               int64_t pad_h_end, int64_t pad_w_end, Optional lengths) {
+    validate_grouped_conv2d(output, input, filter, bias_opt, pad_h, pad_w, pad_h_end, pad_w_end,
+                            stride_h, stride_w, dilation_h, dilation_w, groups, lengths);
     TVM_FFI_ICHECK(activation_type >= static_cast<int64_t>(ActivationType::RELU) &&
                    activation_type <= static_cast<int64_t>(ActivationType::IDENTITY))
         << "invalid activation type " << activation_type;
@@ -191,8 +209,8 @@ void grouped_conv2d_activation(TensorView output, TensorView input, TensorView f
             static_cast<const c_type*>(filter.data_ptr()), bias,
             static_cast<c_type*>(output.data_ptr()), static_cast<ActivationType>(activation_type),
             input.size(0), input.size(1), input.size(2), input.size(3), filter.size(0),
-            filter.size(1), filter.size(2), pad_h, pad_w, stride_h, stride_w, dilation_h,
-            dilation_w, groups, stream);
+            filter.size(1), filter.size(2), pad_h, pad_w, pad_h_end, pad_w_end, stride_h, stride_w,
+            dilation_h, dilation_w, groups, OptionalDataPtr<const int>(lengths), stream);
         TVM_FFI_ICHECK(status == cudaSuccess)
             << "GroupedConv2DActivation kernel failed: " << cudaGetErrorString(status);
         return true;

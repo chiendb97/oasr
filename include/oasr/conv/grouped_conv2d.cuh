@@ -22,6 +22,12 @@ __device__ __forceinline__ float groupedConv2dActivate(float value) {
     return Activation{}(value);
 }
 
+// The input rows image `n` has: the ones at or past them read as zero, like the
+// padding below the image, and are skipped the same way.  Null `lengths`: all `H`.
+__device__ __forceinline__ int conv2dValidRows(const int* lengths, int n, int H) {
+    return lengths == nullptr ? H : min(H, lengths[n]);
+}
+
 // True depthwise convolution (K == IC == groups) is the hot path in both
 // Zipformer and Nemotron.  Threads span channels, which makes every NHWC
 // activation access coalesced.  A block computes QTile adjacent output columns
@@ -31,7 +37,8 @@ __global__ void depthwiseConv2dKernel(const T* __restrict__ input, const T* __re
                                       const T* __restrict__ bias, T* __restrict__ output, int N,
                                       int H, int W, int channels, int R, int S, int P, int Q,
                                       int pad_h, int pad_w, int stride_h, int stride_w,
-                                      int dilation_h, int dilation_w) {
+                                      int dilation_h, int dilation_w,
+                                      const int* __restrict__ lengths) {
     int channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= channels)
         return;
@@ -56,13 +63,14 @@ __global__ void depthwiseConv2dKernel(const T* __restrict__ input, const T* __re
         acc[q_it] = bias_value;
     }
     int input_h0 = p * stride_h - pad_h;
+    int valid_h = conv2dValidRows(lengths, n, H);
 
     int r_end = KernelH == 0 ? R : KernelH;
     int s_end = KernelW == 0 ? S : KernelW;
 #pragma unroll
     for (int r = 0; r < r_end; ++r) {
         int h = input_h0 + r * dilation_h;
-        if (h < 0 || h >= H)
+        if (h < 0 || h >= valid_h)
             continue;
 #pragma unroll
         for (int s = 0; s < s_end; ++s) {
@@ -566,7 +574,7 @@ __global__ void groupedConv2dKernel(const T* __restrict__ input, const T* __rest
                                     int H, int W, int IC, int K, int R, int S, int P, int Q,
                                     int pad_h, int pad_w, int stride_h, int stride_w,
                                     int dilation_h, int dilation_w, int groups,
-                                    int64_t num_outputs) {
+                                    int64_t num_outputs, const int* __restrict__ lengths) {
     int64_t linear = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (linear >= num_outputs)
         return;
@@ -586,6 +594,7 @@ __global__ void groupedConv2dKernel(const T* __restrict__ input, const T* __rest
     int input_channel0 = group * in_channels_per_group;
     int input_h0 = p * stride_h - pad_h;
     int input_w0 = q * stride_w - pad_w;
+    int valid_h = conv2dValidRows(lengths, n, H);
     float acc = bias == nullptr ? 0.0f : static_cast<float>(bias[out_channel]);
 
     int r_end = KernelH == 0 ? R : KernelH;
@@ -593,7 +602,7 @@ __global__ void groupedConv2dKernel(const T* __restrict__ input, const T* __rest
 #pragma unroll
     for (int r = 0; r < r_end; ++r) {
         int h = input_h0 + r * dilation_h;
-        if (h < 0 || h >= H)
+        if (h < 0 || h >= valid_h)
             continue;
 #pragma unroll
         for (int s = 0; s < s_end; ++s) {
@@ -611,21 +620,26 @@ __global__ void groupedConv2dKernel(const T* __restrict__ input, const T* __rest
     output[linear] = static_cast<T>(groupedConv2dActivate<Activation>(acc));
 }
 
+// `pad_h` / `pad_w` lead the image and the `_end` ones trail it; a kernel needs only
+// the leading ones, the output extent covering the rest.  `lengths` (nullable) is
+// each image's valid height: the register-blocked depthwise and the general kernel
+// take it, and a call carrying it goes to them.
 template <typename T, typename Activation, int KernelH, int KernelW>
 cudaError_t launchGroupedConv2d(const T* input, const T* filter, const T* bias, T* output, int N,
                                 int H, int W, int IC, int K, int R, int S, int pad_h, int pad_w,
-                                int stride_h, int stride_w, int dilation_h, int dilation_w,
-                                int groups, cudaStream_t stream) {
-    int P = (H + 2 * pad_h - dilation_h * (R - 1) - 1) / stride_h + 1;
-    int Q = (W + 2 * pad_w - dilation_w * (S - 1) - 1) / stride_w + 1;
+                                int pad_h_end, int pad_w_end, int stride_h, int stride_w,
+                                int dilation_h, int dilation_w, int groups, const int* lengths,
+                                cudaStream_t stream) {
+    int P = (H + pad_h + pad_h_end - dilation_h * (R - 1) - 1) / stride_h + 1;
+    int Q = (W + pad_w + pad_w_end - dilation_w * (S - 1) - 1) / stride_w + 1;
 
-    if (smallChannelConv2dServes(output, N, IC, K, R, S, P, Q, groups)) {
+    if (lengths == nullptr && smallChannelConv2dServes(output, N, IC, K, R, S, P, Q, groups)) {
         return launchSmallChannelConv2d<T, Activation>(input, filter, bias, output, N, H, W, IC, K,
                                                        R, S, P, Q, pad_h, pad_w, stride_h,
                                                        stride_w, dilation_h, dilation_w, stream);
     }
     if constexpr (KernelH == 7 && KernelW == 7) {
-        if (groups == IC && K == IC &&
+        if (lengths == nullptr && groups == IC && K == IC &&
             launchDepthwiseConv2dTiled<T, Activation, 7, 7>(input, filter, bias, output, N, H, W,
                                                             IC, P, Q, pad_h, pad_w, stride_h,
                                                             stride_w, dilation_h, dilation_w,
@@ -640,7 +654,7 @@ cudaError_t launchGroupedConv2d(const T* input, const T* filter, const T* bias, 
         depthwiseConv2dKernel<T, Activation, KernelH, KernelW, kQTile>
             <<<grid, threads, 0, stream>>>(input, filter, bias, output, N, H, W, IC, R, S, P, Q,
                                            pad_h, pad_w, stride_h, stride_w, dilation_h,
-                                           dilation_w);
+                                           dilation_w, lengths);
     } else {
         constexpr int kThreads = 256;
         int64_t num_outputs = static_cast<int64_t>(N) * P * Q * K;
@@ -650,7 +664,7 @@ cudaError_t launchGroupedConv2d(const T* input, const T* filter, const T* bias, 
         groupedConv2dKernel<T, Activation, KernelH, KernelW>
             <<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
                 input, filter, bias, output, N, H, W, IC, K, R, S, P, Q, pad_h, pad_w, stride_h,
-                stride_w, dilation_h, dilation_w, groups, num_outputs);
+                stride_w, dilation_h, dilation_w, groups, num_outputs, lengths);
     }
     return cudaGetLastError();
 }
@@ -659,22 +673,23 @@ cudaError_t launchGroupedConv2d(const T* input, const T* filter, const T* bias, 
 
 template <typename T, typename Activation = IdentityActivation>
 cudaError_t GroupedConv2D(const T* input, const T* filter, const T* bias, T* output, int N, int H,
-                          int W, int IC, int K, int R, int S, int pad_h, int pad_w, int stride_h,
-                          int stride_w, int dilation_h, int dilation_w, int groups,
+                          int W, int IC, int K, int R, int S, int pad_h, int pad_w,
+                          int pad_h_end, int pad_w_end, int stride_h, int stride_w,
+                          int dilation_h, int dilation_w, int groups, const int* lengths,
                           cudaStream_t stream) {
     if (R == 3 && S == 3) {
         return detail::launchGroupedConv2d<T, Activation, 3, 3>(
-            input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, stride_h, stride_w,
-            dilation_h, dilation_w, groups, stream);
+            input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, pad_h_end, pad_w_end,
+            stride_h, stride_w, dilation_h, dilation_w, groups, lengths, stream);
     }
     if (R == 7 && S == 7) {
         return detail::launchGroupedConv2d<T, Activation, 7, 7>(
-            input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, stride_h, stride_w,
-            dilation_h, dilation_w, groups, stream);
+            input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, pad_h_end, pad_w_end,
+            stride_h, stride_w, dilation_h, dilation_w, groups, lengths, stream);
     }
     return detail::launchGroupedConv2d<T, Activation, 0, 0>(
-        input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, stride_h, stride_w,
-        dilation_h, dilation_w, groups, stream);
+        input, filter, bias, output, N, H, W, IC, K, R, S, pad_h, pad_w, pad_h_end, pad_w_end,
+        stride_h, stride_w, dilation_h, dilation_w, groups, lengths, stream);
 }
 
 }  // namespace conv

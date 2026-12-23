@@ -44,6 +44,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "fmha_window.h"
+
 namespace oasr {
 namespace attention {
 
@@ -124,6 +126,8 @@ struct FmhaArguments {
     float softmax_scale = 1.0f;
     int window_size_left = -1;   //!< -1 == unbounded
     int window_size_right = -1;  //!< -1 == unbounded
+    int window_chunk = 1;        //!< query rows that share a window (`FmhaWindow`)
+    int window_offset = 0;       //!< key index of query row 0's own frame
 
     //! FP8 KV -- the `KvFp8` variants only, which leave `ptr_k`/`ptr_v` null.
     //! The e4m3 bytes use `shape_k`/`stride_k`/`stride_v` (in elements, which
@@ -192,8 +196,7 @@ struct FmhaParams {
     float* ptr_lse_partial;
     int num_splits;
 
-    int window_size_left;
-    int window_size_right;
+    FmhaWindow window;
 
     cutlass::float_e4m3_t const* ptr_k_fp8;
     cutlass::float_e4m3_t const* ptr_v_fp8;
@@ -255,8 +258,8 @@ FmhaParams<Element> to_underlying_arguments(FmhaArguments<Element> const& args) 
         args.ptr_o_partial,
         args.ptr_lse_partial,
         args.num_splits > 0 ? args.num_splits : 1,
-        args.window_size_left,
-        args.window_size_right,
+        FmhaWindow(args.window_size_left, args.window_size_right,
+                   args.window_chunk > 0 ? args.window_chunk : 1, args.window_offset),
         args.ptr_k_fp8,
         args.ptr_v_fp8,
         args.ptr_k_scale,

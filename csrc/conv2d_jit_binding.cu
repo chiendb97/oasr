@@ -16,11 +16,13 @@ void conv2d_activation(TensorView output, TensorView input, TensorView filter, O
 #endif
 void grouped_conv2d(TensorView output, TensorView input, TensorView filter, Optional bias_opt,
                     int64_t pad_h, int64_t pad_w, int64_t stride_h, int64_t stride_w,
-                    int64_t dilation_h, int64_t dilation_w, int64_t groups);
+                    int64_t dilation_h, int64_t dilation_w, int64_t groups, int64_t pad_h_end,
+                    int64_t pad_w_end, Optional lengths);
 void grouped_conv2d_activation(TensorView output, TensorView input, TensorView filter,
                                Optional bias_opt, int64_t activation_type, int64_t pad_h,
                                int64_t pad_w, int64_t stride_h, int64_t stride_w,
-                               int64_t dilation_h, int64_t dilation_w, int64_t groups);
+                               int64_t dilation_h, int64_t dilation_w, int64_t groups,
+                               int64_t pad_h_end, int64_t pad_w_end, Optional lengths);
 
 // TVM-FFI symbol exports
 #ifndef OASR_GROUPED_CONV2D_ONLY

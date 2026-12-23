@@ -12,23 +12,22 @@
 // `fmha_bias.h`).
 //
 // ---------------------------------------------------------------------------
-// The K loop is split four ways
+// The K loop masks only the tiles an edge crosses
 // ---------------------------------------------------------------------------
 //
 //   (a) the first (highest) tile   -- straddles `seqlen_k`; also `Is_first`
-//   (b) the causal / local right edge -- and `seqstart_k`, which it can reach
-//   (c) the interior               -- **no mask at all**
-//   (d) the left edge              -- sliding window and/or `seqstart_k`
+//   (b) the edges                  -- the diagonal or a window's end above, a
+//                                     window's start or `seqstart_k` below
+//   (c) the interior between them  -- **no mask at all**
 //
 // The CuTeDSL backend applies the full element-wise predicate to every tile.
 // At 64x64 that is 4096 compares and selects per tile that (c) does not need,
 // and (c) is most of the loop on any long sequence.
 //
-// Loop (d) is instantiated unconditionally even when `Is_local` is false,
-// because it is where the *runtime* `seqstart_k` predicate lives -- that is
-// what lets left padding stay out of the compile-time variant space.  It runs
-// zero iterations when neither a window nor a start applies, so the cost is a
-// compare.
+// A tile can straddle two edges at once -- a narrow window, or a start inside
+// a wide right edge -- so (b) applies every predicate the variant has.  Among
+// them is always the *runtime* `seqstart_k` one, which is what lets left
+// padding stay out of the compile-time variant space.
 //
 // ---------------------------------------------------------------------------
 // Ring and drain order
@@ -223,7 +222,7 @@ struct CollectiveFmhaMainloopSm80 {
         int const bidh_kv = params.qhead_per_khead_divmod.divide(bidh);
 
         auto const n_block_min_max = BlockMN_t::get_n_block_min_max(
-            info, m_block, params.window_size_left, params.window_size_right);
+            info, m_block, params.window);
         // Plain locals, not a structured binding: the lambdas below capture
         // these, and capturing a binding is a C++20 feature.
         int n_block_min_ = cute::get<0>(n_block_min_max);
@@ -527,9 +526,8 @@ struct CollectiveFmhaMainloopSm80 {
             preprocess_Q();
         }
 
-        Mask<kBlockM, kBlockN, TiledMma> mask(thread_idx, seqlen_k, info.seqstart_k,
-                                              params.window_size_left,
-                                              params.window_size_right);
+        Mask<kBlockM, kBlockN, TiledMma, Is_causal, Is_local> const mask(
+            thread_idx, m_block, seqlen_k, info.seqstart_k, params.window);
 
         int smem_pipe_read = 0;
         int smem_pipe_write = kStages - 1;
@@ -548,7 +546,12 @@ struct CollectiveFmhaMainloopSm80 {
 
         cute::clear(tOrO);
 
-        auto kv_step = [&](int const n_blk, auto mask_fn, auto is_first_type) {
+        // Inlined by force.  The compiler stops inlining into a function this
+        // big, and one step left out of line keeps every tile it captures on the
+        // stack: a paged, biased, windowed or causal call at head dim 128 ran
+        // 41 us instead of 6 (H100, this loop).
+        auto kv_step = [&](int const n_blk, auto mask_fn,
+                           auto is_first_type) CUTLASS_LAMBDA_FUNC_INLINE {
             static constexpr bool Is_first = decltype(is_first_type)::value;
             Tensor tSrS = partition_fragment_C(tiled_mma, select<0, 1>(TileShape_MNK{}));
             cute::clear(tSrS);
@@ -613,73 +616,36 @@ struct CollectiveFmhaMainloopSm80 {
         // --- (a) the first tile: bounded above by seqlen_k -----------------
         {
             auto mask_fn = [&](auto& tSrS, int nb) {
-                mask.template apply</*Seqlenk_mask=*/true, Is_causal, Is_local,
-                                    /*Seqstart_mask=*/true>(tSrS, m_block, nb);
+                mask.template apply</*Seqlenk_mask=*/true>(tSrS, nb);
             };
             kv_step(n_block, mask_fn, cute::true_type{});
         }
         --n_block;
 
-        // --- (b) the causal / local right edge -----------------------------
-        // This range is bounded below by `n_block_min`, so it can reach the one
-        // tile that straddles `seqstart_k` whenever the right edge spans more
-        // than one K tile -- a right window, an unbounded one, or
-        // `kBlockN < kBlockM` under plain causal.  That tile needs the start
-        // predicate as well: without it the keys below each stream's start
-        // took softmax weight there (audit #16).  When this range reaches it,
-        // it is the range's lowest tile, so the loop stops above it and it is
-        // stepped on its own.  Not the predicate on every tile here, nor a
-        // per-tile branch in this loop: those cost up to 29% and 9.5% on an
-        // unbounded right window, where this loop is the whole K range.
+        // --- (b) the edges, masked, and (c) the interior, not --------------
+        // Two copies of the step, whatever the variant masks.  A copy for each
+        // kind of edge made four: 1.5x the code, and a launch between other
+        // kernels, which finds the instruction cache cold, took 1.05-1.35x as
+        // long.  One copy that tests every tile is smaller still, but it slowed
+        // a long interior by up to 8% at head dim 128.  (H100, both loops.)
         int const n_block_right_masked =
-            BlockMN_t::get_n_block_min_right_masked(m_block, n_block_min,
-                                                    params.window_size_right);
-        if constexpr (Is_causal || Is_local) {
-            auto mask_fn = [&](auto& tSrS, int nb) {
-                mask.template apply</*Seqlenk_mask=*/false, Is_causal, Is_local,
-                                    /*Seqstart_mask=*/false>(tSrS, m_block, nb);
-            };
-            int const n_block_seqstart = BlockMN_t::get_n_block_seqstart(info);
-            int const n_block_right_unstarted =
-                std::max(n_block_right_masked, n_block_seqstart + 1);
-            CUTLASS_PRAGMA_NO_UNROLL
-            for (; n_block >= n_block_right_unstarted; --n_block) {
-                kv_step(n_block, mask_fn, cute::false_type{});
-            }
-            // Only `n_block == n_block_seqstart == n_block_min` gets here.
-            if (n_block >= n_block_right_masked) {
-                auto mask_start_fn = [&](auto& tSrS, int nb) {
-                    mask.template apply</*Seqlenk_mask=*/false, Is_causal, Is_local,
-                                        /*Seqstart_mask=*/true>(tSrS, m_block, nb);
-                };
-                kv_step(n_block, mask_start_fn, cute::false_type{});
-                --n_block;
-            }
-        }
-
-        // --- (c) the interior: no predicate at all -------------------------
+            BlockMN_t::get_n_block_min_right_masked(m_block, n_block_min, params.window);
         int const n_block_left_unmasked = BlockMN_t::get_n_block_min_left_unmasked(
-            info, m_block, n_block_min, params.window_size_left);
-        {
-            auto mask_fn = [](auto&, int) {};
-            CUTLASS_PRAGMA_NO_UNROLL
-            for (; n_block >= n_block_left_unmasked; --n_block) {
-                kv_step(n_block, mask_fn, cute::false_type{});
-            }
-        }
-
-        // --- (d) the left edge: sliding window and/or seqstart_k -----------
-        // Instantiated unconditionally: this is where the *runtime*
-        // `seqstart_k` predicate lives, which is what keeps left padding out of
-        // the compile-time variant space.  Zero iterations when neither applies.
-        {
-            auto mask_fn = [&](auto& tSrS, int nb) {
-                mask.template apply</*Seqlenk_mask=*/false, /*Causal_mask=*/false, Is_local,
-                                    /*Seqstart_mask=*/true>(tSrS, m_block, nb);
-            };
-            CUTLASS_PRAGMA_NO_UNROLL
-            for (; n_block >= n_block_min; --n_block) {
-                kv_step(n_block, mask_fn, cute::false_type{});
+            info, m_block, n_block_min, params.window);
+        auto edge_mask = [&](auto& tSrS, int nb) {
+            mask.template apply</*Seqlenk_mask=*/false>(tSrS, nb);
+        };
+        auto no_mask = [](auto&, int) {};
+        CUTLASS_PRAGMA_NO_UNROLL
+        while (n_block >= n_block_min) {
+            if (n_block >= n_block_right_masked || n_block < n_block_left_unmasked) {
+                kv_step(n_block, edge_mask, cute::false_type{});
+                --n_block;
+            } else {
+                CUTLASS_PRAGMA_NO_UNROLL
+                do {
+                    kv_step(n_block, no_mask, cute::false_type{});
+                } while (--n_block >= n_block_left_unmasked);
             }
         }
 

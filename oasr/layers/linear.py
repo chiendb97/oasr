@@ -139,16 +139,25 @@ class Linear(QuantizableGemm, nn.Module):
         else:
             self.register_parameter("bias", None)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """``x: (*, in_features) -> (*, out_features)``."""
+    def forward(self, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """``x: (*, in_features) -> (*, out_features)``.
+
+        ``bias (out_features,)``, when given, replaces the layer's own for this
+        call: a term every row of the output shares (Transformer-XL's ``u`` on the
+        queries) then costs nothing past the GEMM's own epilogue.  A caller whose
+        layer has a bias passes the sum of the two.
+        """
         if self.quant_method is not None:
-            return self.quant_method.apply(self, x)
+            if bias is None:
+                return self.quant_method.apply(self, x)
+            return self.quant_method.apply(self, x, bias=bias)
+        bias = self.bias if bias is None else bias
         if self.batch_invariant and _use_pinned_gemm(x, self.in_features, self.out_features):
-            pinned: torch.Tensor = oasr.gemm(x, self.weight, self.bias, batch_invariant=True)
+            pinned: torch.Tensor = oasr.gemm(x, self.weight, bias, batch_invariant=True)
             return pinned
         if use_gemm_kernel(x, self.in_features, self.out_features):
-            return oasr.gemm(x, self.weight, self.bias)
-        return F.linear(x, self.weight, self.bias)
+            return oasr.gemm(x, self.weight, bias)
+        return F.linear(x, self.weight, bias)
 
     def extra_repr(self) -> str:
         return (
