@@ -21,14 +21,19 @@ whether or not the caller is streaming.  Dropping the mask offline would be
 "full attention on a model trained without it" — different arithmetic, not a
 better-conditioned version of the same one.
 
-**Offline attention runs in query blocks.**  The same window bounds what the
-offline pass has to compute: a block of queries needs only its own frames plus
-the trained history before them (:class:`AttentionBlocks`), so an utterance of
-``T`` frames costs ``T * (block + left)`` scores rather than the ``T * (2T - 1)``
-a whole-utterance relative table gives.  Upstream computes the full table and
-masks almost all of it; at 400 s that was 2 GiB of transient per layer and the
-reason long audio ran out of memory.  Each block is one streaming step with
-``cache_t1 = left``, run for every block at once.
+**The window bounds what attention computes, offline too.**  Upstream scores
+every query against ``2T - 1`` relative distances and masks almost all of them;
+at 400 s that was 2 GiB of transient per layer and the reason long audio ran out
+of memory.  Neither path here does:
+
+* where the attention kernel takes a per-row window, it skips the tiles outside
+  this one, and a query is scored against the ~70 distances inside it
+  (:class:`WindowPlan`).  No mask, no ``(T, T)`` bias and no copy of K or V;
+* elsewhere (CPU, fp32, SDPA, the CuTeDSL lane) attention runs in blocks of
+  queries, each over its own frames plus the trained history before them, under
+  a materialized mask (:class:`BlockPlan`, :class:`AttentionBlocks`):
+  ``T * (block + left)`` scores.  Each block is one streaming step with
+  ``cache_t1 = left``, run for every block at once.
 
 Layout: ``(B, T, C)`` throughout, including inside the convolution module.
 Upstream transposes to ``(B, C, T)`` four times per layer for ``nn.Conv1d``;
@@ -39,7 +44,17 @@ transposes are simply absent here.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, List, Mapping, NamedTuple, Optional, Tuple, Union, cast
+from typing import (
+    TYPE_CHECKING,
+    Dict,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+    cast,
+)
 
 import torch
 import torch.nn.functional as F
@@ -48,6 +63,7 @@ from torch import nn
 from oasr.cache.state import StreamStateSpec
 from oasr.layers import (
     Attention,
+    AttentionWindow,
     ColumnParallelLinear,
     DepthwiseConv1d,
     FeedForward,
@@ -56,6 +72,7 @@ from oasr.layers import (
     PointwiseConv1d,
     RowParallelLinear,
 )
+from oasr.layers.attention.attention import _BIAS_ROW_ALIGN, _identity
 from oasr.layers.matmul import bmm
 from oasr.layers.norm import LayerNormActivation
 
@@ -71,8 +88,10 @@ __all__ = [
     "MASK_FLOOR",
     "OFFLINE_BLOCK_FRAMES",
     "AttentionBlocks",
+    "BlockPlan",
     "NemotronEncoder",
     "NemotronEncoderLayer",
+    "WindowPlan",
     "blocked_window_mask",
     "chunked_limited_mask",
     "offline_attention_blocks",
@@ -103,6 +122,11 @@ MASK_FLOOR = -1.0e4
 OFFLINE_BLOCK_FRAMES = 64
 
 
+def _round_up(n: int) -> int:
+    """``n`` rounded up to elements that fill whole 16-byte vectors."""
+    return -(-n // _BIAS_ROW_ALIGN) * _BIAS_ROW_ALIGN
+
+
 class AttentionBlocks(NamedTuple):
     """How the offline attention splits an utterance into independent query blocks.
 
@@ -120,6 +144,50 @@ class AttentionBlocks(NamedTuple):
     @property
     def keys(self) -> int:
         return self.left + self.size
+
+
+class BlockPlan(NamedTuple):
+    """What the layers' attention shares where no kernel takes the trained window.
+
+    ``pos_emb`` is the relative table for ``blocks.keys`` keys and ``attn_mask``
+    the window and key padding as one bool grid.  ``silent (B, T, 1)`` marks the
+    query rows it leaves without a key; a streaming step has none.
+    """
+
+    blocks: AttentionBlocks
+    pos_emb: torch.Tensor
+    attn_mask: torch.Tensor
+    silent: Optional[torch.Tensor] = None
+
+
+class WindowPlan(NamedTuple):
+    """What the layers' attention shares where the kernel takes the trained window.
+
+    A row's keys are ``[kv_starts, kv_lens)``: short of its padding, and past what a
+    young stream's prefilled cache holds in place of history.  Nothing needs
+    zeroing: a query left without a key comes back zero from the kernel, and no
+    valid frame reads a padded one (its key is past ``kv_lens``, and the
+    convolution is causal).
+    """
+
+    window: AttentionWindow
+    kv_lens: torch.Tensor
+    kv_starts: Optional[torch.Tensor] = None
+
+
+AttentionPlan = Union[WindowPlan, BlockPlan]
+
+
+class _PositionRows(NamedTuple):
+    """The half of a layer's position scores its weights fix, for one window.
+
+    Column ``p`` stands for the relative distance ``reach - p``.
+    """
+
+    reach: int
+    rel_k: torch.Tensor  # (H, P, D): the projected table, scaled
+    key_bias: torch.Tensor  # (H, 1, 1, P): ``(v - u) . rel_k``
+    query_bias: torch.Tensor  # (H * D,): ``u``, and the query projection's own bias
 
 
 def offline_attention_blocks(
@@ -214,14 +282,19 @@ def relative_position_embedding(
     at ``length`` in the thousands the phase argument is large enough that fp16
     accumulation visibly rounds it.
     """
-    if inv_freq is None:
-        inv_freq = 1.0 / (
-            10000.0 ** (torch.arange(0, dim, 2, device=device, dtype=torch.float32) / dim)
-        )
     positions = torch.arange(length - 1, -length, -1, device=device, dtype=torch.float32)
-    freqs = torch.outer(positions, inv_freq.float())  # (2L-1, dim/2)
-    table = torch.stack([freqs.sin(), freqs.cos()], dim=-1).reshape(freqs.size(0), dim)
-    return table.unsqueeze(0).to(dtype)
+    return _sinusoid(positions, dim, inv_freq).unsqueeze(0).to(dtype)
+
+
+def _sinusoid(
+    positions: torch.Tensor, dim: int, inv_freq: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """``(len(positions), dim)`` fp32 table, sin and cos interleaved."""
+    if inv_freq is None:
+        exponent = torch.arange(0, dim, 2, device=positions.device, dtype=torch.float32) / dim
+        inv_freq = 1.0 / (10000.0**exponent)
+    phase = torch.outer(positions, inv_freq.float())
+    return torch.stack([phase.sin(), phase.cos()], dim=-1).reshape(phase.size(0), dim)
 
 
 def chunked_limited_mask(
@@ -389,24 +462,17 @@ class NemotronEncoderLayer(nn.Module):
         self.norm_feed_forward2 = LayerNorm(hidden)
         self.norm_out = LayerNorm(hidden)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        pos_emb: torch.Tensor,
-        attn_mask: torch.Tensor,
-        silent: Optional[torch.Tensor],
-        blocks: AttentionBlocks,
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, plan: AttentionPlan) -> torch.Tensor:
         residual = x
         x = self.norm_feed_forward1(x)
 
         ff1 = self.feed_forward1(x)
         x, residual = self.norm_self_att.forward_add_residual(ff1, residual, alpha=0.5)
 
-        attn = self.self_attn(x, pos_emb, attn_mask, silent, blocks)
+        attn = self.self_attn(x, plan)
         x, residual = self.norm_conv.forward_add_residual(attn, residual)
 
-        conv = self.conv(x, silent)
+        conv = self.conv(x, plan.silent if isinstance(plan, BlockPlan) else None)
         x, residual = self.norm_feed_forward2.forward_add_residual(conv, residual)
 
         ff2 = self.feed_forward2(x)
@@ -416,17 +482,15 @@ class NemotronEncoderLayer(nn.Module):
     def forward_chunk(
         self,
         x: torch.Tensor,
-        pos_emb: torch.Tensor,
-        attn_mask: torch.Tensor,
+        plan: AttentionPlan,
         att_cache: "PagedKVCache",
         conv_cache: torch.Tensor,
-        cache_t1: int,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Streaming counterpart of :meth:`forward` — same arithmetic, cached context.
 
-        ``silent`` has no analogue here and needs none: a streaming chunk is real
-        audio across its whole width for every row, which is exactly the condition
-        the offline path's masking exists to handle.
+        No row is ever ``silent`` here: a streaming chunk is real audio across its
+        whole width for every row, which is exactly the condition the offline
+        path's masking exists to handle.
         """
         residual = x
         x = self.norm_feed_forward1(x)
@@ -434,7 +498,7 @@ class NemotronEncoderLayer(nn.Module):
         ff1 = self.feed_forward1(x)
         x, residual = self.norm_self_att.forward_add_residual(ff1, residual, alpha=0.5)
 
-        attn = self.self_attn.forward_chunk(x, pos_emb, attn_mask, att_cache, cache_t1)
+        attn = self.self_attn.forward_chunk(x, plan, att_cache)
         x, residual = self.norm_conv.forward_add_residual(attn, residual)
 
         conv_out, new_conv_cache = self.conv.forward_chunk(x, conv_cache)
@@ -471,20 +535,17 @@ class NemotronRelPositionAttention(nn.Module):
         self.bias_u = nn.Parameter(torch.zeros(self.num_heads, self.head_dim))
         self.bias_v = nn.Parameter(torch.zeros(self.num_heads, self.head_dim))
         self.attn = Attention(self.num_heads, self.head_dim, softmax_scale=self.scaling)
+        # :meth:`_position_rows`: by ``(reach, columns)``, with what each was built
+        # from.  The replaced ones are kept: a graph captured earlier reads them
+        # by address.
+        self._rows: Dict[Tuple[int, int], Tuple[tuple, _PositionRows]] = {}
+        self._retired_rows: List[_PositionRows] = []
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        pos_emb: torch.Tensor,
-        attn_mask: torch.Tensor,
-        silent: Optional[torch.Tensor],
-        blocks: AttentionBlocks,
-    ) -> torch.Tensor:
-        """``x (B, T, C)``, attended block by block (:class:`AttentionBlocks`).
-
-        ``pos_emb`` is the table for ``blocks.keys`` and ``attn_mask`` the
-        :func:`blocked_window_mask`; the encoder builds both once per forward.
-        """
+    def forward(self, x: torch.Tensor, plan: AttentionPlan) -> torch.Tensor:
+        """``x (B, T, C)`` → ``(B, T, C)``; the encoder builds ``plan`` once per forward."""
+        if isinstance(plan, WindowPlan):
+            return self._windowed(x, plan)
+        blocks, pos_emb, attn_mask, silent = plan
         q = self._blocks(self.q_proj(x), blocks, 0)
         k = self._blocks(self.k_proj(x), blocks, blocks.left)
         v = self._blocks(self.v_proj(x), blocks, blocks.left)
@@ -504,6 +565,108 @@ class NemotronRelPositionAttention(nn.Module):
             out = out.masked_fill_(silent, 0.0)  # a fresh reshape of fmha's output
         projected: torch.Tensor = self.o_proj(out)
         return projected
+
+    def _windowed(
+        self, x: torch.Tensor, plan: WindowPlan, cache: Optional["PagedKVCache"] = None
+    ) -> torch.Tensor:
+        """:meth:`forward`, or with ``cache`` :meth:`forward_chunk`, by a windowed kernel.
+
+        Query ``i`` scores key ``j`` as ``(q_i + u) . k_j + (q_i + v) . R_{i-j}``.
+        ``q + u`` is all that reaches a kernel of the query: ``u`` is the
+        projection's bias, and ``(q + v) . R = (q + u) . R + (v - u) . R``, whose
+        second term no input changes.
+        """
+        b, t = x.size(0), x.size(1)
+        rows = self._position_rows(plan.window)
+        q = self.q_proj(x, bias=rows.query_bias)
+        k = self.attn.split_heads(self.k_proj(x))
+        v = self.attn.split_heads(self.v_proj(x))
+        block_table = None
+        if cache is not None:
+            cache.write_kv_chunk(k, v, offset=plan.window.offset)
+            k, v, block_table = cache.k_cache, cache.v_cache, cache.block_table
+        out = q.new_empty((b, t, self.num_heads, self.head_dim))
+        self.attn(
+            self.attn.split_heads(q),
+            k,
+            v,
+            kv_lens=plan.kv_lens,
+            kv_starts=plan.kv_starts,
+            block_table=block_table,
+            attn_bias=self._window_bias(q, rows, plan.window.offset),
+            window=plan.window,
+            out=out.transpose(1, 2),
+        )
+        projected: torch.Tensor = self.o_proj(out.view(b, t, -1))
+        return projected
+
+    def _window_bias(self, q: torch.Tensor, rows: _PositionRows, cached: int) -> torch.Tensor:
+        """The position scores as the ``(B, H, T, cached + T)`` bias the kernel reads.
+
+        ``q (B, T, C)`` holds ``q + u``.  It is scored against each distance once,
+        ``(H, B, T, P)``, and the relative shift is a view of that: row ``i`` finds
+        key ``j`` in column ``reach - (cached + i - j)``, so a row of the view starts
+        one element before the next row of the scores.  Outside the window the view
+        runs into neighbouring rows, which the kernel masks and never uses.
+
+        The scores are copied to rows of ``P + 1`` elements, ``T`` rounded up, as
+        their constant term is added: every stride of the view is then a multiple
+        of 16 bytes, which is what the attention kernels load a bias by.
+        """
+        b, t = q.size(0), q.size(1)
+        h, p = self.num_heads, rows.rel_k.size(1)
+        scores = bmm(q.view(b * t, h, self.head_dim).transpose(0, 1), rows.rel_k)
+        height, width = _round_up(t), p + 1
+        padded = q.new_empty((h, b, height, width))
+        torch.add(scores.view(h, b, t, p), rows.key_bias, out=padded[:, :, :t, :p])
+        return padded.as_strided(
+            (b, h, t, cached + t),
+            (height * width, b * height * width, width - 1, 1),
+            rows.reach - cached,
+        )
+
+    def _position_rows(self, window: AttentionWindow) -> _PositionRows:
+        """This layer's :class:`_PositionRows` for ``window``, built once per weights.
+
+        ``reach`` covers the furthest key a query sees, ``left + chunk - 1`` frames
+        back, and the whole cached length, so the view of :meth:`_window_bias` stays
+        inside its buffer; it is ``window.offset`` plus a multiple of 8, so the view
+        also starts on 16 bytes.  The columns end past the ``chunk - 1`` frames of
+        lookahead.  A build inside a CUDA-graph capture raises: it would run only
+        when the graph replays.
+        """
+        furthest = window.left + window.chunk - 1
+        reach = window.offset + _round_up(max(furthest - window.offset, 0))
+        columns = _round_up(reach + window.chunk)
+        u, v, own = self.bias_u, self.bias_v, self.q_proj.bias
+        sources = (u, v, self.relative_k_proj.weight) + (() if own is None else (own,))
+        built_from = tuple(_identity(t) for t in sources)
+        cached = self._rows.get((reach, columns))
+        if cached is not None and cached[0] == built_from:
+            return cached[1]
+        if u.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "NemotronRelPositionAttention: the position rows are built outside a "
+                "CUDA-graph capture; run one eager forward before capturing"
+            )
+        with torch.no_grad():
+            distances = torch.arange(
+                reach, reach - columns, -1, device=u.device, dtype=torch.float32
+            )
+            table = _sinusoid(distances, self.relative_k_proj.in_features)
+            rel_k = self.relative_k_proj(table.to(u.dtype)).float() * self.scaling
+            rel_k = rel_k.view(columns, self.num_heads, self.head_dim).transpose(0, 1)
+            key_bias = ((v.float() - u.float()).unsqueeze(1) * rel_k).sum(-1)
+            rows = _PositionRows(
+                reach,
+                rel_k.to(u.dtype).contiguous(),
+                key_bias.to(u.dtype).view(self.num_heads, 1, 1, columns),
+                u.reshape(-1).clone() if own is None else u.reshape(-1) + own,
+            )
+        if cached is not None:
+            self._retired_rows.append(cached[1])
+        self._rows[reach, columns] = (built_from, rows)
+        return rows
 
     def _blocks(self, x: torch.Tensor, blocks: AttentionBlocks, left: int) -> torch.Tensor:
         """``x (B, T, C)`` → ``(B * num, H, left + size, D)``: block ``n``'s rows.
@@ -548,10 +711,8 @@ class NemotronRelPositionAttention(nn.Module):
     def forward_chunk(
         self,
         x: torch.Tensor,
-        pos_emb: torch.Tensor,
-        attn_mask: torch.Tensor,
+        plan: AttentionPlan,
         cache: "PagedKVCache",
-        cache_t1: int,
     ) -> torch.Tensor:
         """Streaming attention over ``cache_t1`` cached frames plus this chunk.
 
@@ -564,11 +725,13 @@ class NemotronRelPositionAttention(nn.Module):
         and why the table can be shared: a per-row table would mean running
         ``relative_k_proj`` per row, which at ``B = 32`` costs more than the layer.
         """
+        if isinstance(plan, WindowPlan):
+            return self._windowed(x, plan, cache)
+        blocks, pos_emb, attn_mask, _ = plan
+        cache_t1, key_len = blocks.left, blocks.keys
         q = self.attn.split_heads(self.q_proj(x))
         k = self.attn.split_heads(self.k_proj(x))
         v = self.attn.split_heads(self.v_proj(x))
-        t_q = q.size(2)
-        key_len = cache_t1 + t_q
 
         # Write this chunk's K/V into the paged pool.  ``cache_t1`` rather than the
         # ``cache_seqlens`` tensor: a prefilled window puts every stream at the same
@@ -582,7 +745,7 @@ class NemotronRelPositionAttention(nn.Module):
             cache.k_cache,
             cache.v_cache,
             attn_bias=bias,
-            kv_lens=cache.cache_seqlens + t_q,
+            kv_lens=cache.cache_seqlens + blocks.size,
             block_table=cache.block_table,
         )
         projected: torch.Tensor = self.o_proj(self.attn.merge_heads(out))
@@ -723,18 +886,46 @@ class NemotronEncoder(BaseEncoder):
 
     def forward(self, xs: torch.Tensor, xs_lens: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """``(B, T, n_mels)`` + lengths → ``(hidden (B, T', C), masks (B, 1, T'))``."""
-        lengths = xs_lens.to(device=xs.device, dtype=torch.long)
+        lengths = xs_lens.to(device=xs.device, dtype=torch.int32)
         hidden, out_lengths = self.subsampling(xs, lengths)
         if self.input_scale != 1.0:
             hidden = hidden * self.input_scale
         assert out_lengths is not None
 
-        # No ``max_position_embeddings`` limit: the relative table is computed for
-        # one block's keys (the whole utterance when it is a single block), which
-        # the trained window keeps every attended distance inside.  Refusing past
-        # it rejected anything over 400 s that streaming decodes.
+        # No ``max_position_embeddings`` limit: position scores are computed for the
+        # distances the trained window allows, whatever the utterance's length.
+        # Refusing past it rejected anything over 400 s that streaming decodes.
+        window = self._attention_window(hidden)
+        plan: AttentionPlan
+        if window is None:
+            plan = self._block_plan(hidden, out_lengths)
+        else:
+            plan = WindowPlan(window, out_lengths)
+        for layer in self.layers:
+            hidden = layer(hidden, plan)
+        frames = torch.arange(hidden.size(1), device=hidden.device)
+        return hidden, (frames.unsqueeze(0) < out_lengths.unsqueeze(1)).unsqueeze(1)
+
+    def _attention_window(
+        self, hidden: torch.Tensor, cache_t1: Optional[int] = None
+    ) -> Optional[AttentionWindow]:
+        """The trained window for the attention kernel, or ``None`` where it takes none.
+
+        :func:`chunked_limited_mask`, over keys that start with ``cache_t1`` frames of
+        a paged cache when streaming.  Counting chunks from the first query is
+        counting them from the first frame: a streaming step starts on a chunk's
+        edge (:meth:`streaming_geometry`).
+        """
+        left, right = self.attention_context()
+        chunk = right + 1
+        attn = cast(NemotronEncoderLayer, self.layers[0]).self_attn.attn
+        if left < 0 or not attn.takes_window(hidden, paged=cache_t1 is not None):
+            return None
+        return AttentionWindow(left // chunk * chunk, 0, chunk, cache_t1 or 0)
+
+    def _block_plan(self, hidden: torch.Tensor, out_lengths: torch.Tensor) -> BlockPlan:
+        """The offline attention's blocks, their mask and their relative table."""
         b, t_out = hidden.size(0), hidden.size(1)
-        keep = torch.arange(t_out, device=hidden.device).unsqueeze(0) < out_lengths.unsqueeze(1)
         # The trained window ∧ key padding, per block of queries.
         blocks = offline_attention_blocks(t_out, *self.attention_context(), OFFLINE_BLOCK_FRAMES)
         attn_mask = blocked_window_mask(out_lengths, blocks, *self.attention_context())
@@ -754,17 +945,18 @@ class NemotronEncoder(BaseEncoder):
         # all-false ``masked_fill`` is a numerical no-op, so paying it always is
         # bit-exact -- and it is what buys the capture back.
         silent = attn_mask.logical_not().all(dim=-1).view(b, -1, 1)[:, :t_out]  # (B, T, 1)
+        pos_emb = self._position_table(blocks.keys, hidden)
+        return BlockPlan(blocks, pos_emb, attn_mask, silent)
 
-        pos_emb = relative_position_embedding(
-            blocks.keys,
+    def _position_table(self, length: int, like: torch.Tensor) -> torch.Tensor:
+        """:func:`relative_position_embedding` for ``length`` keys, as ``like`` is stored."""
+        return relative_position_embedding(
+            length,
             self.config.hidden_size,
-            hidden.device,
-            hidden.dtype,
+            like.device,
+            like.dtype,
             inv_freq=cast(torch.Tensor, self.inv_freq),
         )
-        for layer in self.layers:
-            hidden = layer(hidden, pos_emb, attn_mask, silent, blocks)
-        return hidden, keep.unsqueeze(1)
 
     # ------------------------------------------------------------------
     # Streaming
@@ -813,26 +1005,31 @@ class NemotronEncoder(BaseEncoder):
             hidden = hidden * self.input_scale
 
         t_q = hidden.size(1)
-        key_len = cache_t1 + t_q
         offsets = (
             offset
             if isinstance(offset, torch.Tensor)
             else torch.full((hidden.size(0),), int(offset), device=hidden.device)
         )
-        attn_mask = self._streaming_mask(offsets, t_q, cache_t1)
-        pos_emb = relative_position_embedding(
-            key_len,
-            self.config.hidden_size,
-            hidden.device,
-            hidden.dtype,
-            inv_freq=cast(torch.Tensor, self.inv_freq),
-        )
+        plan: AttentionPlan
+        window = self._attention_window(hidden, cache_t1)
+        if window is None:
+            blocks = AttentionBlocks(t_q, cache_t1, 1)
+            attn_mask = self._streaming_mask(offsets, t_q, cache_t1)
+            plan = BlockPlan(blocks, self._position_table(blocks.keys, hidden), attn_mask)
+        else:
+            # Every layer caches the same frames.  ``kv_starts`` is the first real
+            # one, past the zeros a young stream's window was filled with.
+            plan = WindowPlan(
+                window,
+                kv_lens=att_caches[0].cache_seqlens + t_q,
+                kv_starts=(cache_t1 - offsets).clamp_(min=0).to(torch.int32),
+            )
 
         conv_in = cnn_cache.gather()  # (L, B, lorder, C)
         new_conv: List[torch.Tensor] = []
         for i, layer in enumerate(self.layers):
             hidden, new_tail = cast(NemotronEncoderLayer, layer).forward_chunk(
-                hidden, pos_emb, attn_mask, att_caches[i], conv_in[i], cache_t1
+                hidden, plan, att_caches[i], conv_in[i]
             )
             new_conv.append(new_tail)
         cnn_cache.scatter(torch.stack(new_conv, dim=0))

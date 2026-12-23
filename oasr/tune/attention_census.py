@@ -59,6 +59,10 @@ CENSUS_FAMILY = "fmha"
 
 _HALF = (torch.float16, torch.bfloat16)
 
+#: ``fmha``'s arguments for a per-row key window, and the values that mean none.
+WINDOW_ARGS = ("window_left", "window_right", "window_chunk", "window_offset")
+NO_WINDOW = (-1, -1, 1, 0)
+
 
 @dataclass
 class AttnPoint:
@@ -90,6 +94,8 @@ class AttnPoint:
     lens_hi: float = 1.0
     window_left: int = -1
     window_right: int = -1
+    window_chunk: int = 1
+    window_offset: int = 0
     #: Calls per unit of traffic (an utterance offline, a stream when streaming).
     calls: float = 0.0
     #: ``calls x estimate_ms``: the point's share of attention time, for ranking.
@@ -112,6 +118,11 @@ class AttnPoint:
             self.t_k,
             self.bias_aligned,
         )
+
+    @property
+    def window(self) -> Dict[str, int]:
+        """The calls' key window, as the arguments ``fmha`` takes it in."""
+        return {name: getattr(self, name) for name in WINDOW_ARGS}
 
     @property
     def sig(self) -> str:
@@ -186,7 +197,7 @@ def estimate_ms(shape: AttnShape) -> float:
 class AttentionShapeRecorder:
     """Thread-safe count of :func:`~oasr.functionals.attention.fmha` call shapes.
 
-    Keyed ``(shape, has lengths, window_left, window_right)``: the selection
+    Keyed ``(shape, has lengths, *window)`` -- left, right, chunk, offset: the selection
     signature plus what the build needs to reproduce the call's operands.
     Beside the counts, per key, the sums of each call's shortest and longest
     row as a fraction of ``t_k`` (:attr:`AttnPoint.lens_lo` / ``lens_hi``).
@@ -202,10 +213,10 @@ class AttentionShapeRecorder:
         self,
         shape: AttnShape,
         lens: bool = True,
-        window: tuple = (-1, -1),
+        window: tuple = NO_WINDOW,
         lens_range: Optional[tuple] = None,
     ) -> None:
-        key = (shape, bool(lens), int(window[0]), int(window[1]))
+        key = (shape, bool(lens), *(int(w) for w in window))
         with self._lock:
             self.counts[key] += 1
             if lens_range is not None:
@@ -265,7 +276,7 @@ def _shape_of(args, kwargs) -> Optional[tuple]:
         bs = 0
         H_kv = int(k.size(1))
         T_k = int(k.size(2))
-    window = (int(kwargs.get("window_left", -1)), int(kwargs.get("window_right", -1)))
+    window = tuple(int(kwargs.get(name, w)) for name, w in zip(WINDOW_ARGS, NO_WINDOW))
     windowed = window[0] >= 0 or window[1] >= 0
     mask = "window" if windowed else ("causal" if kwargs.get("causal", False) else "none")
     shape = AttnShape(
@@ -367,11 +378,11 @@ def _accumulate(
     lens = lens or {}
     ranged = ranged if ranged is not None else {}
     for key, n in counts.items():
-        shape, has_lens, wl, wr = key
+        shape, has_lens, *window = key
         pt = points.get(key)
         if pt is None:
             pt = points[key] = AttnPoint(
-                **dataclasses.asdict(shape), lens=has_lens, window_left=wl, window_right=wr
+                **dataclasses.asdict(shape), lens=has_lens, **dict(zip(WINDOW_ARGS, window))
             )
         acc = lens.get(key)
         if acc is not None and acc[0] > 0:

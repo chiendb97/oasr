@@ -96,7 +96,8 @@ rather than being served some other way.  CPU, fp32 and
 
 from __future__ import annotations
 
-from typing import Optional
+import os
+from typing import Dict, NamedTuple, Optional
 
 import torch
 from torch import nn
@@ -141,6 +142,31 @@ def kv_length_mask(
     if kv_starts is not None:
         keep = keep & (idx.unsqueeze(0) >= kv_starts.to(kv_lens.device).unsqueeze(1))
     return keep.view(-1, 1, 1, t_k)
+
+
+class AttentionWindow(NamedTuple):
+    """The keys each query row may read, moving with the row.
+
+    With ``c = r - r % chunk`` the first row of row ``r``'s chunk, ``r`` attends to
+    keys ``[offset + c - left, offset + c + chunk - 1 + right]``; a negative bound
+    is unbounded on that side.  ``offset`` is the key column of row 0's own frame:
+    the cached length, when the queries are a chunk behind a KV cache.
+    """
+
+    left: int = -1
+    right: int = -1
+    chunk: int = 1
+    offset: int = 0
+
+
+#: ``OASR_ATTN_WINDOW=0`` answers :meth:`Attention.takes_window` with no, so a model
+#: with another way to apply its window takes that one (A/B, rollback).
+_KERNEL_WINDOW = os.environ.get("OASR_ATTN_WINDOW", "1") != "0"
+
+
+def _window_args(window: Optional[AttentionWindow]) -> Dict[str, int]:
+    """*window* as :func:`oasr.functionals.attention.fmha`'s arguments."""
+    return {} if window is None else {f"window_{k}": v for k, v in window._asdict().items()}
 
 
 class Attention(nn.Module):
@@ -219,6 +245,8 @@ class Attention(nn.Module):
         attn_bias: Optional[torch.Tensor] = None,
         attn_mask: Optional[torch.Tensor] = None,
         is_causal: bool = False,
+        window: Optional[AttentionWindow] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """``q (B, H, T_q, D)``, ``k``/``v (B, H_kv, T_k, D)`` → ``(B, H, T_q, D)``.
 
@@ -266,11 +294,24 @@ class Attention(nn.Module):
         is_causal : bool
             Causal masking over the ``(T_q, T_k)`` grid.  Forces the SDPA path,
             which has a dedicated flash implementation for it.
+        window : AttentionWindow, optional
+            A key window that moves with the query row, composing with everything
+            but ``attn_mask``.  An argument of the C++ kernel, and elsewhere
+            :func:`oasr.functionals.attention.fmha`'s reference over a materialized
+            ``(T_q, T_k)`` mask (:meth:`takes_window` says which it will be).  On
+            both, ``attn_bias`` may hold anything outside the window.
+        out : Tensor, optional
+            The ``(B, H, T_q, D)`` destination, any layout: a view of the merged
+            ``(B, T_q, H * D)`` buffer spares :meth:`merge_heads` its copy.
         """
         if kv_starts is not None and kv_lens is None:
             raise ValueError("kv_starts requires kv_lens — together they bound the key window")
         if kv_extent is not None and kv_lens is None:
             raise ValueError("kv_extent requires kv_lens — the length is what bounds the loop")
+        if window is not None and attn_mask is not None:
+            raise ValueError(
+                "a window composes with attn_bias, kv_lens and kv_starts, not attn_mask"
+            )
 
         if isinstance(k, QuantizedKv) or isinstance(v, QuantizedKv):
             return self._forward_quantized_kv(
@@ -283,6 +324,8 @@ class Attention(nn.Module):
                 attn_bias=attn_bias,
                 attn_mask=attn_mask,
                 is_causal=is_causal,
+                window=window,
+                out=out,
             )
 
         if block_table is not None:
@@ -297,7 +340,7 @@ class Attention(nn.Module):
                     "no materialized key axis to broadcast a mask against. Pass the "
                     "full (B, H, T_q, T_k) grid as attn_bias instead."
                 )
-            if self._delegate_paged(q, k):
+            if self._delegate_paged(q, k, window is not None):
                 paged: torch.Tensor = fmha(
                     q,
                     k,
@@ -308,6 +351,8 @@ class Attention(nn.Module):
                     cache_seqstarts=kv_starts,
                     block_table=block_table,
                     causal=is_causal,
+                    out=out,
+                    **_window_args(window),
                 )
                 return paged
             # A paged config the arch class refuses.  ``fmha`` *raises* there,
@@ -325,7 +370,7 @@ class Attention(nn.Module):
                 k, v = k[:, :, :t_kv], v[:, :, :t_kv]
                 attn_bias = attn_bias[..., :t_kv]
 
-        if self._kernel_eligible(q, k, kv_lens, kv_starts, attn_bias, attn_mask, is_causal):
+        if self._kernel_eligible(q, k, kv_lens, kv_starts, attn_bias, attn_mask, is_causal, window):
             fused: torch.Tensor = fmha(
                 q,
                 k,
@@ -335,6 +380,8 @@ class Attention(nn.Module):
                 cache_seqlens=kv_lens,
                 cache_seqstarts=kv_starts,
                 causal=is_causal,
+                out=out,
+                **_window_args(window),
             )
             return fused
 
@@ -343,6 +390,23 @@ class Attention(nn.Module):
         # wants the buffer whole precisely because slicing it would force a copy.
         if kv_extent is not None and kv_extent < k.size(2):
             k, v = k[:, :, :kv_extent], v[:, :, :kv_extent]
+
+        if window is not None:
+            # The functional's reference masks a window exactly as the kernel does.
+            windowed: torch.Tensor = fmha(
+                q,
+                k,
+                v,
+                softmax_scale=self.softmax_scale,
+                attn_bias=attn_bias,
+                cache_seqlens=kv_lens,
+                cache_seqstarts=kv_starts,
+                causal=is_causal,
+                backend="sdpa",
+                out=out,
+                **_window_args(window),
+            )
+            return windowed
 
         mask = attn_mask
         if kv_lens is not None:
@@ -358,7 +422,7 @@ class Attention(nn.Module):
 
         # ``sdpa``, not ``F.scaled_dot_product_attention``: a decode step's
         # single-query call must not reach cuDNN, which is not reproducible there.
-        out: torch.Tensor = sdpa(
+        result: torch.Tensor = sdpa(
             q,
             k,
             v,
@@ -367,7 +431,7 @@ class Attention(nn.Module):
             scale=self.softmax_scale,
             enable_gqa=self.num_kv_heads != self.num_heads,
         )
-        return out
+        return result if out is None else out.copy_(result)
 
     def _forward_quantized_kv(
         self,
@@ -381,6 +445,8 @@ class Attention(nn.Module):
         attn_bias: Optional[torch.Tensor],
         attn_mask: Optional[torch.Tensor],
         is_causal: bool,
+        window: Optional[AttentionWindow],
+        out: Optional[torch.Tensor],
     ) -> torch.Tensor:
         """Attention over an fp8 KV cache (see the module docstring).
 
@@ -402,7 +468,7 @@ class Attention(nn.Module):
             or (not q.is_cuda and not out_of_scope("CPU tensor"))
             or (q.dtype not in SERVED_DTYPES and not out_of_scope(f"dtype {q.dtype}"))
         )
-        out: torch.Tensor = fmha(
+        result: torch.Tensor = fmha(
             q,
             k.data,
             v.data,
@@ -415,10 +481,41 @@ class Attention(nn.Module):
             block_table=block_table,
             causal=is_causal,
             backend="sdpa" if reference else None,
+            out=out,
+            **_window_args(window),
         )
-        return out
+        return result
 
-    def _delegate_paged(self, q: torch.Tensor, k: torch.Tensor) -> bool:
+    def takes_window(self, x: torch.Tensor, paged: bool = False) -> bool:
+        """Whether a fused kernel applies an :class:`AttentionWindow` to queries like ``x``.
+
+        ``paged`` asks about keys in a paged cache.  :meth:`forward` serves a window
+        either way; this is for a caller with something better to turn to than SDPA
+        over a materialized mask (Nemotron's offline pass in query blocks).  The
+        answer is fixed by the process and by ``x``'s device and dtype, so a
+        captured forward and an eager one get the same.
+        """
+        if not _KERNEL_WINDOW or self.backend == "sdpa" or not use_fmha_kernel():
+            return False
+        if not x.is_cuda or x.dtype not in SERVED_DTYPES:
+            return False
+        from oasr.jit.attention import fmha_backend_for, get_backend_mode
+
+        # A process that named the CuTeDSL lane keeps its calls on that lane, which
+        # has no per-row window.
+        if get_backend_mode() == "cute":
+            return False
+        return (
+            fmha_backend_for(
+                head_dim=self.head_dim,
+                dtype_str="float16" if x.dtype is torch.float16 else "bfloat16",
+                paged=paged,
+                local=True,
+            )
+            == "cxx"
+        )
+
+    def _delegate_paged(self, q: torch.Tensor, k: torch.Tensor, windowed: bool = False) -> bool:
         """Whether to hand this paged call to :func:`oasr.functionals.attention.fmha`.
 
         Paging is a *storage* decision made by the caller, not a routing choice
@@ -442,6 +539,8 @@ class Attention(nn.Module):
         # a paged shape it cannot tile must be counted, not degraded unseen.
         if select_backend() not in ("cute", "cxx") or not q.is_cuda or q.dtype not in SERVED_DTYPES:
             return True
+        if windowed and self.takes_window(q, paged=True):
+            return True
         if fmha_config_supported(
             head_dim=self.head_dim,
             dtype_str="float16" if q.dtype is torch.float16 else "bfloat16",
@@ -462,6 +561,7 @@ class Attention(nn.Module):
         attn_bias: Optional[torch.Tensor],
         attn_mask: Optional[torch.Tensor],
         is_causal: bool,
+        window: Optional[AttentionWindow] = None,
     ) -> bool:
         if self.backend == "sdpa" or not use_fmha_kernel():
             return False
@@ -478,6 +578,8 @@ class Attention(nn.Module):
             # `attn_bias`; left/right padding should come in as `kv_starts` /
             # `kv_lens`, which need no materialization at all.
             return take_policy("fmha-mask-materialize")
+        if window is not None:
+            return self.takes_window(q) or self._window_refused(q)
         if is_causal and kv_lens is None and attn_bias is None:
             # Causal and *nothing else*: SDPA has a flash implementation for
             # exactly this and needs no mask tensor, while the fused path pays a
@@ -524,6 +626,18 @@ class Attention(nn.Module):
         ):
             return take_gap("fmha-head-dim", f"head_dim={self.head_dim}")
         return True
+
+    def _window_refused(self, q: torch.Tensor) -> bool:
+        """Count why no kernel applies this window; always ``False``."""
+        from oasr.jit.attention import fused_lane_built_for, get_backend_mode, select_backend
+
+        major, minor = torch.cuda.get_device_capability(q.device)
+        if not fused_lane_built_for(major * 10 + minor):
+            return take_gap("fmha-arch", f"sm_{major}{minor}, head_dim={self.head_dim}")
+        if not _KERNEL_WINDOW or select_backend() == "sdpa" or get_backend_mode() == "cute":
+            # The process turned the window off, or named a lane that has none.
+            return take_policy("fmha-backend-sdpa")
+        return take_gap("fmha-head-dim", f"head_dim={self.head_dim}")
 
     def extra_repr(self) -> str:
         return (

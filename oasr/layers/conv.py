@@ -36,6 +36,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import oasr
+from oasr.functionals.conv import _padding_pair
 
 from ._backend import use_conv2d_kernel, use_conv_kernel
 from ._quantizable import QuantizableConv, QuantizableGemm
@@ -75,6 +76,10 @@ _QUANT_ACTIVATION = {
     "gelu": "gelu_tanh",
     "gelu_tanh": "gelu_tanh",
 }
+
+#: One :class:`Conv2d` call's ``(pad_h, pad_w)``; a grouped convolution also takes
+#: either as ``(before, after)``.
+Conv2dPadding = tuple[int | tuple[int, int], int | tuple[int, int]]
 
 
 class Conv1d(QuantizableConv, nn.Module):
@@ -632,26 +637,48 @@ class Conv2d(QuantizableConv, nn.Module):
         return use_conv2d_kernel(x, self.in_channels, self.groups, self.kernel_size)
 
     def _torch_forward(
-        self, x: torch.Tensor, padding: tuple[int, int] | None = None
+        self,
+        x: torch.Tensor,
+        padding: Conv2dPadding | None = None,
+        lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """NHWC/KRSC → ``F.conv2d``'s NCHW/KCRS and back."""
+        if lengths is not None:
+            keep = torch.arange(x.size(1), device=x.device) < lengths.unsqueeze(1)
+            x = x * keep[:, :, None, None]
+        pad_h, pad_w = self.padding if padding is None else padding
+        if not (isinstance(pad_h, int) and isinstance(pad_w, int)):
+            x = F.pad(x, (0, 0, *_padding_pair(pad_w), *_padding_pair(pad_h)))
+            pad_h = pad_w = 0
         out: torch.Tensor = F.conv2d(
             x.permute(0, 3, 1, 2),
             self.weight.permute(0, 3, 1, 2),
             self.bias,
             stride=self.stride,
-            padding=self.padding if padding is None else padding,
+            padding=(pad_h, pad_w),
             dilation=self.dilation,
             groups=self.groups,
         )
         return out.permute(0, 2, 3, 1).contiguous()
 
-    def forward(self, x: torch.Tensor, *, padding: tuple[int, int] | None = None) -> torch.Tensor:
-        """x: [N, H, W, in_channels] -> [N, P, Q, out_channels]."""
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        padding: Conv2dPadding | None = None,
+        lengths: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """x: [N, H, W, in_channels] -> [N, P, Q, out_channels].
+
+        ``padding`` overrides the constructed one for this call.  A grouped
+        convolution also takes ``lengths`` ([N]): rows of ``x[n]`` at or past
+        ``lengths[n]`` read as zero.  With a ``(before, after)`` padding, that is a
+        masked and padded copy of the activation the caller need not make.
+        """
         if self.quant_method is not None:
-            return self.quant_method.apply(self, x, padding=padding)
+            return self._quantized_forward(x, padding, lengths)
         if not self._use_kernel(x):
-            return self._torch_forward(x, padding)
+            return self._torch_forward(x, padding, lengths)
         pad_h, pad_w = self.padding if padding is None else padding
         out: torch.Tensor = oasr.conv2d(
             x,
@@ -664,8 +691,17 @@ class Conv2d(QuantizableConv, nn.Module):
             self.dilation[0],
             self.dilation[1],
             groups=self.groups,
+            lengths=lengths,
         )
         return out
+
+    def _quantized_forward(
+        self, x: torch.Tensor, padding: Conv2dPadding | None, lengths: torch.Tensor | None
+    ) -> torch.Tensor:
+        assert self.quant_method is not None
+        if lengths is not None:
+            raise ValueError("a quantized Conv2d is dense, and a dense one takes no lengths")
+        return self.quant_method.apply(self, x, padding=padding)
 
     def _load_from_state_dict(
         self,
@@ -762,12 +798,23 @@ class Conv2dActivation(Conv2d):
         self.activation = oasr.get_activation_type_id(activation_type)
         self.fused_activation = _QUANT_ACTIVATION[activation_type]
 
-    def forward(self, x: torch.Tensor, *, padding: tuple[int, int] | None = None) -> torch.Tensor:
-        """x: [N, H, W, in_channels] -> [N, P, Q, out_channels]."""
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        padding: Conv2dPadding | None = None,
+        lengths: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """x: [N, H, W, in_channels] -> [N, P, Q, out_channels].
+
+        ``padding`` and ``lengths`` as :meth:`Conv2d.forward` takes them.
+        """
         if self.quant_method is not None:
-            return self.quant_method.apply(self, x, padding=padding)
+            return self._quantized_forward(x, padding, lengths)
         if not self._use_kernel(x):
-            return _TORCH_CONV_ACTIVATION[self.activation_name](self._torch_forward(x, padding))
+            return _TORCH_CONV_ACTIVATION[self.activation_name](
+                self._torch_forward(x, padding, lengths)
+            )
         pad_h, pad_w = self.padding if padding is None else padding
         out: torch.Tensor = oasr.conv2d_activation(
             x,
@@ -781,6 +828,7 @@ class Conv2dActivation(Conv2d):
             self.dilation[0],
             self.dilation[1],
             groups=self.groups,
+            lengths=lengths,
         )
         return out
 

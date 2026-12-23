@@ -113,15 +113,28 @@ def _call(
     lens=None,
     starts=None,
     block_table=None,
-    wl=-1,
-    wr=-1,
+    window=(-1, -1, 1, 0),
     out=None,
     scale=None,
 ):
     out = torch.empty_like(q) if out is None else out
     scale = 1.0 / math.sqrt(q.size(-1)) if scale is None else scale
-    fn(out, q, k, v, bias, lens, starts, block_table, scale, wl, wr)
+    fn(out, q, k, v, bias, lens, starts, block_table, scale, *window)
     return out
+
+
+#: The per-row window of each mask, as the launcher takes it: left, right, the
+#: chunk of rows that share it, and the key column of row 0's own frame.
+_WINDOWS = {"local": (37, 5, 1, 0), "chunked": (56, 0, 14, 0), "cached": (56, 0, 4, 61)}
+
+
+def _mask(mask):
+    """``(variant flags, the launcher's window, the oracle's arguments)`` of a mask."""
+    window = _WINDOWS.get(mask, (-1, -1, 1, 0))
+    causal = mask == "causal"
+    names = ("window_left", "window_right", "window_chunk", "window_offset")
+    variant = {"causal": causal, "local": mask in _WINDOWS}
+    return variant, window, {"causal": causal, **dict(zip(names, window))}
 
 
 def _split_call(fn, q, k, v, splits, *, bias=None, lens=None, starts=None, block_table=None):
@@ -188,26 +201,17 @@ _SHAPES = [
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
 @pytest.mark.parametrize("D", [64, 128])
-@pytest.mark.parametrize("mask", ["none", "causal", "local"])
+@pytest.mark.parametrize("mask", ["none", "causal", *_WINDOWS])
 @pytest.mark.parametrize("shape", _SHAPES, ids=lambda s: "x".join(map(str, s)))
 def test_parity_with_sdpa(dtype, D, mask, shape):
     B, H, H_kv, T_q, T_k = shape
     tdt = _DTYPES[dtype]
     q, k, v = _qkv(B, H, T_q, T_k, D, H_kv=H_kv, dtype=tdt)
-    wl, wr = (37, 5) if mask == "local" else (-1, -1)
-    variant = {"causal": mask == "causal", "local": mask == "local"}
-    out = _call(_fn(dtype, D, **variant), q, k, v, wl=wl, wr=wr)
-    ref = ref_fmha(
-        q.float(),
-        k.float(),
-        v.float(),
-        1.0 / math.sqrt(D),
-        causal=mask == "causal",
-        window_left=wl,
-        window_right=wr,
-    )
+    variant, window, named = _mask(mask)
+    out = _call(_fn(dtype, D, **variant), q, k, v, window=window)
+    ref = ref_fmha(q.float(), k.float(), v.float(), 1.0 / math.sqrt(D), **named)
     torch.testing.assert_close(out.float(), ref, **FMHA_TOL)
-    old = _call(_ampere_fn(dtype, D, **variant), q, k, v, wl=wl, wr=wr)
+    old = _call(_ampere_fn(dtype, D, **variant), q, k, v, window=window)
     err_new = (out.float() - ref).abs().max().item()
     err_old = (old.float() - ref).abs().max().item()
     assert backend_ratio_ok(err_new, err_old), (err_new, err_old)
@@ -215,7 +219,7 @@ def test_parity_with_sdpa(dtype, D, mask, shape):
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
 @pytest.mark.parametrize("D", [64, 128])
-@pytest.mark.parametrize("mask", ["none", "causal", "local"])
+@pytest.mark.parametrize("mask", ["none", "causal", *_WINDOWS])
 def test_lengths_and_left_padding(dtype, D, mask):
     """Per-stream ``[seqstart_k, seqlen_k)`` -- including a start that straddles a
     K tile, a length that ends mid-tile, an empty stream, and a stream whose
@@ -225,9 +229,8 @@ def test_lengths_and_left_padding(dtype, D, mask):
     q, k, v = _qkv(B, H, T_q, T_k, D, dtype=tdt, seed=1)
     lens = torch.tensor([400, 1, 129, 0, 255, 300], dtype=torch.int32, device="cuda")
     starts = torch.tensor([0, 0, 70, 0, 128, 290], dtype=torch.int32, device="cuda")
-    wl, wr = (16, 0) if mask == "local" else (-1, -1)
-    variant = {"causal": mask == "causal", "local": mask == "local"}
-    out = _call(_fn(dtype, D, **variant), q, k, v, lens=lens, starts=starts, wl=wl, wr=wr)
+    variant, window, named = _mask(mask)
+    out = _call(_fn(dtype, D, **variant), q, k, v, lens=lens, starts=starts, window=window)
     ref = ref_fmha(
         q.float(),
         k.float(),
@@ -235,9 +238,7 @@ def test_lengths_and_left_padding(dtype, D, mask):
         1.0 / math.sqrt(D),
         cache_seqlens=lens,
         cache_seqstarts=starts,
-        causal=mask == "causal",
-        window_left=wl,
-        window_right=wr,
+        **named,
     )
     torch.testing.assert_close(out.float(), ref, **FMHA_TOL)
     assert torch.all(out[3] == 0), "an empty stream is zero, not NaN"
@@ -323,7 +324,7 @@ def test_stale_rows_past_the_length_are_inert(D, has_bias):
 
 @pytest.mark.parametrize("D", [64, 128])
 @pytest.mark.parametrize("page_size", [16, 32, 64, 256])
-@pytest.mark.parametrize("mask", ["none", "causal"])
+@pytest.mark.parametrize("mask", ["none", "causal", "cached"])
 @pytest.mark.parametrize("has_bias", [False, True])
 def test_paged_equals_dense_exactly(D, page_size, mask, has_bias):
     """Paged and dense run the same tile arithmetic; only the addressing differs,
@@ -333,18 +334,18 @@ def test_paged_equals_dense_exactly(D, page_size, mask, has_bias):
     lens = torch.tensor([272, 16, 80, 1, 209], dtype=torch.int32, device="cuda")
     starts = torch.tensor([0, 0, 3, 0, 100], dtype=torch.int32, device="cuda")
     bias = torch.randn(B, H, T_q, T_k, dtype=q.dtype, device="cuda") if has_bias else None
-    variant = {"causal": mask == "causal", "has_bias": has_bias}
-    dense = _call(_fn("bfloat16", D, **variant), q, k, v, bias=bias, lens=lens, starts=starts)
+    variant, window, named = _mask(mask)
+    variant["has_bias"] = has_bias
+    common = {"bias": bias, "lens": lens, "starts": starts, "window": window}
+    dense = _call(_fn("bfloat16", D, **variant), q, k, v, **common)
     kp, vp, table = _to_paged(k, v, page_size)
     paged = _call(
         _fn("bfloat16", D, paged=True, **variant),
         q,
         kp,
         vp,
-        bias=bias,
-        lens=lens,
-        starts=starts,
         block_table=table,
+        **common,
     )
     assert torch.isfinite(paged).all()
     assert torch.equal(dense, paged)
@@ -356,7 +357,7 @@ def test_paged_equals_dense_exactly(D, page_size, mask, has_bias):
         attn_bias=None if bias is None else bias.float(),
         cache_seqlens=lens,
         cache_seqstarts=starts,
-        causal=mask == "causal",
+        **named,
     )
     torch.testing.assert_close(paged.float(), ref, **FMHA_TOL)
 
@@ -458,7 +459,7 @@ def test_graph_replay_is_eager_exactly(has_bias):
     out = torch.empty_like(q)
 
     def step():
-        fn(out, q, k, v, bias, lens, None, None, 1.0 / math.sqrt(D), -1, -1)
+        _call(fn, q, k, v, bias=bias, lens=lens, out=out)
 
     def mutate():
         q.copy_(torch.randn_like(q))

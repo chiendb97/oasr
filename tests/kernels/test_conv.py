@@ -818,6 +818,79 @@ class TestGroupedConv2D:
         with pytest.raises(ValueError, match="must divide"):
             oasr.conv2d(x, weight, groups=3)
 
+    #: Image heights for a 23-row batch: whole, cut, empty, and past the image.
+    HEIGHTS = [23, 9, 0, 40]
+
+    @staticmethod
+    def _operands(K, R, groups, dtype, heights):
+        """``(x, x masked, weight, bias, lengths)``: NaN where ``x`` must not be read."""
+        torch.manual_seed(K + R + groups)
+        x = torch.randn(4, 23, 17, 32, device="cuda", dtype=dtype)
+        weight = torch.randn(K, R, R, 32 // groups, device="cuda", dtype=dtype) * 0.3
+        bias = torch.randn(K, device="cuda", dtype=dtype)
+        if heights is None:
+            return x, x, weight, bias, None
+        lengths = torch.tensor(heights, device="cuda")
+        past = (torch.arange(23, device="cuda") >= lengths[:, None])[:, :, None, None]
+        return (
+            x.masked_fill(past, float("nan")),
+            x.masked_fill(past, 0.0),
+            weight,
+            bias,
+            lengths,
+        )
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("heights", [None, HEIGHTS], ids=["whole", "heights"])
+    @pytest.mark.parametrize(
+        "pads", [((2, 1), (2, 1)), ((0, 0), (2, 1)), ((3, 0), (0, 2))], ids=["both", "freq", "mix"]
+    )
+    @pytest.mark.parametrize(
+        "K,R,stride,groups",
+        [(32, 3, 2, 32), (32, 7, 1, 32), (32, 5, 1, 32), (64, 3, 2, 8)],
+        ids=["nemotron-3x3", "tiled-7x7", "runtime-5x5", "grouped"],
+    )
+    def test_own_padding_and_heights_equal_a_masked_padded_copy(
+        self, K, R, stride, groups, pads, heights, dtype
+    ):
+        """The same kernel on a copy that was masked and padded by hand, bit for bit."""
+        dirty, clean, weight, bias, lengths = self._operands(K, R, groups, dtype, heights)
+        copy = F.pad(clean, (0, 0, *pads[1], *pads[0]))
+        got = oasr.conv2d(
+            dirty, weight, bias, *pads, stride, stride, groups=groups, lengths=lengths
+        )
+        want = oasr.conv2d(copy, weight, bias, 0, 0, stride, stride, groups=groups)
+        assert torch.equal(got, want)
+        got = oasr.conv2d_activation(
+            dirty, weight, bias, 2, *pads, stride, stride, groups=groups, lengths=lengths
+        )
+        want = oasr.conv2d_activation(copy, weight, bias, 2, 0, 0, stride, stride, groups=groups)
+        assert torch.equal(got, want)
+
+    def test_a_split_batch_keeps_its_own_heights(self, monkeypatch):
+        """An oversized batch runs as several launches, each with its rows' heights."""
+        import oasr.functionals.conv as fc
+
+        x, _, weight, bias, lengths = self._operands(32, 3, 32, torch.float16, self.HEIGHTS)
+        args = (x, weight, bias, (2, 1), (2, 1), 2, 2)
+        whole = oasr.conv2d(*args, groups=32, lengths=lengths)
+        whole_act = oasr.conv2d_activation(*args[:3], 0, *args[3:], groups=32, lengths=lengths)
+        monkeypatch.setattr(fc, "_MAX_LAUNCH_TENSOR_BYTES", x.stride(0) * x.element_size())
+        assert len(fc._row_slices("conv2d", x, whole)) == 4
+        assert torch.equal(oasr.conv2d(*args, groups=32, lengths=lengths), whole)
+        split_act = oasr.conv2d_activation(*args[:3], 0, *args[3:], groups=32, lengths=lengths)
+        assert torch.equal(split_act, whole_act)
+
+    @pytest.mark.parametrize("extra", ["trailing", "lengths"])
+    def test_a_dense_call_refuses_what_its_backends_cannot_take(self, extra):
+        x = torch.randn(1, 9, 9, 8, device="cuda", dtype=torch.float16)
+        weight = torch.randn(8, 3, 3, 8, device="cuda", dtype=torch.float16)
+        lengths = torch.tensor([4], device="cuda") if extra == "lengths" else None
+        pad = (2, 1) if extra == "trailing" else 1
+        for fn in (oasr.conv2d, oasr.conv2d_activation):
+            with pytest.raises(ValueError, match="symmetric padding and no lengths"):
+                fn(x, weight, pad_h=pad, lengths=lengths)
+
 
 class TestSmallChannelConv2D:
     """The direct kernel for a dense convolution of at most nine input taps.
@@ -847,7 +920,7 @@ class TestSmallChannelConv2D:
         from oasr.functionals.conv import _get_grouped_conv2d_module
 
         _get_grouped_conv2d_module().grouped_conv2d_activation(
-            out, x, weight, bias, act, pad_h, pad_w, stride_h, stride_w, 1, 1, 1
+            out, x, weight, bias, act, pad_h, pad_w, stride_h, stride_w, 1, 1, 1, pad_h, pad_w, None
         )
         return out
 
@@ -924,7 +997,9 @@ class TestSmallChannelConv2D:
         backing = torch.empty(fast.numel() + 1, device="cuda", dtype=dtype)
         generic = backing[1:].view(fast.shape)
         for out in (fast, generic):
-            mod.grouped_conv2d_activation(out, x, weight, bias, 0, ph, pw, sh, sw, dh, dw, 1)
+            mod.grouped_conv2d_activation(
+                out, x, weight, bias, 0, ph, pw, sh, sw, dh, dw, 1, ph, pw, None
+            )
         assert torch.equal(fast, generic)
 
     def test_dispatch_takes_it_only_where_measured(self, monkeypatch):

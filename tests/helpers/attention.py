@@ -47,12 +47,16 @@ def window_bias(
     causal: bool = False,
     dtype: torch.dtype = torch.float32,
     device: torch.device | str = "cpu",
+    window_chunk: int = 1,
+    window_offset: int = 0,
 ) -> Optional[torch.Tensor]:
     """``(1, 1, T_q, T_k)`` additive mask for a top-left window, or ``None``.
 
     Query row ``r`` may attend to key columns ``[r - window_left,
     r + window_right]``; a negative bound is unbounded on that side.  ``causal``
     adds the plain triangle, which is the same thing as ``window_right == 0``.
+    In chunks, row ``r`` sees what the first row of its chunk may see on the left
+    and the last on the right; ``window_offset`` moves both ends.
 
     Handing this to the kernel as ``attn_bias`` and passing the same numbers as
     ``window_left=`` / ``window_right=`` must give **bit-identical** output --
@@ -64,9 +68,10 @@ def window_bias(
     cols = torch.arange(T_k, device=device).view(1, T_k)
     bad = torch.zeros(T_q, T_k, dtype=torch.bool, device=device)
     if causal or window_right >= 0:
-        bad |= cols > rows + (0 if causal else window_right)
+        chunk_last = rows // window_chunk * window_chunk + window_chunk - 1 + window_offset
+        bad |= cols > (rows if causal else chunk_last + window_right)
     if window_left >= 0:
-        bad |= cols < rows - window_left
+        bad |= cols < rows // window_chunk * window_chunk + window_offset - window_left
     out = torch.zeros(1, 1, T_q, T_k, dtype=dtype, device=device)
     return out.masked_fill_(bad.view(1, 1, T_q, T_k), float("-inf"))
 
@@ -82,6 +87,8 @@ def ref_fmha(
     cache_seqstarts: Optional[torch.Tensor] = None,
     window_left: int = -1,
     window_right: int = -1,
+    window_chunk: int = 1,
+    window_offset: int = 0,
 ) -> torch.Tensor:
     """SDPA with ``oasr.fmha``'s masking contract.
 
@@ -116,6 +123,8 @@ def ref_fmha(
         causal=causal,
         dtype=q.dtype,
         device=q.device,
+        window_chunk=window_chunk,
+        window_offset=window_offset,
     )
     if geom is not None:
         masks.append(geom)

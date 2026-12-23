@@ -52,11 +52,12 @@ constexpr bool kPagedKV = {{ 'true' if paged_kv else 'false' }};
  * \param cache_seqlens   optional (B,) int32 -- exclusive key upper bound
  * \param cache_seqstarts optional (B,) int32 -- inclusive key lower bound
  * \param block_table     optional (B, max_pages) int32, paged mode
+ * \param window_*        a `local` variant's per-row key window (`FmhaWindow`)
  */
 void {{ func_name }}(TensorView output, TensorView q, TensorView k, TensorView v,
                      Optional bias, Optional cache_seqlens, Optional cache_seqstarts,
                      Optional block_table, double softmax_scale, int64_t window_left,
-                     int64_t window_right) {
+                     int64_t window_right, int64_t window_chunk, int64_t window_offset) {
     CHECK_INPUT(q);
     CHECK_DIM(4, q);
     CHECK_DIM(4, k);
@@ -140,11 +141,15 @@ void {{ func_name }}(TensorView output, TensorView q, TensorView k, TensorView v
     TVM_FFI_ICHECK(!bias.has_value()) << "this variant was compiled without a bias";
 {% endif %}
 
+    TVM_FFI_ICHECK_GE(window_chunk, 1) << "a window chunk is at least one query row";
+    TVM_FFI_ICHECK_GE(window_offset, 0) << "a window offset is a key index";
     args.seqused_k = oasr::OptionalDataPtr<int32_t const>(cache_seqlens);
     args.seqstarts_k = oasr::OptionalDataPtr<int32_t const>(cache_seqstarts);
     args.softmax_scale = float(softmax_scale);
     args.window_size_left = int(window_left);
     args.window_size_right = int(window_right);
+    args.window_chunk = int(window_chunk);
+    args.window_offset = int(window_offset);
 
     auto params = to_underlying_arguments(args);
 {% if hopper_ws %}

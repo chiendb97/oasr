@@ -1092,10 +1092,8 @@ SM90_ROUTED_TILES = {
 #: head dim 64 at 64 x 128, whose single warpgroup runs two CTAs an SM at 128
 #: registers and spills 240-296 bytes in every variant; and head dim 128 at
 #: three warpgroups, which would hold a 64 x 128 fp32 output accumulator each at
-#: the 160 registers a three-warpgroup split leaves.  Two kept tiles spill in
-#: their masked variants only -- head dim 128 at 64 x 128 (causal, window:
-#: 1008 bytes) and head dim 64 at 128 x 128 (window: ~890 bytes) -- and are
-#: measured like any other.  A superset of :data:`SM90_ROUTED_TILES`.
+#: the 160 registers a three-warpgroup split leaves.  A superset of
+#: :data:`SM90_ROUTED_TILES`.
 SM90_TUNED_TILES: Dict[int, Tuple[Tuple[int, int, int], ...]] = {
     64: ((64, 64, 2), (128, 64, 2), (128, 128, 2), (192, 64, 2), (192, 128, 2)),
     128: ((64, 64, 2), (64, 128, 2), (128, 64, 2), (128, 128, 2)),

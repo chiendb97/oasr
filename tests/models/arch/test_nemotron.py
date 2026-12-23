@@ -294,6 +294,227 @@ class TestOfflineAttentionBlocks:
         assert blocks.keys * 4 < out.size(1)
 
 
+def _attend_by(monkeypatch, path: str) -> None:
+    """Send the encoder's attention by ``"window"`` or ``"blocks"``, whatever this
+    device has a kernel for: without one, the window runs on fmha's reference."""
+    from oasr.layers import Attention
+
+    monkeypatch.setattr(Attention, "takes_window", lambda self, x, paged=False: path == "window")
+
+
+class TestWindowedAttention:
+    """Where a kernel takes the trained window it is handed over, and no mask is built.
+
+    The query blocks (:class:`TestOfflineAttentionBlocks`) are the reference: both
+    compute the masked attention, one by materializing the mask.  On the CPU both
+    run SDPA, so what is compared is this encoder's arithmetic: the window's edges,
+    the distance each score belongs to, ``u`` in the projection's bias and the
+    ``v - u`` term added per distance.
+    """
+
+    @pytest.mark.parametrize("bias", [False, True], ids=["", "projection_bias"])
+    @pytest.mark.parametrize("lookahead", [0, 1, 3, 6])
+    def test_the_windowed_forward_equals_the_blocked_one(self, lookahead, bias, monkeypatch):
+        """Ragged lengths: padded keys, and rows with no key at all.  The history is
+        half a chunk past a whole number of them, which the trained mask drops."""
+        chunk = lookahead + 1
+        enc = _attention_sensitive_encoder(
+            default_num_lookahead_tokens=lookahead,
+            sliding_window=4 * chunk + chunk // 2 + 1,
+            attention_bias=bias,
+        )
+        feats = torch.randn(3, 8 * 150, enc.config.num_mel_bins)
+        lengths = torch.tensor([8 * 150, 8 * 85, 8 * 12])
+        got = {}
+        with torch.no_grad():
+            for path in ("blocks", "window"):
+                _attend_by(monkeypatch, path)
+                got[path], keep = enc(feats, lengths)
+        valid = keep.squeeze(1)
+        torch.testing.assert_close(got["window"][valid], got["blocks"][valid], rtol=0, atol=1e-5)
+
+    @pytest.mark.parametrize("lookahead,steps", [(0, 2), (1, 1), (1, 4), (3, 4), (6, 1)])
+    def test_a_windowed_stream_equals_its_offline_pass(self, lookahead, steps, monkeypatch):
+        """``steps`` trained chunks a step, so a step's rows do not share one window,
+        and a stream admitted late, whose cache still starts with zeros."""
+        chunk = lookahead + 1
+        enc = _attention_sensitive_encoder(
+            default_num_lookahead_tokens=lookahead, sliding_window=4 * chunk + 1
+        )
+        cfg, att, states = _streaming_harness(enc, steps * chunk)
+        window = steps * chunk * enc.subsampling_rate
+        feats = torch.randn(2, window * 16, enc.config.num_mel_bins)
+        with torch.no_grad():
+            _attend_by(monkeypatch, "window")
+            streamed = _stream_encoder(
+                enc, cfg, att, states, feats, steps * chunk, admit_at={0: 0, 1: 3}
+            )
+            for path in ("window", "blocks"):
+                _attend_by(monkeypatch, path)
+                for row, heard in ((0, feats[:1]), (1, feats[1:, : window * 13])):
+                    want, _ = enc(heard, torch.tensor([heard.size(1)]))
+                    got = streamed[row]
+                    torch.testing.assert_close(got, want[:, : got.size(1)], rtol=0, atol=1e-5)
+
+    def test_unlimited_history_keeps_the_blocks(self, monkeypatch):
+        """Nothing bounds the distances then, so there is no fixed table to keep."""
+        from oasr.models.nemotron.encoder import BlockPlan
+
+        _attend_by(monkeypatch, "window")
+        enc, plans = _attention_sensitive_encoder(sliding_window=0), []
+        enc.layers[0].register_forward_pre_hook(lambda module, args: plans.append(args[1]))
+        with torch.no_grad():
+            out, _ = enc(torch.randn(1, 8 * 40, 32), torch.tensor([8 * 40]))
+        assert isinstance(plans[0], BlockPlan) and torch.isfinite(out).all()
+
+    def test_the_bias_costs_one_column_a_distance(self, monkeypatch):
+        """Not one a key: what the attention reads as ``(B, H, T, T)`` is a view of
+        ``T`` rows of the ~70 distances the window reaches, and nothing is masked."""
+        from oasr.layers import AttentionWindow
+
+        enc = _attention_sensitive_encoder(sliding_window=57, default_num_lookahead_tokens=3)
+        attn = enc.layers[0].self_attn.attn
+        seen = []
+
+        def spy(*args, **kwargs):
+            seen.append(kwargs)
+            return type(attn).forward(attn, *args, **kwargs)
+
+        _attend_by(monkeypatch, "window")
+        monkeypatch.setattr(attn, "forward", spy)
+        with torch.no_grad():
+            out, _ = enc(torch.randn(2, 8 * 300, 32), torch.tensor([8 * 300, 8 * 200]))
+        (call,), t = seen, out.size(1)
+        assert t % 8 == 5
+        assert call["window"] == AttentionWindow(56, 0, 4, 0)
+        assert call["kv_lens"].tolist() == [t, 8 * 200 // 8 + 1]
+        bias = call["attn_bias"]
+        assert tuple(bias.shape) == (2, 2, t, t)
+        assert bias.untyped_storage().nbytes() == 4 * (2 * 2 * (t + 3) * (72 + 1))
+        # Every stride and the start are whole 16-byte vectors of a 16-bit type.
+        assert not any(stride % 8 for stride in bias.stride()[:3])
+        assert bias.stride(3) == 1 and bias.storage_offset() % 8 == 0
+
+    def test_the_position_rows_follow_the_weights(self, monkeypatch):
+        """They are kept between calls, so a changed weight has to reach them -- and
+        the ones it replaces stay alive for a graph that was captured with them."""
+        _attend_by(monkeypatch, "window")
+        enc = _attention_sensitive_encoder()
+        feats, lens = torch.randn(1, 8 * 40, 32), torch.tensor([8 * 40])
+        with torch.no_grad():
+            before, _ = enc(feats, lens)
+            layer = enc.layers[0].self_attn
+            ((_, old),) = layer._rows.values()
+            enc(feats, lens)
+            assert next(iter(layer._rows.values()))[1] is old
+            for name in ("bias_u", "bias_v", "relative_k_proj.weight"):
+                layer.get_parameter(name).mul_(1.5)
+                after, _ = enc(feats, lens)
+                fresh = _attention_sensitive_encoder()
+                fresh.load_state_dict(enc.state_dict())
+                want, _ = fresh(feats, lens)
+                assert torch.equal(after, want) and not torch.equal(after, before)
+                before = after
+        assert len(layer._rows) == 1 and any(rows is old for rows in layer._retired_rows)
+
+    @pytest.mark.cuda
+    def test_the_position_rows_are_not_built_inside_a_capture(self, monkeypatch):
+        """There they would be computed when the graph replays, and read before it."""
+        enc = TestOfflineForwardStaysCapturable._encoder().half()
+        _attend_by(monkeypatch, "window")
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        with torch.no_grad(), pytest.raises(RuntimeError, match="run one eager forward"):
+            enc(torch.randn(1, 320, 32, device="cuda").half(), torch.tensor([320], device="cuda"))
+
+    @pytest.mark.cuda
+    def test_no_padded_frame_reaches_a_valid_one(self):
+        """The layers no longer zero a row that has no key left, so what its frames
+        hold must not matter: any other padding gives the same bits."""
+        enc = TestOfflineForwardStaysCapturable._encoder(sliding_window=9).half()
+        lengths = torch.tensor([90, 61, 25, 2], device="cuda", dtype=torch.int32)
+        hidden = torch.randn(4, 90, 32, device="cuda").half()
+        padded = torch.arange(90, device="cuda") >= lengths[:, None]
+        out = []
+        with torch.no_grad():
+            for scale in (0.0, 1.0, 50.0):
+                x = torch.where(padded[..., None], torch.randn_like(hidden) * scale, hidden)
+                enc.subsampling.forward = lambda xs, xs_lens, x=x: (x, lengths)
+                got, keep = enc(hidden, lengths)
+                out.append(got[keep.squeeze(1)])
+        assert torch.isfinite(out[0]).all()
+        assert torch.equal(out[0], out[1]) and torch.equal(out[0], out[2])
+
+    @pytest.mark.cuda
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("hopper", ["1", "0"], ids=["", "ampere_mainloop"])
+    def test_a_served_dtype_matches_the_blocked_fp32_pass(self, dtype, hopper, monkeypatch):
+        """The kernels themselves, offline and streaming, on either C++ mainloop."""
+        import oasr.jit.fmha as jit_fmha
+
+        monkeypatch.setenv("OASR_FMHA_SM90", hopper)
+        jit_fmha.sm90_lane_enabled.cache_clear()
+        try:
+            geometry = {"default_num_lookahead_tokens": 3, "sliding_window": 17}
+            geometry.update(hidden_size=64, num_mel_bins=32)
+            ref = _attention_sensitive_encoder(**geometry).cuda()
+            enc = _attention_sensitive_encoder(**geometry).to("cuda", dtype)
+            if not enc.layers[0].self_attn.attn.takes_window(torch.empty(0).to("cuda", dtype)):
+                pytest.skip("no kernel takes a window on this device")
+            feats = torch.randn(3, 8 * 150, 32, device="cuda")
+            lengths = torch.tensor([8 * 150, 8 * 85, 8 * 12], device="cuda")
+            with torch.no_grad():
+                want, keep = ref(feats, lengths)
+                got, _ = enc(feats.to(dtype), lengths)
+                assert enc.layers[0].self_attn._rows and not ref.layers[0].self_attn._rows
+                valid = keep.squeeze(1)
+                tol = 0.02 if dtype is torch.float16 else 0.08
+                torch.testing.assert_close(got[valid].float(), want[valid], rtol=0, atol=tol)
+
+                cfg, att, states = _streaming_harness(enc, 16)
+                heard = feats[:2, : 128 * 9]
+                streamed = _stream_encoder(
+                    enc, cfg, att, states, heard.to(dtype), 16, admit_at={0: 0, 1: 2}
+                )
+                for row, n in ((0, 9), (1, 7)):
+                    own = heard[row : row + 1, : 128 * n]
+                    want, _ = ref(own, torch.tensor([own.size(1)], device="cuda"))
+                    assert streamed[row].size(1) == 16 * n
+                    torch.testing.assert_close(
+                        streamed[row].float(), want[:, : 16 * n], rtol=0, atol=tol
+                    )
+        finally:
+            monkeypatch.undo()
+            jit_fmha.sm90_lane_enabled.cache_clear()
+
+    @pytest.mark.cuda
+    @pytest.mark.parametrize("mode", ["sdpa", "cute", "switched_off"])
+    def test_a_lane_without_a_window_keeps_the_blocks(self, mode, monkeypatch):
+        """Data-center Blackwell and Turing have no lane, and a process may name one
+        that takes no window or turn it off (``OASR_ATTN_WINDOW=0``): all run the
+        query blocks, not a ``(T, T)`` mask."""
+        from oasr.jit.attention import get_backend_mode, set_backend_mode
+        from oasr.models.nemotron.encoder import BlockPlan
+
+        enc = TestOfflineForwardStaysCapturable._encoder().half()
+        plans = []
+        enc.layers[0].register_forward_pre_hook(lambda module, args: plans.append(args[1]))
+        before = get_backend_mode()
+        if mode == "switched_off":
+            monkeypatch.setattr("oasr.layers.attention.core._KERNEL_WINDOW", False)
+        else:
+            set_backend_mode(mode)
+        try:
+            with torch.no_grad():
+                out, _ = enc(
+                    torch.randn(1, 2400, 32, device="cuda").half(),
+                    torch.tensor([2400], device="cuda"),
+                )
+        finally:
+            set_backend_mode(before)
+        assert isinstance(plans[0], BlockPlan) and plans[0].blocks.num > 1
+        assert torch.isfinite(out).all()
+
+
 class TestPredictorProtocol:
     """The four operations that let one greedy loop drive a recurrent predictor."""
 
@@ -839,17 +1060,17 @@ class TestStreamingPrompt:
 
 
 def _streaming_harness(enc, chunk_size, *, max_batch_size=2):
-    """A hand-driven paged streaming rig for one encoder, on CPU fp32.
+    """A hand-driven paged streaming rig for one encoder, on its device and dtype.
 
     Deliberately not the engine: this isolates the *encoder's* four caches from
     scheduling, feature extraction and decode, so a failure here is arithmetic
-    rather than plumbing.  fp32 on CPU because the claim being tested is
-    equality, and fp16 would replace it with a tolerance.
+    rather than plumbing.  Most callers bring a CPU fp32 encoder because the
+    claim being tested is equality, and fp16 would replace it with a tolerance.
     """
     from oasr.cache import AttentionCacheManager, BlockPool, CacheConfig, SlotStateCache
     from oasr.cache.cnn_cache import conv_state_spec
 
-    spec = enc.cache_spec
+    spec, weight = enc.cache_spec, enc.layers[0].self_attn.bias_u
     num_left_chunks = -(-enc.fixed_attention_window // chunk_size) + 1
     cfg = CacheConfig(
         num_layers=spec.num_layers,
@@ -865,8 +1086,8 @@ def _streaming_harness(enc, chunk_size, *, max_batch_size=2):
         max_num_blocks=max_batch_size * num_left_chunks + 8,
         max_blocks_per_seq=num_left_chunks + 4,
         max_batch_size=max_batch_size,
-        device=torch.device("cpu"),
-        dtype=torch.float32,
+        device=weight.device,
+        dtype=weight.dtype,
     )
     att = AttentionCacheManager(BlockPool(cfg), cfg)
     states = SlotStateCache(
@@ -902,7 +1123,7 @@ def _stream_encoder(enc, cfg, att, states, feats, chunk_size, *, admit_at=None):
                 live.append(b)
         if not live:
             continue
-        slot_ids = torch.tensor(live, dtype=torch.long)
+        slot_ids = torch.tensor(live, dtype=torch.long, device=feats.device)
         att.prepare_chunks_batched(live)
         assert (att.cache_seqlens.index_select(0, slot_ids) == cache_t1).all()
         caches, _, _ = att.get_batched_paged_caches(slot_ids)
@@ -915,7 +1136,7 @@ def _stream_encoder(enc, cfg, att, states, feats, chunk_size, *, admit_at=None):
         )
         out = enc.forward_chunk_paged(
             xs,
-            torch.tensor([offsets[b] for b in live], dtype=torch.int32),
+            torch.tensor([offsets[b] for b in live], dtype=torch.int32, device=feats.device),
             caches,
             views[CONV_STATE],
             cache_t1=cache_t1,
@@ -1093,49 +1314,55 @@ class TestSubsamplingStreamGrid:
             enc.streaming_geometry(0)
 
 
-class TestMaskedPad:
-    """``apply_masked`` is ``apply(_mask_time(...))`` with one pass fewer: same values."""
+class TestMaskedStages:
+    """A stage pads and masks inside its depthwise convolution, not in a copy of its input.
 
-    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
-    @pytest.mark.parametrize("on_cuda", [False, True])
-    def test_equals_mask_then_pad(self, dtype, on_cuda):
-        from oasr.models.nemotron.subsampling import _CausalPad, _mask_time
+    The reference spells both out: zero the previous stage's output past each row's
+    length, pad it on both axes, and convolve that without padding.  Same bits.
+    """
 
-        if on_cuda and not torch.cuda.is_available():
+    @staticmethod
+    def _explicit(sub, feats, lengths):
+        from oasr.models.nemotron.subsampling import _mask_time
+
+        pad, no_pad = sub._pad, ((0, 0), (0, 0))
+        x = sub.conv_in(pad.apply(feats.unsqueeze(-1), pad.time))
+        for stage in sub.layers:
+            lengths = pad.out_length(lengths)
+            x = stage(pad.apply(_mask_time(x, lengths), pad.time), no_pad)
+        lengths = pad.out_length(lengths)
+        x = _mask_time(x, lengths)
+        return sub.linear(x.reshape(x.size(0), x.size(1), -1)), lengths
+
+    @pytest.mark.parametrize(
+        "device,dtype",
+        [
+            ("cpu", torch.float32),
+            pytest.param("cuda", torch.float32, marks=pytest.mark.cuda),
+            pytest.param("cuda", torch.float16, marks=pytest.mark.cuda),
+            pytest.param("cuda", torch.bfloat16, marks=pytest.mark.cuda),
+        ],
+        ids=lambda v: str(v).replace("torch.", ""),
+    )
+    @pytest.mark.parametrize("lengths", [None, [71, 42, 26, 3]], ids=["full", "ragged"])
+    def test_equal_an_explicitly_masked_and_padded_input(self, device, dtype, lengths):
+        """The last three lengths are even at both stages, which is when the last valid
+        output reads one frame past its row's end."""
+        from oasr.models.nemotron.subsampling import NemotronSubsampling
+
+        if device == "cuda" and not torch.cuda.is_available():
             pytest.skip("needs CUDA")
-        dev = "cuda" if on_cuda else "cpu"
-        pad = _CausalPad(3, 2)
         torch.manual_seed(0)
-        x = torch.randn(4, 37, 17, 8, device=dev).to(dtype)
-        x[1, -1, 0, 0] = float("inf")  # past row 1's length: ``inf * 0`` is NaN on both
-        for lengths in (None, torch.tensor([37, 1, 20, 0], device=dev)):
-            ref = pad.apply(_mask_time(x, lengths))
-            got = pad.apply_masked(x, lengths)
-            assert got.shape == ref.shape and got.is_contiguous()
-            assert torch.equal(got.isnan(), ref.isnan())
-            assert torch.equal(got.nan_to_num(7.0), ref.nan_to_num(7.0))
-
-    def test_the_offline_forward_is_unchanged(self):
-        """The whole subsampling forward against the two-step reference."""
-        from oasr.models.nemotron.subsampling import NemotronSubsampling, _mask_time
-
         cfg = NemotronEncoderConfig(num_mel_bins=32, subsampling_conv_channels=16)
-        sub = NemotronSubsampling(cfg).eval()
-        feats = torch.randn(3, 64, 32)
-        lengths = torch.tensor([64, 41, 9])
+        sub = NemotronSubsampling(cfg).eval().to(device, dtype)
+        feats = torch.randn(4, 71, 32, device=device).to(dtype)
+        if lengths is not None:
+            lengths = torch.tensor(lengths, device=device, dtype=torch.int32)
         with torch.no_grad():
             got, got_len = sub(feats, lengths)
-            x = sub.conv_in(sub._pad.apply(feats.unsqueeze(-1)))  # noqa: SLF001
-            ref_len = sub._pad.out_length(lengths)  # noqa: SLF001
-            x = _mask_time(x, ref_len)
-            for stage in sub.layers:
-                x = stage(sub._pad.apply(x))  # noqa: SLF001
-                ref_len = sub._pad.out_length(ref_len)  # noqa: SLF001
-                x = _mask_time(x, ref_len)
-            b, t, f, c = x.shape
-            ref = sub.linear(x.reshape(b, t, f * c))
-        assert torch.equal(got_len, ref_len)
-        assert torch.equal(got, ref)
+            want, want_len = self._explicit(sub, feats, lengths)
+        assert torch.equal(got, want)
+        assert (got_len is None and want_len is None) or torch.equal(got_len, want_len)
 
 
 class TestFrontendGeometry:
@@ -1903,7 +2130,14 @@ class TestOfflineForwardStaysCapturable:
     ``silent`` is now passed unconditionally.  An all-false ``masked_fill`` is a
     numerical no-op, so this is bit-exact; what it costs is ~2% of the eager
     encoder, and what it buys back is capture.
+
+    fp32 attends by query blocks.  fp16 hands the kernel its window wherever there
+    is one, and has no ``silent`` to read: the same three properties, by another path.
     """
+
+    _PATHS = pytest.mark.parametrize(
+        "dtype", [torch.float32, torch.float16], ids=["fp32_blocks", "fp16_window"]
+    )
 
     @staticmethod
     def _encoder(**overrides):
@@ -1949,17 +2183,18 @@ class TestOfflineForwardStaysCapturable:
         "blocked": [2400, 1200, 160],
     }
 
+    @_PATHS
     @pytest.mark.parametrize("case", list(_BATCHES))
-    def test_no_host_synchronisation(self, case):
+    def test_no_host_synchronisation(self, case, dtype):
         """The property that makes capture possible, pinned directly.
 
         ``set_sync_debug_mode("error")`` raises on the first synchronising CUDA
         call, so reintroducing ``bool(...)``/``.item()`` anywhere under this
         forward fails here rather than as a stranded-memory mystery elsewhere.
         """
-        enc = self._encoder()
+        enc = self._encoder().to(dtype)
         lens = self._BATCHES[case]
-        feats = torch.randn(len(lens), max(lens), 32, device="cuda")
+        feats = torch.randn(len(lens), max(lens), 32, device="cuda", dtype=dtype)
         lengths = torch.tensor(lens, device="cuda", dtype=torch.int32)
         with torch.no_grad():
             enc(feats, lengths)  # warm up: one-time setup may sync legitimately
@@ -1995,16 +2230,17 @@ class TestOfflineForwardStaysCapturable:
             == 0
         ), "the uniform case must exercise the all-false mask, not the same path"
 
+    @_PATHS
     @pytest.mark.parametrize("case", list(_BATCHES))
-    def test_a_short_neighbour_cannot_disturb_a_full_row(self, case):
+    def test_a_short_neighbour_cannot_disturb_a_full_row(self, case, dtype):
         """What the zeroing is *for*: a padded row must not reach a real one.
 
         Unconditional masking must not change this, in either direction — so it
         is checked on the batch that has silent rows and on the one that does not.
         """
-        enc = self._encoder()
+        enc = self._encoder().to(dtype)
         lens = self._BATCHES[case]
-        feats = torch.randn(len(lens), max(lens), 32, device="cuda")
+        feats = torch.randn(len(lens), max(lens), 32, device="cuda", dtype=dtype)
         lengths = torch.tensor(lens, device="cuda", dtype=torch.int32)
         with torch.no_grad():
             batched, out_lengths = enc(feats, lengths)
@@ -2014,17 +2250,19 @@ class TestOfflineForwardStaysCapturable:
         # fp32, and batch size changes the GEMMs' M, which picks M-dependent
         # kernels: measured 1-2e-6 on sm120 and 3.1e-6 on H100 (sm90).  A padded
         # row that leaked into this one moves it by orders of magnitude more.
-        torch.testing.assert_close(batched[:1, :n], alone[:, :n], rtol=0, atol=1e-5)
+        atol = 1e-5 if dtype is torch.float32 else 1e-2
+        torch.testing.assert_close(batched[:1, :n], alone[:, :n], rtol=0, atol=atol)
 
+    @_PATHS
     @pytest.mark.parametrize("case", list(_BATCHES))
-    def test_the_offline_forward_captures_and_replays_bit_exactly(self, case):
+    def test_the_offline_forward_captures_and_replays_bit_exactly(self, case, dtype):
         """End to end: it captures now, and capture did not change the numbers."""
         from oasr.engine.offline_graph import ENCODE, GraphedOfflineForward
 
-        enc = self._encoder()
+        enc = self._encoder().to(dtype)
         lens = self._BATCHES[case]
         b = len(lens)
-        feats = torch.randn(b, max(lens), 32, device="cuda")
+        feats = torch.randn(b, max(lens), 32, device="cuda", dtype=dtype)
         lengths = torch.tensor(lens, device="cuda", dtype=torch.int32)
 
         def forward(x, n):

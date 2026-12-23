@@ -33,6 +33,9 @@ the boundary arithmetic and nothing else.
 from __future__ import annotations
 
 import functools
+import re
+import subprocess
+from pathlib import Path
 
 import pytest
 import torch
@@ -44,6 +47,8 @@ from helpers import (
     ref_fmha,
     window_bias,
 )
+
+import oasr
 
 pytestmark = pytest.mark.cuda
 
@@ -449,7 +454,7 @@ def _dense_call(q=None, k=None, v=None, out=None, bias=None, seqlens=None, block
     v = _t(*k.shape) if v is None else v
     out = torch.empty_like(q) if out is None else out
     fn = _module(has_bias=bias is not None)
-    return lambda: fn(out, q, k, v, bias, seqlens, None, block_table, 0.125, -1, -1)
+    return lambda: fn(out, q, k, v, bias, seqlens, None, block_table, 0.125, -1, -1, 1, 0)
 
 
 def _varlen_call(q=None, cu=None, bias=None, offsets=None):
@@ -477,7 +482,7 @@ def _paged_call(block_table):
     fn = _module(paged=True)
     out = torch.empty_like(q)
     seqlens = _lens(16, 16)
-    return lambda: fn(out, q, pool, pool, None, seqlens, None, block_table, 0.125, -1, -1)
+    return lambda: fn(out, q, pool, pool, None, seqlens, None, block_table, 0.125, -1, -1, 1, 0)
 
 
 def _packed_bias(lens=(8, 16), H=2):
@@ -749,11 +754,11 @@ class TestDestinationPassing:
 
 
 class TestMaskedInteriorSplit:
-    """The four-way K-loop split must not change the answer.
+    """Leaving the interior of the K loop unmasked must not change the answer.
 
-    The mainloop walks a Q tile's K range in four passes -- the first tile, the
-    causal/local right edge, an interior with *no* predicate at all, and a left
-    edge carrying the window and ``seqstart_k``.  Getting a split point wrong
+    The mainloop masks the first tile and those an edge crosses -- the causal
+    diagonal, either end of a window, ``seqstart_k`` -- and runs the tiles
+    between them with *no* predicate at all.  Getting a split point wrong
     produces a plausible result: the row still sums to 1, nothing is NaN, it
     just attended to a slightly wrong set of keys.
 
@@ -911,6 +916,70 @@ class TestSlidingWindow:
             **FMHA_TOL,
             msg=lambda m: f"window ({window_left}, {window_right}) at head dim {head_dim}: {m}",
         )
+
+    @pytest.mark.parametrize(
+        "window",
+        [
+            (56, 0, 4, 0),  # Nemotron's trained window at each lookahead it was trained with
+            (56, 0, 7, 0),
+            (56, 0, 14, 0),
+            (56, 0, 4, 56),  # ... and as a streaming chunk behind its cached history
+            (56, 0, 4, 60),  # an offset that is no multiple of the K tile
+            (0, 0, 5, 0),  # the chunk alone
+            (-1, 0, 16, 0),  # unlimited history: WeNet's static chunk mask
+            (24, 6, 9, 17),  # both sides open, chunks straddling the Q tile's edge
+            (8, -1, 3, 2),
+        ],
+        ids=lambda w: "l{}r{}c{}o{}".format(*w),
+    )
+    @pytest.mark.parametrize("T_q", [4, 17, 64, 130, 200])
+    @pytest.mark.parametrize("head_dim", [64, 128])
+    def test_a_window_in_chunks_equals_it_as_bias(self, fmha_cxx, window, T_q, head_dim):
+        """Every row of a chunk sees what the chunk sees, wherever the tiles cut it."""
+        names = ("window_left", "window_right", "window_chunk", "window_offset")
+        named = dict(zip(names, window))
+        B, H, T_k = 2, 4, named["window_offset"] + T_q
+        q, k, v = _qkv(B, H, T_q, T_k, head_dim, seed=T_q + sum(window))
+        mask = window_bias(T_q, T_k, dtype=q.dtype, device=q.device, **named)
+        by_param = fmha_cxx(q, k, v, softmax_scale=0.125, **named)
+        by_bias = fmha_cxx(q, k, v, softmax_scale=0.125, attn_bias=mask.expand(B, H, T_q, T_k))
+        torch.testing.assert_close(by_param, by_bias, atol=0, rtol=0)
+        # The reference `fmha` itself falls back to reads the window the same way.
+        want = ref_fmha(q, k, v, 0.125, **named)
+        torch.testing.assert_close(
+            oasr.fmha(q, k, v, softmax_scale=0.125, backend="sdpa", **named).nan_to_num(0.0),
+            want,
+            atol=0,
+            rtol=0,
+        )
+        torch.testing.assert_close(by_param, want, **FMHA_TOL)
+
+    def test_a_chunk_window_beside_a_bias_ignores_the_bias_outside_it(self, fmha_cxx):
+        """The mask is assigned, not added, so what the bias holds outside never matters.
+
+        Nemotron's relative-position bias is a view whose out-of-window entries
+        belong to other rows.
+        """
+        B, H, T, D = 2, 4, 150, 128
+        q, k, v = _qkv(B, H, T, T, D, seed=5)
+        named = {"window_left": 56, "window_right": 0, "window_chunk": 4}
+        lens = torch.tensor([T, 97], dtype=torch.int32, device="cuda")
+        bias = torch.randn(B, H, T, T, dtype=q.dtype, device="cuda") * 2
+        inside = window_bias(T, T, dtype=q.dtype, device=q.device, **named) == 0
+        dirty = torch.where(inside, bias, torch.full_like(bias, float("nan")))
+        args = {"softmax_scale": 0.125, "cache_seqlens": lens, **named}
+        got = fmha_cxx(q, k, v, attn_bias=dirty, **args)
+        torch.testing.assert_close(got, fmha_cxx(q, k, v, attn_bias=bias, **args), atol=0, rtol=0)
+        want = ref_fmha(q, k, v, 0.125, attn_bias=bias, cache_seqlens=lens, **named)
+        torch.testing.assert_close(got, want, **FMHA_TOL)
+
+    @pytest.mark.parametrize(
+        "bad", [{"window_chunk": 0}, {"window_offset": -1}], ids=["chunk", "offset"]
+    )
+    def test_a_window_with_no_meaning_is_refused(self, bad):
+        q, k, v = _qkv(1, 2, 32, 32, 64)
+        with pytest.raises(ValueError, match="window_chunk must be positive"):
+            oasr.fmha(q, k, v, softmax_scale=0.125, window_left=8, window_right=0, **bad)
 
     def test_the_cute_backend_refuses_a_window_rather_than_ignoring_it(self):
         """Naming a backend means requiring it (rule 3, restated for attention)."""
@@ -1243,6 +1312,46 @@ class TestDeterminism:
 # ---------------------------------------------------------------------------
 # Split-KV (flash decoding)
 # ---------------------------------------------------------------------------
+
+
+class TestEveryLoopStepIsInlined:
+    """No kernel reads its tiles through the stack.
+
+    The compiler stops inlining into a function that has grown big enough, and a K
+    step it leaves out of line keeps every tile it captures in memory.  The answer
+    stays right, so no other test here can see it: a paged, biased call with a
+    window or a causal mask at head dim 128 took 41 us instead of 6 (H100, the
+    Ampere-class loop), and that is a streaming step on every GPU but Hopper.
+    """
+
+    @staticmethod
+    def _cells(head_dim):
+        from oasr.jit.fmha import SM90_ROUTED_TILES, gen_fmha_module, gen_fmha_sm90_module
+
+        yield gen_fmha_module(device_sm(), "float16", head_dim)
+        if device_sm() == 90:
+            for tile in SM90_ROUTED_TILES[head_dim]:
+                yield gen_fmha_sm90_module("float16", head_dim, tile)
+
+    @pytest.mark.parametrize("head_dim", [64, 128])
+    def test_no_kernel_has_a_stack_worth_the_name(self, head_dim):
+        from oasr.jit.cpp_ext import get_cuda_path
+
+        _requires_cxx()
+        cuobjdump = Path(get_cuda_path(), "bin", "cuobjdump")
+        for spec in self._cells(head_dim):
+            spec.build_and_load()
+            elf = subprocess.run(
+                [cuobjdump, "-elf", spec._get_lib_path()],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            frames = re.findall(r"function: (\S+?)\(0x\w+\)\s+frame size: (0x\w+)", elf)
+            assert len(frames) >= 12, f"{spec.name}: a kernel a variant, and two or three masks"
+            # A step out of line costs about 1 KiB; two registers spilled, 8 bytes.
+            large = {name: int(size, 16) for name, size in frames if int(size, 16) > 128}
+            assert not large, f"{spec.name}: {large}"
 
 
 class TestSplitCountIsPure:

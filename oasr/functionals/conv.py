@@ -16,7 +16,7 @@ logger = logging.getLogger("oasr.functionals.conv")
 
 
 def _padding_pair(padding: int | tuple[int, int]) -> tuple[int, int]:
-    """Normalize a Conv1D padding specification to ``(left, right)``."""
+    """Normalize one axis's padding specification to ``(left, right)``."""
     if isinstance(padding, int):
         pair = (padding, padding)
     elif isinstance(padding, tuple) and len(padding) == 2:
@@ -26,6 +26,28 @@ def _padding_pair(padding: int | tuple[int, int]) -> tuple[int, int]:
     if not all(isinstance(pad, int) and pad >= 0 for pad in pair):
         raise ValueError(f"padding entries must be non-negative integers, got {padding!r}")
     return pair
+
+
+def _grouped_only_operands(
+    pad_h: int | tuple[int, int],
+    pad_w: int | tuple[int, int],
+    lengths: Optional[torch.Tensor],
+    groups: int,
+) -> tuple[int, int, tuple[int, int], Optional[torch.Tensor]]:
+    """``(leading pad_h, leading pad_w, trailing pads, int32 lengths)`` of a Conv2D call.
+
+    The dense backends take one pad per axis and whole images; only the grouped
+    kernels take a trailing pad of its own and per-image heights.
+    """
+    (top, bottom), (left, right) = _padding_pair(pad_h), _padding_pair(pad_w)
+    if groups == 1 and (lengths is not None or (top, left) != (bottom, right)):
+        raise ValueError(
+            "a dense conv2d (groups=1) takes symmetric padding and no lengths, got "
+            f"pad_h={pad_h}, pad_w={pad_w}" + ("" if lengths is None else " and lengths")
+        )
+    if lengths is not None and lengths.dtype != torch.int32:
+        lengths = lengths.to(torch.int32)
+    return top, left, (bottom, right), lengths
 
 
 @functools.cache
@@ -621,14 +643,15 @@ def conv2d(
     input: torch.Tensor,
     filter: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
-    pad_h: int = 0,
-    pad_w: int = 0,
+    pad_h: int | tuple[int, int] = 0,
+    pad_w: int | tuple[int, int] = 0,
     stride_h: int = 1,
     stride_w: int = 1,
     dilation_h: int = 1,
     dilation_w: int = 1,
     out: Optional[torch.Tensor] = None,
     groups: int = 1,
+    lengths: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """2D convolution (NHWC layout).
 
@@ -642,15 +665,19 @@ def conv2d(
         input: Input [N, H, W, IC].
         filter: Filter [K, R, S, IC / groups].
         bias: Optional per-channel bias [K].
-        pad_h, pad_w: Symmetric padding.
+        pad_h, pad_w: Padding of each axis: symmetric, or ``(before, after)``
+            when ``groups > 1``.
         stride_h, stride_w: Convolution stride.
         dilation_h, dilation_w: Dilation.
         out: Optional pre-allocated output tensor.
         groups: Number of channel groups. ``groups == IC == K`` is depthwise.
+        lengths: Optional ``[N]`` valid heights, ``groups > 1`` only: rows of
+            ``input[n]`` at or past ``lengths[n]`` read as zero.
 
     Returns:
         Output [N, P, Q, K].
     """
+    pad_h, pad_w, trailing, lengths = _grouped_only_operands(pad_h, pad_w, lengths, groups)
     IC = input.shape[3]
     K = filter.shape[0]
     if groups <= 0 or IC % groups or K % groups:
@@ -664,8 +691,8 @@ def conv2d(
         N = input.shape[0]
         H, W = input.shape[1], input.shape[2]
         K, R, S = filter.shape[0], filter.shape[1], filter.shape[2]
-        P = (H + 2 * pad_h - dilation_h * (R - 1) - 1) // stride_h + 1
-        Q = (W + 2 * pad_w - dilation_w * (S - 1) - 1) // stride_w + 1
+        P = (H + pad_h + trailing[0] - dilation_h * (R - 1) - 1) // stride_h + 1
+        Q = (W + pad_w + trailing[1] - dilation_w * (S - 1) - 1) // stride_w + 1
         out = torch.empty(N, P, Q, K, device=input.device, dtype=input.dtype)
 
     if _is_pointwise_conv2d(
@@ -695,14 +722,15 @@ def conv2d(
                 input[rows],
                 filter,
                 bias,
-                pad_h=pad_h,
-                pad_w=pad_w,
+                pad_h=(pad_h, trailing[0]),
+                pad_w=(pad_w, trailing[1]),
                 stride_h=stride_h,
                 stride_w=stride_w,
                 dilation_h=dilation_h,
                 dilation_w=dilation_w,
                 out=out[rows],
                 groups=groups,
+                lengths=None if lengths is None else lengths[rows],
             )
         return out
 
@@ -719,6 +747,8 @@ def conv2d(
             dilation_h,
             dilation_w,
             groups,
+            *trailing,
+            lengths,
         )
         return out
 
@@ -766,7 +796,19 @@ def conv2d(
 
     if IC < _CUDNN_IC_THRESHOLD and _small_channel_eligible(input, filter, out):
         _get_grouped_conv2d_module().grouped_conv2d(
-            out, input, filter, bias, pad_h, pad_w, stride_h, stride_w, dilation_h, dilation_w, 1
+            out,
+            input,
+            filter,
+            bias,
+            pad_h,
+            pad_w,
+            stride_h,
+            stride_w,
+            dilation_h,
+            dilation_w,
+            1,
+            *trailing,
+            None,
         )
     elif IC < _CUDNN_IC_THRESHOLD:
         _get_cudnn_conv2d_module().cudnn_conv2d(
@@ -847,20 +889,23 @@ def conv2d_activation(
     filter: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
     activation_type: int = 2,
-    pad_h: int = 0,
-    pad_w: int = 0,
+    pad_h: int | tuple[int, int] = 0,
+    pad_w: int | tuple[int, int] = 0,
     stride_h: int = 1,
     stride_w: int = 1,
     dilation_h: int = 1,
     dilation_w: int = 1,
     out: Optional[torch.Tensor] = None,
     groups: int = 1,
+    lengths: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """2D convolution with fused activation (NHWC layout).
 
     Uses cuDNN when IC < 8, CUTLASS Implicit GEMM otherwise.
     When autotuning is enabled, the autotuner selects the fastest backend.
+    The other arguments are :func:`conv2d`'s.
     """
+    pad_h, pad_w, trailing, lengths = _grouped_only_operands(pad_h, pad_w, lengths, groups)
     IC = input.shape[3]
     K = filter.shape[0]
     if groups <= 0 or IC % groups or K % groups:
@@ -874,8 +919,8 @@ def conv2d_activation(
         N = input.shape[0]
         H, W = input.shape[1], input.shape[2]
         K, R, S = filter.shape[0], filter.shape[1], filter.shape[2]
-        P = (H + 2 * pad_h - dilation_h * (R - 1) - 1) // stride_h + 1
-        Q = (W + 2 * pad_w - dilation_w * (S - 1) - 1) // stride_w + 1
+        P = (H + pad_h + trailing[0] - dilation_h * (R - 1) - 1) // stride_h + 1
+        Q = (W + pad_w + trailing[1] - dilation_w * (S - 1) - 1) // stride_w + 1
         out = torch.empty(N, P, Q, K, device=input.device, dtype=input.dtype)
 
     if _is_pointwise_conv2d(
@@ -926,14 +971,15 @@ def conv2d_activation(
                 filter,
                 bias,
                 activation_type=activation_type,
-                pad_h=pad_h,
-                pad_w=pad_w,
+                pad_h=(pad_h, trailing[0]),
+                pad_w=(pad_w, trailing[1]),
                 stride_h=stride_h,
                 stride_w=stride_w,
                 dilation_h=dilation_h,
                 dilation_w=dilation_w,
                 out=out[rows],
                 groups=groups,
+                lengths=None if lengths is None else lengths[rows],
             )
         return out
 
@@ -951,6 +997,8 @@ def conv2d_activation(
             dilation_h,
             dilation_w,
             groups,
+            *trailing,
+            lengths,
         )
         return out
 
@@ -1011,6 +1059,8 @@ def conv2d_activation(
             dilation_h,
             dilation_w,
             1,
+            *trailing,
+            None,
         )
     elif IC < _CUDNN_IC_THRESHOLD:
         _get_cudnn_conv2d_module().cudnn_conv2d_activation(

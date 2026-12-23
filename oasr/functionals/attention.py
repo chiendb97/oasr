@@ -291,24 +291,28 @@ def _window_disallowed(
     window_left: int,
     window_right: int,
     device: torch.device,
+    window_chunk: int = 1,
+    window_offset: int = 0,
 ) -> Optional[torch.Tensor]:
-    """``(T_q, T_kv)`` bool mask of positions a sliding window forbids.
+    """``(T_q, T_kv)`` bool mask of positions a per-row key window forbids.
 
-    Top-left aligned, matching the kernel (`include/oasr/attention/fmha_mask.h`)
+    Top-left aligned, matching the kernel (`include/oasr/attention/fmha_window.h`)
     and torch's ``is_causal``: query row ``r`` may attend to key columns
-    ``[r - window_left, r + window_right]``.  A **negative** bound means
-    unbounded on that side, so ``(-1, 0)`` is plain causal and ``(-1, -1)`` is
-    no window at all.
+    ``[r - window_left, r + window_right]``, or, in chunks, to what
+    :func:`fmha` says its chunk sees.  A **negative** bound means unbounded on
+    that side, so ``(-1, 0)`` is plain causal and ``(-1, -1)`` is no window at
+    all.
     """
     if window_left < 0 and window_right < 0:
         return None
     rows = torch.arange(T_q, device=device).view(T_q, 1)
+    first = rows - rows % window_chunk + window_offset  # each row's chunk's first frame
     cols = torch.arange(T_kv, device=device).view(1, T_kv)
     disallowed = torch.zeros(T_q, T_kv, dtype=torch.bool, device=device)
     if window_right >= 0:
-        disallowed |= cols > rows + window_right
+        disallowed |= cols > first + window_chunk - 1 + window_right
     if window_left >= 0:
-        disallowed |= cols < rows - window_left
+        disallowed |= cols < first - window_left
     return disallowed
 
 
@@ -409,6 +413,8 @@ def _sdpa_reference(
     cache_seqstarts: Optional[torch.Tensor] = None,
     window_left: int = -1,
     window_right: int = -1,
+    window_chunk: int = 1,
+    window_offset: int = 0,
 ) -> torch.Tensor:
     """Functional SDPA path producing the same result as the cute kernel."""
     B, H, T_q, D = q.shape
@@ -421,7 +427,16 @@ def _sdpa_reference(
         k = k.repeat_interleave(n_repeat, dim=1)
         v = v.repeat_interleave(n_repeat, dim=1)
     full_mask, causal = _sdpa_mask(
-        q, T_kv, attn_bias, cache_seqlens, causal, cache_seqstarts, window_left, window_right
+        q,
+        T_kv,
+        attn_bias,
+        cache_seqlens,
+        causal,
+        cache_seqstarts,
+        window_left,
+        window_right,
+        window_chunk,
+        window_offset,
     )
     return sdpa(q, k, v, attn_mask=full_mask, is_causal=causal, scale=softmax_scale)
 
@@ -435,6 +450,8 @@ def _sdpa_mask(
     cache_seqstarts: Optional[torch.Tensor],
     window_left: int,
     window_right: int,
+    window_chunk: int = 1,
+    window_offset: int = 0,
 ) -> Tuple[Optional[torch.Tensor], bool]:
     """``(attn_mask, is_causal)`` that make SDPA compute :func:`fmha`'s semantics.
 
@@ -461,7 +478,9 @@ def _sdpa_mask(
     else:
         full_mask = None
 
-    window = _window_disallowed(T_q, T_kv, window_left, window_right, q.device)
+    window = _window_disallowed(
+        T_q, T_kv, window_left, window_right, q.device, window_chunk, window_offset
+    )
     if window is not None:
         # A window subsumes `is_causal` -- `(-1, 0)` *is* the triangle -- so
         # fold everything into one explicit mask rather than asking SDPA for
@@ -646,6 +665,8 @@ def fmha(
     backend: Union[str, _AttnChoice, None] = None,
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
+    window_chunk: int = 1,
+    window_offset: int = 0,
 ) -> torch.Tensor:
     """Fused multi-head attention.
 
@@ -700,6 +721,14 @@ def fmha(
         Served by the ``cxx`` backend and by ``sdpa``.  The CuTeDSL kernel has
         no argument for it, so naming ``backend="cute"`` with a window raises;
         under ``auto`` the call is routed to a lane that can serve it.
+    window_chunk, window_offset : int, default 1 and 0
+        A window that moves in chunks: with ``c = r - r % window_chunk`` the
+        first row of row ``r``'s chunk, ``r`` attends to ``[c - window_left,
+        c + window_chunk - 1 + window_right]``, as every row of its chunk does
+        (NeMo's ``chunked_limited`` mask).  ``window_offset`` is added to both
+        ends: the key column of query row 0's own frame, which is the cached
+        length when the queries are a chunk behind a KV cache.  Both qualify a
+        window and mean nothing without one.
     out : Tensor, optional
         Pre-allocated ``(B, H, T_q, D)`` output.
     validate : bool, default True
@@ -750,6 +779,8 @@ def fmha(
             causal=causal,
             window_left=window_left,
             window_right=window_right,
+            window_chunk=window_chunk,
+            window_offset=window_offset,
             out=out,
             validate=validate,
             backend=backend,
@@ -806,6 +837,11 @@ def fmha(
                 cache_seqstarts = cache_seqstarts.to(torch.int32)
         if block_table is not None and block_table.dtype != torch.int32:
             block_table = block_table.to(torch.int32)
+        if window_chunk < 1 or window_offset < 0:
+            raise ValueError(
+                "window_chunk must be positive and window_offset a key column; "
+                f"got {window_chunk} and {window_offset}"
+            )
 
     if out is None:
         # ``empty_like(q)`` preserves q's memory format: when q came from a
@@ -882,21 +918,25 @@ def fmha(
         # where it computes fmha's semantics exactly; named, a refusal raises,
         # and tuned, the call runs as untuned -- a function of the call's
         # shapes and optional arguments, never of capture state (rule 11).
-        why = _attn_ext.run(
-            backend,
-            q,
-            k,
-            v,
-            out,
-            softmax_scale=softmax_scale,
-            attn_bias=attn_bias,
-            cache_seqlens=cache_seqlens,
-            cache_seqstarts=cache_seqstarts,
-            block_table=block_table,
-            causal=causal,
-            window_left=window_left,
-            window_right=window_right,
-        )
+        why: Optional[str] = None
+        if windowed and (window_chunk != 1 or window_offset):
+            why = "a window that moves in chunks or starts at an offset is this package's own"
+        else:
+            why = _attn_ext.run(
+                backend,
+                q,
+                k,
+                v,
+                out,
+                softmax_scale=softmax_scale,
+                attn_bias=attn_bias,
+                cache_seqlens=cache_seqlens,
+                cache_seqstarts=cache_seqstarts,
+                block_table=block_table,
+                causal=causal,
+                window_left=window_left,
+                window_right=window_right,
+            )
         if why is None:
             return out
         if not tuned:
@@ -927,6 +967,8 @@ def fmha(
             causal=causal,
             window_left=window_left,
             window_right=window_right,
+            window_chunk=window_chunk,
+            window_offset=window_offset,
             splits=splits,
             sm90_tile=sm90_tile,
         )
@@ -963,6 +1005,8 @@ def fmha(
                 cache_seqstarts,
                 window_left,
                 window_right,
+                window_chunk,
+                window_offset,
             )
         )
         return out
@@ -1554,6 +1598,8 @@ def _fmha_kv8(
     causal: bool,
     window_left: int,
     window_right: int,
+    window_chunk: int,
+    window_offset: int,
     out: Optional[torch.Tensor],
     validate: bool,
     backend: Optional[str],
@@ -1618,6 +1664,8 @@ def _fmha_kv8(
             causal=causal,
             window_left=window_left,
             window_right=window_right,
+            window_chunk=window_chunk,
+            window_offset=window_offset,
             out=out,
             validate=validate,
             backend="sdpa",
@@ -1783,6 +1831,8 @@ def _call_cxx(
     causal: bool,
     window_left: int = -1,
     window_right: int = -1,
+    window_chunk: int = 1,
+    window_offset: int = 0,
     splits: Optional[int] = None,
     sm90_tile: Optional[tuple] = None,
 ) -> torch.Tensor:
@@ -1976,6 +2026,8 @@ def _call_cxx(
             local=local,
             window_left=window_left,
             window_right=window_right,
+            window_chunk=window_chunk,
+            window_offset=window_offset,
             splits=splits,
             tile=(tile.block_m, tile.block_n, tile.stages),
         )
@@ -2049,6 +2101,8 @@ def _call_cxx(
         float(softmax_scale),
         int(window_left),
         int(window_right),
+        int(window_chunk),
+        int(window_offset),
     )
     if out_target is not out:
         out_target.copy_(out)
@@ -2179,6 +2233,8 @@ def _call_sm90(
     window_right: int,
     splits: int,
     tile: Optional[tuple] = None,
+    window_chunk: int = 1,
+    window_offset: int = 0,
 ) -> None:
     """Invoke the Hopper lane (``include/oasr/attention/fmha_kernel_sm90.h``).
 
@@ -2248,6 +2304,8 @@ def _call_sm90(
         float(softmax_scale),
         int(window_left),
         int(window_right),
+        int(window_chunk),
+        int(window_offset),
     )
 
 

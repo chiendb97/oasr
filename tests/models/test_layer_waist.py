@@ -393,10 +393,10 @@ ALLOWED_MASKED_FILL = {
     ),
     "nemotron/encoder.py": (
         3,
+        "attention by query blocks, for where no kernel takes the trained window: "
         "two silence gates on activations (KG12) and the floor applied to the "
         "rel-pos bias handed to oasr.fmha as attn_bias — that kernel never "
-        "materializes scores, so there is no softmax to fuse into; removing "
-        "the bias pass is KG8 (in-kernel Transformer-XL rel-pos)",
+        "materializes scores, so there is no softmax to fuse into",
     ),
     "decoders/transformer_decoder.py": (
         2,
@@ -1520,6 +1520,192 @@ def _count_calls(monkeypatch, module, *names):
 
         monkeypatch.setattr(module, name, counted)
     return calls
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+class TestABiasForOneCall:
+    """``Linear(x, bias=b)`` is the layer with ``b`` for its bias, on every path.
+
+    The oracle is that layer, bit for bit: what the argument buys is the kernel's
+    own bias epilogue instead of an addition after it.
+    """
+
+    @pytest.mark.parametrize("own", [False, True], ids=["", "replaces_its_own"])
+    @pytest.mark.parametrize("path", ["kernel", "pinned", "torch", "int8", "int8_reference"])
+    def test_equals_the_layer_with_that_bias(self, path, own):
+        from oasr.layers import Linear
+        from oasr.layers._backend import policy_hits, reset_backend_stats
+        from oasr.quantization import (
+            INT8_W8A8,
+            QuantGroup,
+            QuantizationSpec,
+            apply_quantization,
+        )
+
+        torch.manual_seed(0)
+        m = Linear(64, 96, bias=own)
+        if path.startswith("int8"):
+            groups = (QuantGroup(INT8_W8A8, ("0",)),)
+            apply_quantization(nn.Sequential(m), QuantizationSpec(groups), quantize=True)
+        m = m.cuda().half()
+        m.batch_invariant = path == "pinned"
+        x = torch.randn(3, 50, 64, device="cuda", dtype=torch.float16)
+        b = torch.randn(96, device="cuda", dtype=torch.float16)
+        reset_backend_stats()
+        with layers_backend_override("torch" if path in ("torch", "int8_reference") else "oasr"):
+            plain, got = m(x), m(x, bias=b)
+            m.bias = nn.Parameter(b.clone())
+            want = m(x)
+        assert torch.equal(got, want)
+        assert not torch.equal(got, plain)
+        assert not policy_hits(), "too few rows for our own GEMM"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+class TestAttentionWindow:
+    """``Attention(window=)``: one window, whichever kernel or reference applies it."""
+
+    B, H, T, D = 2, 4, 90, 64
+
+    def _case(self, dtype, device="cuda", cached=0):
+        torch.manual_seed(1)
+        shape = (self.B, self.H, self.T, self.D)
+        q = torch.randn(shape, device=device, dtype=dtype)
+        k, v = (torch.randn(self.B, self.H, cached + self.T, self.D, device=device, dtype=dtype)
+                for _ in range(2))  # fmt: skip
+        bias = torch.randn(self.B, self.H, self.T, cached + self.T, device=device, dtype=dtype)
+        lens = torch.tensor([cached + self.T, cached + 41], device=device, dtype=torch.int32)
+        return q, k, v, bias, lens
+
+    def _expected(self, q, k, v, bias, lens, window):
+        rows = torch.arange(self.T, device=q.device)[:, None]
+        cols = torch.arange(k.size(2), device=q.device)[None]
+        first = window.offset + rows - rows % window.chunk
+        keep = (cols >= first - window.left) & (cols < first + window.chunk + window.right)
+        keep = keep[None, None] & (cols[None, None] < lens[:, None, None, None])
+        mask = bias.float().masked_fill(~keep, float("-inf"))
+        out = torch.nn.functional.scaled_dot_product_attention(
+            q.float(), k.float(), v.float(), attn_mask=mask, scale=self.D**-0.5
+        )
+        return torch.nan_to_num(out)  # a row left without a key is zero
+
+    @pytest.mark.parametrize("merged", [False, True], ids=["", "into_a_merged_buffer"])
+    @pytest.mark.parametrize("path", ["kernel", "paged", "sdpa_layer", "torch", "fp32", "cpu"])
+    def test_every_path_applies_it(self, path, merged):
+        from oasr.layers import Attention, AttentionWindow
+
+        dtype = torch.float32 if path in ("fp32", "cpu") else torch.float16
+        window = AttentionWindow(12, 0, 4, 16)
+        q, k, v, bias, lens = self._case(dtype, "cpu" if path == "cpu" else "cuda", cached=16)
+        want = self._expected(q, k, v, bias, lens, window)
+        assert (want[1, :, 60:] == 0).all(), "the case has rows with no key"
+        # Outside the window a bias may hold anything: here, what would dominate.
+        rows = torch.arange(self.T, device=q.device)[:, None]
+        cols = torch.arange(k.size(2), device=q.device)[None]
+        first = 16 + rows - rows % 4
+        bias = bias.masked_fill((cols < first - 12) | (cols >= first + 4), 1.0e4)
+
+        attn = Attention(self.H, self.D, backend="sdpa" if path == "sdpa_layer" else "auto")
+        table = None
+        if path == "paged":
+            page, t_k = 16, k.size(2)
+            pages = -(-t_k // page) + 1  # whole K tiles
+            pages += -pages % 4
+            pool_k, pool_v = (
+                torch.zeros(self.B, pages * page, self.H, self.D, device="cuda", dtype=dtype)
+                for _ in range(2)
+            )
+            pool_k[:, :t_k], pool_v[:, :t_k] = k.transpose(1, 2), v.transpose(1, 2)
+            k, v = (p.view(-1, page, self.H, self.D) for p in (pool_k, pool_v))
+            table = torch.arange(self.B * pages, device="cuda", dtype=torch.int32).view(self.B, -1)
+            bias = torch.nn.functional.pad(bias, (0, pages * page - t_k))
+        out = buffer = None
+        if merged:
+            buffer = torch.full((self.B, self.T, self.H * self.D), 7.0, device=q.device).to(dtype)
+            out = buffer.view(self.B, self.T, self.H, self.D).transpose(1, 2)
+        with layers_backend_override("torch" if path == "torch" else "oasr"):
+            got = attn(
+                q, k, v, kv_lens=lens, attn_bias=bias, block_table=table, window=window, out=out
+            )
+        torch.testing.assert_close(got.float(), want, rtol=2e-2, atol=2e-2)
+        if buffer is not None:
+            assert torch.equal(attn.merge_heads(got), buffer)
+
+    def test_out_is_written_without_a_window_too(self):
+        """SDPA has no destination argument, so that path copies its result there."""
+        from oasr.layers import Attention
+
+        q, k, v, bias, _ = self._case(torch.float16)
+        for backend in ("auto", "sdpa"):
+            attn = Attention(self.H, self.D, backend=backend)
+            buffer = torch.zeros(self.B, self.T, self.H, self.D, device="cuda").half()
+            attn(q, k, v, attn_bias=bias, out=buffer.transpose(1, 2))
+            assert torch.equal(buffer.transpose(1, 2), attn(q, k, v, attn_bias=bias))
+
+    def test_it_does_not_compose_with_a_bool_mask(self):
+        from oasr.layers import Attention, AttentionWindow
+
+        q, k, v, _, _ = self._case(torch.float16)
+        keep = torch.ones(1, 1, self.T, self.T, dtype=torch.bool, device="cuda")
+        with pytest.raises(ValueError, match="not attn_mask"):
+            Attention(self.H, self.D)(q, k, v, attn_mask=keep, window=AttentionWindow(8, 0))
+
+    def test_who_takes_one(self, monkeypatch):
+        """The C++ lane, wherever it was built, unless the process named another."""
+        from oasr.jit.attention import get_backend_mode, set_backend_mode
+        from oasr.jit.core import _get_target_sm
+        from oasr.jit.fmha import SUPPORTED_SM
+        from oasr.layers import Attention
+
+        x = torch.empty(1, device="cuda", dtype=torch.float16)
+        attn, here = Attention(self.H, self.D), _get_target_sm() in SUPPORTED_SM
+        assert attn.takes_window(x) == attn.takes_window(x, paged=True) == here
+        assert not attn.takes_window(x.float()) and not attn.takes_window(x.cpu())
+        assert not Attention(self.H, self.D, backend="sdpa").takes_window(x)
+        with layers_backend_override("torch"):
+            assert not attn.takes_window(x)
+        with monkeypatch.context() as off:
+            off.setattr("oasr.layers.attention.core._KERNEL_WINDOW", False)
+            assert not attn.takes_window(x)
+        before = get_backend_mode()
+        try:
+            for mode, takes in (("cxx", here), ("cute", False), ("sdpa", False)):
+                if mode == "cxx" and not here:
+                    continue  # naming a lane this SM lacks is an error of its own
+                set_backend_mode(mode)
+                assert attn.takes_window(x) is takes, mode
+        finally:
+            set_backend_mode(before)
+
+    @pytest.mark.parametrize(
+        "why,gaps,policies",
+        [
+            ("no_lane", {"fmha-arch": 1}, {}),
+            ("sdpa_process", {}, {"fmha-backend-sdpa": 1}),
+            ("cute_process", {}, {"fmha-backend-sdpa": 1}),
+            ("switched_off", {}, {"fmha-backend-sdpa": 1}),
+        ],
+    )
+    def test_a_window_no_kernel_takes_is_counted(self, why, gaps, policies, monkeypatch):
+        import oasr.jit.attention as ja
+        from oasr.layers import Attention, AttentionWindow
+        from oasr.layers._backend import gap_hits, policy_hits, reset_backend_stats
+
+        monkeypatch.setattr(ja, "fused_lane_built_for", lambda sm: why != "no_lane")
+        if why == "cute_process":
+            monkeypatch.setattr(ja, "get_backend_mode", lambda: "cute")
+        elif why == "switched_off":
+            monkeypatch.setattr("oasr.layers.attention.core._KERNEL_WINDOW", False)
+        else:
+            monkeypatch.setattr(ja, "fmha_backend_for", lambda **kw: "sdpa")
+            monkeypatch.setattr(ja, "select_backend", lambda: "sdpa")
+        q, k, v, bias, lens = self._case(torch.float16)
+        window = AttentionWindow(12, 0, 4)
+        reset_backend_stats()
+        got = Attention(self.H, self.D)(q, k, v, kv_lens=lens, attn_bias=bias, window=window)
+        assert (gap_hits(), policy_hits()) == (gaps, policies)
+        want = self._expected(q, k, v, bias, lens, window)
+        torch.testing.assert_close(got.float(), want, rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

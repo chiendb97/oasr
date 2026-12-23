@@ -525,8 +525,9 @@ Two things carry consequences:
 zeroed, at admission. This is for an encoder whose attention span is part of the
 trained mask (Nemotron's `sliding_window`) rather than "whatever history fits",
 and its purpose is **uniformity**: a Transformer-XL relative-position table's
-distances are `cache_seqlens + i - j`, so one table shared across a cohort is
-only correct when every stream reports the same cached length. A per-row table
+distances are `cache_seqlens + i - j`, and the kernel's per-row window starts at one
+key column for the whole batch, so sharing either across a cohort is only correct
+when every stream reports the same cached length. A per-row table
 would mean running the positional projection per row, which at `B = 32` costs
 more than the encoder layer it feeds.
 

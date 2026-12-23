@@ -21,6 +21,7 @@ import oasr.jit.attention as ja
 from oasr.jit import attention_select as S
 from oasr.tune import database as db, runners as rn
 from oasr.tune.attention_census import (
+    NO_WINDOW,
     AttnPoint,
     AttnShapeSet,
     capture_attention_shapes,
@@ -234,7 +235,7 @@ class TestLengthRange:
     """
 
     _SHAPE = S.AttnShape("float16", 64, 6, 6, "none", False, 16, False, 8, 1, 1536)
-    _KEY = (_SHAPE, True, -1, -1)
+    _KEY = (_SHAPE, True, *NO_WINDOW)
 
     def test_accumulate_is_the_call_weighted_mean(self):
         from oasr.tune.attention_census import _accumulate
@@ -291,6 +292,40 @@ class TestLengthRange:
         with torch.cuda.stream(s), torch.cuda.graph(g, stream=s):
             seen = _lens_range(lens, 128)
         assert seen is None
+
+
+@pytest.mark.skipif(not _CUDA, reason="the census records CUDA calls")
+class TestAWindowedCallIsRebuiltAsItRan:
+    """A tile is ranked on the window its call had: a chunked one, or one that starts
+    behind a cache, reads other keys than the plain diagonal of the same width."""
+
+    def test_from_the_call_to_the_operands_through_a_file(self, tmp_path):
+        from oasr.tune.attention_census import _accumulate
+        from oasr.tune.build_fmha import _call, _operands, _reference
+
+        window = {"window_left": 24, "window_right": 0, "window_chunk": 4, "window_offset": 20}
+        ops, _ = _dense(B=2, T_q=16, T_k=36)
+        with capture_attention_shapes() as rec:
+            want = _run(ops, **window)
+            _run(ops, window_left=24, window_right=0)
+        points = {}
+        _accumulate(points, rec.take(), 1.0, "a")
+        assert len(points) == 2, "the two windows are two points"
+        path = tmp_path / "census.json"
+        path.write_text(json.dumps(AttnShapeSet(list(points.values()), {}).to_json()))
+        (pt,) = [p for p in AttnShapeSet.load(str(path)).points if p.window_chunk == 4]
+        assert pt.window == window and pt.mask == "window"
+
+        built = _operands(pt, pt.shape, torch.Generator(device="cuda").manual_seed(0))
+        assert built["window"] == window
+        # The build's timed call and its oracle, on the recorded call's own data.
+        names = {"cache_seqlens": "lens", "attn_bias": "bias"}
+        built |= {names.get(name, name): t for name, t in ops.items()}
+        built["scale"] = 1 / math.sqrt(8.0 * 8)
+        got = torch.empty_like(want)
+        _call(built, got, None)()
+        assert torch.equal(got, want)
+        assert (_reference(built, 2)[0] - want.float()).abs().max().item() < 2e-2
 
 
 class TestCensusCommand:
@@ -935,7 +970,7 @@ class TestCensus:
             _run(ops)
             _run(ops, backend="cute")  # a named lane is never selected: not recorded
         counts = rec.take()
-        assert counts == {(shape, True, -1, -1): 2}
+        assert counts == {(shape, True, *NO_WINDOW): 2}
 
     def test_records_the_rows_length_range(self):
         full, shape = _paged_step(full=True)
@@ -945,7 +980,7 @@ class TestCensus:
             _run(full)
             _run(ragged)
         counts, lens = rec.take_with_lens()
-        key = (shape, True, -1, -1)
+        key = (shape, True, *NO_WINDOW)
         assert counts == {key: 2}
         r = ragged["cache_seqlens"]
         n, lo, hi = lens[key]

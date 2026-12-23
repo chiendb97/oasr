@@ -150,6 +150,15 @@ def test_named_lane_serves_or_refuses_by_name(lane, case):
         assert out[1].abs().max().item() == 0.0  # an empty row is zeros, as the fused lanes'
 
 
+@pytest.mark.parametrize("lane", ext.LANES)
+@pytest.mark.parametrize("extra", [{"window_chunk": 4}, {"window_offset": 8}])
+def test_a_window_only_our_kernels_have_is_refused(lane, extra):
+    """Before the library is asked: its own window argument would be the plain diagonal."""
+    call, _ = _call(window=(16, 0))
+    with pytest.raises(NotImplementedError, match="moves in chunks or starts at an offset"):
+        _fmha(call, backend=lane, **extra)
+
+
 def test_an_unknown_backend_names_every_lane():
     call, _ = _call()
     with pytest.raises(ValueError, match="flashinfer"):
