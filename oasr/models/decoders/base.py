@@ -267,9 +267,9 @@ class TransducerPredictor(BaseDecoder):
         Declared, not probed: a predictor returns them only when its prediction
         is exactly ``relu(conv(embedding[window]))`` over a label-window state,
         which is the computation the fused kernel re-implements.  ``None`` (the
-        default, and every recurrent predictor) keeps the strategy on the
-        op-by-op loop, which drives :meth:`advance` / :meth:`predict` and so
-        serves any predictor.
+        default) keeps the strategy on the op-by-op loop, which drives
+        :meth:`advance` / :meth:`predict` and so serves any predictor -- unless
+        :meth:`recurrent_tensors` declares an LSTM, which has a kernel of its own.
         """
         return None
 

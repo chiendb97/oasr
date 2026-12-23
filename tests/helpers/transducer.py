@@ -12,6 +12,10 @@ for ReLU an integer.  Every partial sum in either path is then exactly
 representable in fp32, any accumulation order gives the same logits, and a test
 can demand identical tokens, frames and final predictor state.
 
+An LSTM predictor leaves no such data -- its sigmoids and tanhs round -- so
+:class:`ScriptedRnnt` takes the other way to an oracle that needs no decode: a
+model whose transcript is written into its input, by margins no rounding reaches.
+
 Both the kernel tests (``tests/kernels``) and the decode-strategy tests
 (``tests/decoders``) build on it, which is why it lives here.
 """
@@ -20,7 +24,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -29,6 +33,7 @@ __all__ = [
     "DEC_DIM",
     "JOINER_DIM",
     "VOCAB",
+    "ScriptedRnnt",
     "exact_projections",
     "exact_transducer",
     "integer_frames",
@@ -166,6 +171,105 @@ def integer_frames(
     """``(batch, frames, dim)`` encoder output with values in ``{-2..2}``."""
     gen = torch.Generator().manual_seed(seed)
     return torch.randint(-2, 3, (batch, frames, dim), generator=gen).to(device=device, dtype=dtype)
+
+
+class ScriptedRnnt:
+    """A NeMo-style RNN-T (LSTM predictor, additive ReLU joint) that reads a script.
+
+    A label is a random half of the joiner's dims.  A frame that carries one is 1 on
+    its dims and 0 elsewhere, a silent frame 0 everywhere; a label's head row is +0.1
+    on its dims and -0.1 elsewhere; blank is a constant.  The LSTM hands the last
+    emitted label's dims to the decoder projection, which takes them out of the frame.
+    So a frame emits its label unless that was also the last one emitted, and
+    anything else is blank: 16 or more against 10 for blank and 8 for any other
+    label.  Noise on every weight and frame, small against those margins, makes all of
+    them count towards the state the decode carries.
+
+    The dims default to Nemotron's, which is what reaches a kernel's multi-pass,
+    streaming and shared-memory boundaries.
+    """
+
+    def __init__(
+        self,
+        dtype: torch.dtype,
+        *,
+        vocab: int = 13088,
+        dim: int = 640,
+        layers: int = 2,
+        seed: int = 0,
+        device: str = "cuda",
+    ) -> None:
+        from oasr.models.nemotron.predictor import NemotronRnntJoint, NemotronRnntPredictor
+        from oasr.models.transducer import TransducerModel
+
+        self.dtype, self.vocab, self.dim, self.layers = dtype, vocab, dim, layers
+        self.blank = vocab - 1
+        self._gen = torch.Generator(device=device).manual_seed(seed)
+        self.device = torch.device(device)
+        # (V, J) in {0, 1}; blank has no dims of its own.
+        self.codes = (self._noise(vocab, dim, 1.0) > 0).float()
+        self.codes[self.blank] = 0.0
+        decoder = NemotronRnntPredictor(vocab, dim, layers, blank_id=self.blank).to(device)
+        joiner = NemotronRnntJoint(dim, dim, vocab).to(device)
+        eye = torch.eye(dim, device=device)
+        with torch.no_grad():
+            decoder.embedding.weight.copy_(2 * self.codes - 1)
+            for layer in range(layers):
+                # c = 0.12 c + tanh(3 x), h = tanh(c): the sign of the input, and a
+                # trace of the labels before.
+                ih = torch.cat([0 * eye, 0 * eye, 3 * eye, 0 * eye])
+                gates = torch.tensor([6.0, -2.0, 0.0, 6.0], device=device)  # i, f, g, o
+                lstm = decoder.lstm
+                getattr(lstm, f"weight_ih_l{layer}").copy_(ih + self._noise(4 * dim, dim, 0.02))
+                getattr(lstm, f"weight_hh_l{layer}").copy_(self._noise(4 * dim, dim, 0.02))
+                getattr(lstm, f"bias_ih_l{layer}").copy_(gates.repeat_interleave(dim))
+                getattr(lstm, f"bias_hh_l{layer}").copy_(self._noise(4 * dim, 1, 0.02)[:, 0])
+            # h is +-0.76: -1.5 on the last label's dims, 0 elsewhere.
+            joiner.decoder_proj.weight.copy_(-eye + self._noise(dim, dim, 0.002))
+            joiner.decoder_proj.bias.fill_(-0.75)
+            joiner.encoder_proj.weight.copy_(eye)
+            joiner.encoder_proj.bias.zero_()
+            head = 0.1 * (2 * self.codes - 1) + self._noise(vocab, dim, 0.002)
+            head[self.blank] = 0.0
+            joiner.head.weight[:vocab].copy_(head)
+            joiner.head.bias[:vocab] = 0.0
+            joiner.head.bias[self.blank] = 10.0
+        model = TransducerModel(torch.nn.Identity(), decoder, joiner, blank_id=self.blank)
+        self.model = model.to(device=device, dtype=dtype).eval()
+
+    def _noise(self, rows: int, cols: int, scale: float) -> torch.Tensor:
+        return scale * torch.randn(rows, cols, generator=self._gen, device=self.device)
+
+    def script(self, batch: int, frames: int, density: float = 0.25) -> torch.Tensor:
+        """``(batch, frames)`` labels, -1 where silent; now and then a label repeats."""
+        kw: Any = {"generator": self._gen, "device": self.device}
+        labels = torch.randint(0, self.blank, (batch, frames), **kw)
+        again = torch.rand(batch, frames, **kw) < 0.2
+        labels = torch.where(again, labels[:, :1], labels)
+        return labels.masked_fill(torch.rand(batch, frames, **kw) >= density, -1)
+
+    def frames(self, script: torch.Tensor) -> torch.Tensor:
+        """The encoder output that carries ``script``: ``(batch, frames, dim)``."""
+        said = (script >= 0).unsqueeze(-1)
+        enc = self.codes[script.clamp(min=0)] * said
+        noise = 0.05 * torch.randn(enc.shape, generator=self._gen, device=self.device)
+        return (enc + noise).to(self.dtype)
+
+    @staticmethod
+    def transcript(
+        script: torch.Tensor, lengths: Sequence[int]
+    ) -> Tuple[List[List[int]], List[List[int]]]:
+        """``(tokens, frames)`` of every row's emissions, read off the script."""
+        tokens: List[List[int]] = []
+        frames: List[List[int]] = []
+        for row, n in zip(script.tolist(), lengths):
+            tokens.append([])
+            frames.append([])
+            for t, label in enumerate(row[: max(0, n)]):
+                if label >= 0 and tokens[-1][-1:] != [label]:
+                    tokens[-1].append(label)
+                    frames[-1].append(t)
+        return tokens, frames
 
 
 def transducer_strategy(model, *, max_sym: int = 3, partial_interval: int = 1, **options: Any):

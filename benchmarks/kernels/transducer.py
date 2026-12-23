@@ -73,10 +73,15 @@ DEFAULT_CONFIGS: Dict[str, list] = {
         {"batch": 64, "frames": 16, "joiner": 512, "decoder": 512, "vocab": 500},
     ],
     # Nemotron's predictor (2-layer LSTM, hidden 640) and joint (640 -> 13088):
-    # a ~7 s utterance at 12.5 Hz, at the batch widths the kernel serves.
+    # ~7 s utterances at 12.5 Hz, up to the rows one launch decodes, and a
+    # streaming tick.
     "lstm_greedy": [
         {"batch": 1, "frames": 90, "joiner": 640, "decoder": 640, "vocab": 13088},
         {"batch": 4, "frames": 90, "joiner": 640, "decoder": 640, "vocab": 13088},
+        {"batch": 16, "frames": 90, "joiner": 640, "decoder": 640, "vocab": 13088},
+        {"batch": 64, "frames": 90, "joiner": 640, "decoder": 640, "vocab": 13088},
+        {"batch": 16, "frames": 4, "joiner": 640, "decoder": 640, "vocab": 13088},
+        {"batch": 64, "frames": 4, "joiner": 640, "decoder": 640, "vocab": 13088},
     ],
     # A chunk of the icefall transducer's beam search: a ~10 s utterance, a
     # small batch, and a streaming chunk.
@@ -280,9 +285,10 @@ def _lstm_model(cfg: dict, dtype: torch.dtype):
 
 
 def _calibrate_lstm_blank(model, enc: torch.Tensor) -> None:
-    """Bias blank so it wins ~4 steps in 5, measured over states the predictor
+    """Bias blank so it wins ~7 steps in 10, measured over states the predictor
     reaches after 0..15 random emissions -- the start state alone let a drifting
     random-weight LSTM emit at the per-frame cap (see :func:`_calibrate_blank`)."""
+    enc = enc[: max(1, 360 // enc.size(1))]  # 360 frames' logits are 300 MB already
     joiner, decoder = model.joiner, model.decoder
     gen = torch.Generator(device=enc.device).manual_seed(1)
     blank = int(model.blank_id)
@@ -302,7 +308,7 @@ def _calibrate_lstm_blank(model, enc: torch.Tensor) -> None:
         ).float()  # (B, T, S, V)
         others = torch.cat([logits[..., :blank], logits[..., blank + 1 :]], dim=-1)
         margin = others.amax(-1) - logits[..., blank]
-        joiner.head.bias[blank] += torch.quantile(margin.flatten().float(), 0.8).to(
+        joiner.head.bias[blank] += torch.quantile(margin.flatten().float(), 0.7).to(
             joiner.head.bias.dtype
         )
 
@@ -312,14 +318,18 @@ def _lstm_greedy_fns(cfg: dict, dtype: torch.dtype) -> Dict[str, Callable[[], An
     enc = torch.randn(cfg["batch"], cfg["frames"], cfg["joiner"], device="cuda", dtype=dtype)
     _calibrate_lstm_blank(model, enc)
     lengths = torch.full((cfg["batch"],), cfg["frames"], dtype=torch.long, device="cuda")
-    eager = _strategy(model, decode_options={"fused": False})
+    # A random predictor does not move past the token it just emitted, so a frame that
+    # emits at all emits up to the cap.  At the default ten that is two tokens a frame, and
+    # more in a row than the kernel's buffer holds; at two it is ~0.6, as on read speech.
+    cap = {"max_sym_per_frame": 2}
+    eager = _strategy(model, decode_options={"fused": False, **cap})
     graphed = _strategy(
         model,
         use_cuda_graphs=True,
         use_transducer_cuda_graphs=True,
-        decode_options={"fused": False},
+        decode_options={"fused": False, **cap},
     )
-    fused = _strategy(model)
+    fused = _strategy(model, decode_options=cap)
 
     def run(strat) -> torch.Tensor:
         state, dec_proj = strat._init_state(cfg["batch"], enc.device)
