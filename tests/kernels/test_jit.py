@@ -129,6 +129,7 @@ class TestJitInfrastructure:
             "fft",
             "features",
             "transducer",
+            "transducer_lstm",
             "quant",
             # The int8 scaled GEMM on this device's lane: ``scaled_mm`` (mma.sync),
             # or the native module on sm90 / sm100 (``scaled_mm_sm90``, ...).

@@ -12,10 +12,11 @@ contract.  A small batch is decoded by a thread-block cluster per row instead
 each CTA of the cluster reading its share of the weights.
 
 :func:`transducer_lstm_greedy_decode` is the greedy decode for an LSTM
-predictor (NeMo's RNN-T): one cooperative launch over every SM decodes a small
-batch, the CTAs meeting at grid-wide barriers between the joiner, each LSTM
-layer and the decoder projection (``include/oasr/transducer/lstm_greedy.cuh``).
-It reads the model through :class:`LstmGreedyWeights`.
+predictor (NeMo's RNN-T): one cooperative launch over every SM decodes up to 64
+rows on tensor cores, the CTAs meeting at grid-wide barriers between the joiner,
+each LSTM layer and the decoder projection
+(``include/oasr/transducer/lstm_greedy.cuh``).  It reads the model through
+:class:`LstmGreedyWeights`, and :func:`lstm_greedy_plan` says how it runs on a GPU.
 
 :func:`transducer_beam_decode` is the same for modified beam search: one launch
 runs every frame of a chunk, a CTA per utterance holding its ``k`` hypotheses
@@ -50,11 +51,13 @@ __all__ = [
     "K_STAGE",
     "JOINER_ACTIVATIONS",
     "LSTM_GREEDY_MAX_ROWS",
+    "LstmGreedyPlan",
     "LstmGreedyResult",
     "LstmGreedyWeights",
     "StatelessGreedyResult",
     "StatelessGreedyWeights",
     "beam_walk_buffer",
+    "lstm_greedy_plan",
     "transducer_beam_decode",
     "transducer_beam_topk",
     "transducer_beam_topk_supports",
@@ -72,6 +75,13 @@ def _get_transducer_module():
     from oasr.jit.transducer import gen_transducer_module
 
     return gen_transducer_module().build_and_load()
+
+
+@functools.cache
+def _get_transducer_lstm_module():
+    from oasr.jit.transducer import gen_transducer_lstm_module
+
+    return gen_transducer_lstm_module().build_and_load()
 
 
 #: Outputs one pass of the kernel's GEMV produces; both K-major weights are
@@ -241,6 +251,11 @@ class StatelessGreedyResult:
     counts: torch.Tensor  # (B,) int32
     window: torch.Tensor  # (B, context) int64, final label window
     dec_proj: torch.Tensor  # (B, J), decoder projection of that window
+
+    @property
+    def state(self) -> torch.Tensor:
+        """The state after the decode, as a stateless predictor carries it."""
+        return self.window
 
 
 def transducer_greedy_capacity(frames: int) -> int:
@@ -534,33 +549,73 @@ def transducer_beam_decode(
     return context_out, scores_out, parents, labels
 
 
-#: Rows one fused LSTM decode takes (``kLstmMaxRows``): its rows advance in
-#: lockstep, and past a handful the strategy's graph-replayed loop is batched as
-#: well as it gets.
-LSTM_GREEDY_MAX_ROWS = 4
+#: Rows one launch of the fused LSTM decode takes at most (``kLstmMaxRows``); a wider
+#: batch is decoded by several, one after the other.
+LSTM_GREEDY_MAX_ROWS = 64
+#: LSTM layers it takes (``kLstmMaxLayers``).
+LSTM_GREEDY_MAX_LAYERS = 4
 #: Largest vocabulary the fused LSTM decode takes: a token is 16 bits of its
 #: argmax key.
 LSTM_GREEDY_MAX_VOCAB = 65535
+
+
+def _mma_blocks(weight: torch.Tensor, slices: int) -> torch.Tensor:
+    """An ``(M, K)`` weight in the order the tensor cores read it.
+
+    ``(M / 16, steps, slices, 256)``, zero-padded: 16 outputs by 16 inputs a block,
+    each lane's fragment of ``mma.m16n8k16``'s A operand contiguous, and the blocks
+    along K dealt to ``slices`` runs that the kernel accumulates side by side.
+    """
+    m, k = int(weight.size(0)), int(weight.size(1))
+    mb, kb = -(-m // 16), -(-k // 16)
+    steps = -(-kb // slices)
+    pad = weight.new_zeros(mb * 16, steps * slices * 16)
+    pad[:m, :k] = weight
+    # Lane (g, j) holds outputs g and g + 8 at inputs 4j .. 4j + 3 of a block: K is
+    # permuted inside it, so that a lane's part of a column is four inputs in a row.
+    blocks = pad.reshape(mb, 2, 8, steps * slices, 4, 2, 2)  # M: a, g;  K: block, j, b, c
+    blocks = blocks.permute(0, 3, 2, 4, 5, 1, 6).reshape(mb, slices, steps, 256)
+    return blocks.transpose(1, 2).contiguous()
+
+
+def _lstm_rows(hidden: int, device: torch.device) -> torch.Tensor:
+    """The rows of a ``(4H, ...)`` LSTM weight as the kernel owns them.
+
+    Four units to a block of 16 outputs, each with its four gates in the order input,
+    cell, forget, output, so one CTA has everything a cell update needs.
+    """
+    unit = torch.arange(hidden, device=device).view(-1, 1, 4)
+    gate = torch.tensor([0, 2, 1, 3], device=device).view(1, 4, 1)
+    return (gate * hidden + unit).reshape(-1)
+
+
+def _block_bias(bias: Optional[torch.Tensor], outputs: int, like: torch.Tensor) -> torch.Tensor:
+    """A bias as fp32 ``(outputs / 16, 16)``, zero-padded; zeros for ``None``."""
+    out = torch.zeros(-(-outputs // 16) * 16, dtype=torch.float32, device=like.device)
+    if bias is not None:
+        out[:outputs] = bias[:outputs]
+    return out.view(-1, 16)
 
 
 @dataclass(frozen=True)
 class LstmGreedyWeights:
     """The tensors an LSTM-predictor greedy step reads.
 
-    Build it with :meth:`prepare`.  The LSTM's per-layer weights are stacked into
-    ``(L, 4H, H)`` (and the biases into ``(L, 2, 4H)``, each layer's ``b_ih``
-    then ``b_hh``), once; the embedding, decoder projection and joiner head are
-    the model's own tensors.
+    Build it with :meth:`prepare`: the embedding is the model's own tensor, and the
+    LSTM, the decoder projection and the joiner head are copies laid out for the
+    tensor cores (their size again on the device: 31 MB for Nemotron).
     """
 
     emb: torch.Tensor  # (>= V, H)
-    w_ih: torch.Tensor  # (L, 4H, H)
-    w_hh: torch.Tensor  # (L, 4H, H)
-    bias: Optional[torch.Tensor]  # (L, 2, 4H)
-    w_dp: torch.Tensor  # (J, H)
-    b_dp: Optional[torch.Tensor]
-    w_out: torch.Tensor  # (>= V, J)
-    b_out: Optional[torch.Tensor]
+    w_lstm: torch.Tensor  # (L, H/4, steps, 4, 256): two slices over the input, two over h
+    b_lstm: torch.Tensor  # (L, H/4, 16, 2) fp32: b_ih, b_hh
+    w_proj: torch.Tensor  # (J/16, steps, 4, 256)
+    b_proj: torch.Tensor  # (J/16, 16) fp32
+    w_head: torch.Tensor  # (V/16, steps, 2, 256)
+    b_head: torch.Tensor  # (V/16, 16) fp32
+    hidden: int
+    layers: int
+    joiner: int
     vocab: int
     blank: int
 
@@ -579,61 +634,148 @@ class LstmGreedyWeights:
         output_bias: Optional[torch.Tensor],
         vocab: int,
         blank: int,
-    ) -> "LstmGreedyWeights":
-        """Stack an LSTM predictor's layers for the kernel.  Copies the LSTM
-        weights; call it once per model, not per decode."""
+    ) -> "Optional[LstmGreedyWeights]":
+        """Lay out an LSTM predictor and its joiner for the kernel, or ``None`` when
+        their shapes are outside its scope: 1 to :data:`LSTM_GREEDY_MAX_LAYERS` layers
+        whose input is the hidden size, a hidden and a joiner dim that are multiples
+        of 16, a vocabulary within :data:`LSTM_GREEDY_MAX_VOCAB`.
+
+        Copies the weights; call it once per model, not per decode."""
+        J, H = (int(d) for d in decoder_proj_weight.shape)
+        layers, vocab = len(weight_hh), int(vocab)
+        if not (
+            1 <= layers <= LSTM_GREEDY_MAX_LAYERS
+            and len(weight_ih) == layers
+            and all(tuple(w.shape) == (4 * H, H) for w in (*weight_ih, *weight_hh))
+            and int(embedding.size(1)) == H
+            and H % 16 == 0
+            and J % 16 == 0
+            and int(output_weight.size(1)) == J
+            and 1 <= vocab <= LSTM_GREEDY_MAX_VOCAB
+        ):
+            return None
         with torch.no_grad():
-            bias = None
-            if bias_ih is not None and bias_hh is not None:
-                bias = torch.stack(
-                    [torch.stack([bi, bh]) for bi, bh in zip(bias_ih, bias_hh)]
-                ).contiguous()
+            rows = _lstm_rows(H, embedding.device)
+            w_lstm = [
+                torch.cat([_mma_blocks(ih[rows], 2), _mma_blocks(hh[rows], 2)], dim=2)
+                for ih, hh in zip(weight_ih, weight_hh)
+            ]
+            b_lstm = [
+                torch.stack(
+                    [
+                        _block_bias(None if b is None else b[layer][rows], 4 * H, embedding)
+                        for b in (bias_ih, bias_hh)
+                    ],
+                    dim=-1,
+                )
+                for layer in range(layers)
+            ]
             return cls(
                 emb=embedding.contiguous(),
-                w_ih=torch.stack(list(weight_ih)).contiguous(),
-                w_hh=torch.stack(list(weight_hh)).contiguous(),
-                bias=bias,
-                w_dp=decoder_proj_weight.contiguous(),
-                b_dp=decoder_proj_bias,
-                w_out=output_weight.contiguous(),
-                b_out=output_bias,
-                vocab=int(vocab),
+                w_lstm=torch.stack(w_lstm),
+                b_lstm=torch.stack(b_lstm),
+                w_proj=_mma_blocks(decoder_proj_weight, 4),
+                b_proj=_block_bias(decoder_proj_bias, J, embedding),
+                w_head=_mma_blocks(output_weight[:vocab], 2),
+                b_head=_block_bias(output_bias, vocab, embedding),
+                hidden=H,
+                layers=layers,
+                joiner=J,
+                vocab=vocab,
                 blank=int(blank),
             )
 
-    @property
-    def hidden(self) -> int:
-        return int(self.w_hh.size(2))
-
-    @property
-    def layers(self) -> int:
-        return int(self.w_hh.size(0))
-
-    def supports(self, enc_proj: torch.Tensor) -> bool:
-        """Whether :func:`transducer_lstm_greedy_decode` can decode ``enc_proj``:
-        half precision throughout, at most :data:`LSTM_GREEDY_MAX_ROWS` rows,
-        dims multiples of 8, a vocabulary within :data:`LSTM_GREEDY_MAX_VOCAB`,
-        and an LSTM of at most four layers whose input is its hidden size."""
-        dtype = enc_proj.dtype
-        J = int(enc_proj.size(-1))
-        H = self.hidden
-        return bool(
+    def supports(self, enc_proj: torch.Tensor, track: bool = False) -> bool:
+        """Whether :func:`transducer_lstm_greedy_decode` can decode ``enc_proj``: the
+        weights' own half precision (fp16 only below sm_80, whose tensor cores have no
+        bf16), on a GPU whose shared memory holds the decode's plan."""
+        if not (
             enc_proj.is_cuda
             and enc_proj.dim() == 3
-            and dtype in (torch.float16, torch.bfloat16)
-            and all(
-                t.dtype == dtype for t in (self.emb, self.w_ih, self.w_hh, self.w_dp, self.w_out)
-            )
-            and int(enc_proj.size(0)) <= LSTM_GREEDY_MAX_ROWS
-            and 1 <= self.layers <= 4
-            and int(self.w_ih.size(2)) == H
-            and int(self.emb.size(1)) == H
-            and H % 8 == 0
-            and J % 8 == 0
-            and int(self.w_out.size(1)) == J
-            and tuple(self.w_dp.shape) == (J, H)
-            and 1 <= self.vocab <= LSTM_GREEDY_MAX_VOCAB
+            and enc_proj.dtype in (torch.float16, torch.bfloat16)
+            and enc_proj.dtype == self.emb.dtype == self.w_head.dtype == self.w_lstm.dtype
+            and int(enc_proj.size(2)) == self.joiner
+        ):
+            return False
+        index = _device_index(enc_proj.device)
+        if enc_proj.dtype == torch.bfloat16 and torch.cuda.get_device_capability(index) < (8, 0):
+            return False
+        return self._launch_rows(index, int(enc_proj.size(0)), track) > 0
+
+    def _plan(
+        self, device: int, rows: int, track: bool, pins: Tuple[int, ...] = (0,) * 5
+    ) -> "Optional[LstmGreedyPlan]":
+        sizes = (rows, self.hidden, self.layers, self.joiner, self.vocab)
+        return _device_plan(device, sizes, track, pins)
+
+    def _launch_rows(
+        self, device: int, batch: int, track: bool, pins: Tuple[int, ...] = (0,) * 5
+    ) -> int:
+        """How many of ``batch`` rows one launch decodes on this GPU: up to
+        :data:`LSTM_GREEDY_MAX_ROWS`, fewer where its shared memory cannot hold that
+        many (sm_75's 64 KB with posteriors), 0 where it cannot hold one."""
+        rows = max(1, min(batch, LSTM_GREEDY_MAX_ROWS))
+        while rows and self._plan(device, rows, track, pins) is None:
+            rows //= 2
+        return rows
+
+
+@dataclass(frozen=True)
+class LstmGreedyPlan:
+    """How one launch of the fused LSTM decode runs on a GPU (``lstmGreedyPlan``)."""
+
+    grid: int  #: CTAs, one an SM
+    window: int  #: frames a row evaluates in one round, at most
+    slots: int  #: (row, frame) pairs of a round, at most
+    ring: int  #: bytes of shared memory the weights and columns stream through
+    head_blocks: int  #: 16-output blocks of the joiner head a CTA keeps resident
+    lstm_blocks: int  #: the same of the LSTM, over all layers
+    smem: int  #: bytes of dynamic shared memory a CTA takes
+    workspace: int  #: bytes of global workspace a launch needs
+
+
+def lstm_greedy_plan(
+    batch: int,
+    hidden: int,
+    layers: int,
+    joiner: int,
+    vocab: int,
+    *,
+    track: bool = False,
+    sms: int = 0,
+    smem: int = 0,
+    grid: int = 0,
+    window: int = 0,
+    slots: int = 0,
+    ring: int = 0,
+) -> Optional[LstmGreedyPlan]:
+    """The plan of a fused LSTM decode, or ``None`` where it cannot run.
+
+    On the current GPU, or on one of ``sms`` SMs whose thread blocks get ``smem``
+    bytes of dynamic shared memory: the plan is a function of those two and the
+    sizes, so any GPU's can be read on any other.  ``grid``, ``window``, ``slots``
+    and ``ring`` (and ``smem``, on the current GPU) pin parts of it; 0 = the plan's
+    own choice.
+    """
+    got = _get_transducer_lstm_module().lstm_greedy_plan(
+        batch, hidden, layers, joiner, vocab, track, sms, smem, grid, window, slots, ring
+    )
+    return LstmGreedyPlan(*(int(v) for v in got)) if len(got) else None
+
+
+@functools.cache
+def _device_plan(
+    device: int, sizes: Tuple[int, ...], track: bool, pins: Tuple[int, ...]
+) -> Optional[LstmGreedyPlan]:
+    grid, window, slots, ring, smem = pins
+    with torch.cuda.device(device):
+        return lstm_greedy_plan(
+            *sizes, track=track, grid=grid, window=window, slots=slots, ring=ring, smem=smem
         )
+
+
+def _device_index(device: torch.device) -> int:
+    return int(device.index if device.index is not None else torch.cuda.current_device())
 
 
 @dataclass
@@ -649,17 +791,11 @@ class LstmGreedyResult:
     c: torch.Tensor  # (L, B, H) final cell state
     dec_proj: torch.Tensor  # (B, J) decoder projection of h[L - 1]
 
-
-@functools.cache
-def _lstm_workspace_bytes(
-    device: int, batch: int, hidden: int, layers: int, joiner: int, vocab: int, grid: int
-) -> int:
-    with torch.cuda.device(device):
-        return int(
-            _get_transducer_module().lstm_greedy_workspace_bytes(
-                batch, hidden, layers, joiner, vocab, grid
-            )
-        )
+    @property
+    def state(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The state after the decode, as an LSTM predictor carries it: its
+        prediction is the top layer's hidden state."""
+        return self.h[-1], self.h, self.c
 
 
 @oasr_api
@@ -675,6 +811,10 @@ def transducer_lstm_greedy_decode(
     capacity: Optional[int] = None,
     track: bool = False,
     grid: int = 0,
+    window: int = 0,
+    slots: int = 0,
+    ring: int = 0,
+    smem: int = 0,
     out: Optional[LstmGreedyResult] = None,
 ) -> LstmGreedyResult:
     """Greedy-decode ``enc_proj`` with an LSTM predictor from ``(h, c, dec_proj)``.
@@ -683,7 +823,8 @@ def transducer_lstm_greedy_decode(
     ----------
     enc_proj : Tensor
         ``(B, T, J)`` encoder output in joiner space, fp16/bf16, last dim
-        contiguous, ``B <=`` :data:`LSTM_GREEDY_MAX_ROWS`.
+        contiguous.  A batch wider than a launch (:data:`LSTM_GREEDY_MAX_ROWS` rows)
+        is decoded in parts.
     lengths : Tensor
         ``(B,)`` valid frames per row, clamped to ``[0, T]`` on the device.
     h, c : Tensor
@@ -698,17 +839,24 @@ def transducer_lstm_greedy_decode(
         by default.  Overflow is reported through ``counts``.
     track : bool
         Also return each emission's posterior.
-    grid : int
-        CTAs to run on; ``0`` = one per SM.  All of them must be resident at
-        once (a cooperative launch), so the decode waits for the GPU to drain
-        whatever else occupies it.
+    grid, window, slots, ring, smem : int
+        Pin the CTAs, the frames a row evaluates in a round, the (row, frame) pairs
+        of a round, the bytes of the stage ring or the shared memory to plan within
+        (``grid`` and ``smem`` together run a smaller GPU's plan on this one); ``0``
+        = :func:`lstm_greedy_plan`'s choice.  They change the decode's speed and no
+        bit of what it returns, but a posterior's last bits with ``grid``.
+
+    Every CTA must be resident at once (a cooperative launch), so the decode waits
+    for the GPU to drain whatever else occupies it.
 
     The decision rule and every rounding point are the op-by-op loop's; the dot
-    products accumulate in their own order (see
-    ``include/oasr/transducer/lstm_greedy.cuh``).
+    products accumulate in their own order, the same for a row whatever batch it is
+    in (see ``include/oasr/transducer/lstm_greedy.cuh``).
     """
+    if not 1 <= max_sym < 2**31:
+        raise ValueError(f"max_sym must be >= 1 and fit an int32, got {max_sym}")
     B, T, J = (int(d) for d in enc_proj.shape)
-    device = enc_proj.device
+    device, w = enc_proj.device, weights
     if lengths.dtype != torch.int64:
         lengths = lengths.to(torch.int64)
     if out is None:
@@ -718,41 +866,57 @@ def transducer_lstm_greedy_decode(
             frames=torch.empty(B, cap, dtype=torch.int32, device=device),
             probs=torch.empty(B, cap, dtype=torch.float32, device=device) if track else None,
             counts=torch.empty(B, dtype=torch.int32, device=device),
-            h=torch.empty_like(h),
-            c=torch.empty_like(c),
-            dec_proj=torch.empty_like(dec_proj),
+            h=torch.empty_like(h, memory_format=torch.contiguous_format),
+            c=torch.empty_like(c, memory_format=torch.contiguous_format),
+            dec_proj=torch.empty_like(dec_proj, memory_format=torch.contiguous_format),
         )
     if B == 0:
         return out
-    w = weights
-    index = device.index if device.index is not None else torch.cuda.current_device()
-    nbytes = _lstm_workspace_bytes(int(index), B, w.hidden, w.layers, J, w.vocab, int(grid))
-    workspace = torch.empty(nbytes, dtype=torch.uint8, device=device)
-    _get_transducer_module().lstm_greedy_decode(
-        out.tokens,
-        out.frames,
-        out.probs if track else None,
-        out.counts,
-        out.h,
-        out.c,
-        out.dec_proj,
-        workspace,
-        enc_proj,
-        lengths,
-        h.contiguous(),
-        c.contiguous(),
-        dec_proj.contiguous(),
-        w.emb,
-        w.w_ih,
-        w.w_hh,
-        w.bias,
-        w.w_dp,
-        w.b_dp,
-        w.w_out,
-        w.b_out,
-        int(w.vocab),
-        int(max_sym),
-        int(w.blank),
-        int(grid),
-    )
+    pins = (int(grid), int(window), int(slots), int(ring), int(smem))
+    rows = w._launch_rows(_device_index(device), B, track, pins)
+    plan = w._plan(_device_index(device), rows, track, pins) if rows else None
+    if plan is None:
+        raise ValueError(
+            f"no plan for a fused LSTM decode of {B} rows on this GPU (hidden {w.hidden}, "
+            f"{w.layers} layers, joiner {J}, vocab {w.vocab}, pins {pins}); ask "
+            "LstmGreedyWeights.supports first"
+        )
+    workspace = torch.empty(plan.workspace, dtype=torch.uint8, device=device)
+    for lo in range(0, B, rows):
+        part = slice(lo, min(B, lo + rows))
+        whole = part.start == 0 and part.stop == B
+        # The states are (L, B, H): a part of their rows is not contiguous.
+        h_out, c_out = (
+            t if whole else torch.empty_like(t[:, part], memory_format=torch.contiguous_format)
+            for t in (out.h, out.c)
+        )
+        _get_transducer_lstm_module().lstm_greedy_decode(
+            out.tokens[part],
+            out.frames[part],
+            out.probs[part] if track and out.probs is not None else None,
+            out.counts[part],
+            h_out,
+            c_out,
+            out.dec_proj[part],
+            workspace,
+            enc_proj[part],
+            lengths[part].contiguous(),
+            h[:, part].contiguous(),
+            c[:, part].contiguous(),
+            dec_proj[part].contiguous(),
+            w.emb,
+            w.w_lstm,
+            w.b_lstm,
+            w.w_proj,
+            w.b_proj,
+            w.w_head,
+            w.b_head,
+            int(w.vocab),
+            int(max_sym),
+            int(w.blank),
+            *pins,
+        )
+        if not whole:
+            out.h[:, part].copy_(h_out)
+            out.c[:, part].copy_(c_out)
     return out

@@ -40,10 +40,10 @@ step reads (:meth:`TransducerPredictor.stateless_tensors` /
 joiner do), the whole loop is one kernel launch,
 :func:`oasr.transducer_greedy_decode`, and the host waits once per batch.  An LSTM
 predictor that declares its layers (:meth:`TransducerPredictor.recurrent_tensors`,
-NeMo's RNN-T) with an additive joiner gets the same for a small batch:
-:func:`oasr.transducer_lstm_greedy_decode`, one cooperative launch over every
-SM.  The loop below, graph-replayed or eager, is what every other surface runs,
-and what a batch whose emissions overflow a kernel's buffer falls back to.
+NeMo's RNN-T) with an additive joiner gets the same from
+:func:`oasr.transducer_lstm_greedy_decode`, a cooperative launch over every SM
+per 64 rows.  The loop below, graph-replayed or eager, is what every other surface
+runs, and what a batch whose emissions overflow a kernel's buffer falls back to.
 """
 
 from __future__ import annotations
@@ -102,6 +102,12 @@ if TYPE_CHECKING:
 #: synchronization; 16 bounds inert overshoot. Keep the emission check because
 #: it avoids unnecessary predictor forwards on blank-dominated inputs.
 _TERMINATION_CHECK_STRIDE = 16
+
+
+def _version_of(tensor: Optional[torch.Tensor]) -> int:
+    """How often ``tensor`` was written in place; -1 where nothing counts that: no
+    tensor, or one made inside ``torch.inference_mode()``, which raises when asked."""
+    return -1 if tensor is None or tensor.is_inference() else int(tensor._version)
 
 
 def _unzip_marks(marks: Sequence[Tuple[int, float]]) -> Tuple[List[int], List[float]]:
@@ -241,8 +247,8 @@ class TransducerOptions:
             "Decode a greedy batch with one fused kernel launch "
             "(oasr.transducer_greedy_decode) when the model's predictor and joiner "
             "declare the tensors it reads -- a stateless label-window predictor and "
-            "an additive joiner, in half precision -- or, for an LSTM predictor and "
-            "a batch of at most 4, with one cooperative launch over every SM "
+            "an additive joiner, in half precision -- or, for an LSTM predictor, "
+            "with one cooperative launch over every SM per 64 rows "
             "(oasr.transducer_lstm_greedy_decode); and, under beam search, every "
             "frame of a chunk with one launch too (oasr.transducer_beam_decode, "
             "beam_size <= 8).  A beam search the kernel cannot take runs each "
@@ -257,14 +263,17 @@ class TransducerOptions:
         doc=(
             "Issue a queued offline fused decode on a side stream, so it runs beside "
             "the next batch's encoder rather than in front of it: the kernel occupies "
-            "one CTA per row and leaves the rest of the GPU idle.  False keeps it on "
-            "the forward's stream."
+            "one CTA per row and leaves the rest of the GPU idle.  An LSTM predictor's "
+            "decode takes every SM and stays on the forward's stream, as False keeps "
+            "every decode."
         ),
     )
 
     def __post_init__(self) -> None:
-        if self.max_sym_per_frame < 1:
-            raise ValueError(f"max_sym_per_frame must be >= 1, got {self.max_sym_per_frame!r}")
+        if not 1 <= self.max_sym_per_frame < 2**31:  # an int32 in the kernels
+            raise ValueError(
+                f"max_sym_per_frame must be >= 1 and fit an int32, got {self.max_sym_per_frame!r}"
+            )
         if self.beam_size < 1:
             raise ValueError(f"beam_size must be >= 1, got {self.beam_size!r}")
 
@@ -364,6 +373,8 @@ class TransducerDecodeStrategy(DecodeStrategy):
         #: Where :meth:`decode_offline_async` issues the fused decode; created on
         #: first use, once, so it never strands a cuBLAS workspace per call.
         self._side_stream: Optional[torch.cuda.Stream] = None
+        #: A recurrent predictor's start state and what it came from (:meth:`_recurrent_start`).
+        self._start: Optional[Tuple[Any, List[torch.Tensor], Any, torch.Tensor]] = None
         #: Accounting for the fused path: batches (beam search: chunks) it
         #: decoded, ones it handed to the loop (unsupported dtype/shape), and
         #: greedy emission-buffer overflows.
@@ -420,22 +431,12 @@ class TransducerDecodeStrategy(DecodeStrategy):
         enc_proj = joiner.encoder_proj(enc_out)  # (B, T, J)
         max_steps = int(T) * (max_sym + 1) + B + 1  # termination safety bound
 
-        fused = self._fused_launch(enc_proj, lengths, state, dec_proj, track)
+        fused = self._kernel_launch(enc_proj, lengths, state, dec_proj, track)
         if fused is not None:
-            read = _FusedReadback(fused, track)
-            parsed = read.result()
+            parsed = _FusedReadback(fused, track).result()
             if parsed is not None:
                 hyps_f, marks_f = parsed
-                return hyps_f, marks_f, fused.window, fused.dec_proj
-            self.fused_stats["overflows"] += 1
-
-        lstm = self._lstm_launch(enc_proj, lengths, state, dec_proj, track)
-        if lstm is not None:
-            parsed = _FusedReadback(lstm, track).result()
-            if parsed is not None:
-                hyps_l, marks_l = parsed
-                # The prediction is the top layer's hidden state.
-                return hyps_l, marks_l, (lstm.h[-1], lstm.h, lstm.c), lstm.dec_proj
+                return hyps_f, marks_f, fused.state, fused.dec_proj
             self.fused_stats["overflows"] += 1
 
         if not track:
@@ -665,6 +666,20 @@ class TransducerDecodeStrategy(DecodeStrategy):
         new_context, new_scores, parents, labels = res
         return new_context, new_scores, walk_chunk(parents[:, :rows], labels[:, :rows], blank)
 
+    def _kernel_launch(
+        self,
+        enc_proj: torch.Tensor,
+        lengths: torch.Tensor,
+        state: Any,
+        dec_proj: torch.Tensor,
+        track: bool,
+    ) -> "StatelessGreedyResult | LstmGreedyResult | None":
+        """Queue the fused greedy decode of the predictor whose state this is, a label
+        window or an LSTM's, or ``None`` where the loop has to run."""
+        if isinstance(state, torch.Tensor):
+            return self._fused_launch(enc_proj, lengths, state, dec_proj, track)
+        return self._lstm_launch(enc_proj, lengths, state, dec_proj, track)
+
     def _fused_surface(self) -> Optional["StatelessGreedyWeights"]:
         """The fused kernel's weights; ``None`` if this model's surface does not
         declare them (then never asked again).
@@ -690,7 +705,7 @@ class TransducerDecodeStrategy(DecodeStrategy):
             pred.embedding,
             pred.conv_weight,
         )
-        versions = tuple(-1 if t is None else int(t._version) for t in sources)
+        versions = tuple(_version_of(t) for t in sources)
         if self._fused_weights is None or versions != self._fused_versions:
             from oasr.functionals.transducer import StatelessGreedyWeights
 
@@ -780,7 +795,7 @@ class TransducerDecodeStrategy(DecodeStrategy):
             join.output_weight,
             join.output_bias,
         )
-        versions = tuple(-1 if t is None else int(t._version) for t in sources)
+        versions = tuple(_version_of(t) for t in sources)
         if self._lstm_weights is None or versions != self._lstm_versions:
             from oasr.functionals.transducer import LstmGreedyWeights
 
@@ -798,6 +813,8 @@ class TransducerDecodeStrategy(DecodeStrategy):
                 blank=pred.blank_id,
             )
             self._lstm_versions = versions
+            # Shapes the kernel does not take: no write to a parameter changes them.
+            self._lstm_enabled = self._lstm_weights is not None
         return self._lstm_weights
 
     def _lstm_launch(
@@ -809,8 +826,7 @@ class TransducerDecodeStrategy(DecodeStrategy):
         track: bool,
     ) -> Optional["LstmGreedyResult"]:
         """Queue the fused LSTM greedy decode, or ``None`` when it cannot serve
-        this call (a stateless predictor, a batch past
-        :data:`~oasr.functionals.transducer.LSTM_GREEDY_MAX_ROWS`, fp32, ...)."""
+        this call (a stateless predictor, fp32, a GPU that cannot hold it, ...)."""
         if not self._lstm_enabled:
             return None
         if not (
@@ -821,11 +837,12 @@ class TransducerDecodeStrategy(DecodeStrategy):
             and all(isinstance(x, torch.Tensor) and x.dtype == enc_proj.dtype for x in state)
             and dec_proj.dtype == enc_proj.dtype
         ):
+            self.fused_stats["fallbacks"] += 1
             return None
         weights = self._lstm_surface()
         if weights is None:
             return None
-        if not weights.supports(enc_proj):
+        if not weights.supports(enc_proj, track):
             self.fused_stats["fallbacks"] += 1
             return None
         from oasr.functionals.transducer import transducer_lstm_greedy_decode
@@ -898,10 +915,38 @@ class TransducerDecodeStrategy(DecodeStrategy):
         )
 
     def _init_state(self, batch_size: int, device: torch.device) -> Tuple[Any, torch.Tensor]:
+        """``(state, dec_proj)`` of ``batch_size`` rows before their first emission.
+
+        A recurrent predictor's is one row's, repeated: a GEMM picks its kernel by its
+        rows, so a start computed at the batch's width would differ in its last bits
+        from one width to another, and with it, at a near-tie, the transcript.
+        """
         joiner, decoder = self._surface()
-        state = decoder.init_state(batch_size, device)
-        dec_proj = joiner.decoder_proj(decoder.predict(state))  # (B, J)
-        return state, dec_proj
+        if getattr(decoder, "label_window_state", False):
+            state = decoder.init_state(batch_size, device)
+            return state, joiner.decoder_proj(decoder.predict(state))  # (B, J)
+        state, dec_proj = self._recurrent_start(device)
+        if batch_size == 1:
+            return state, dec_proj
+        return decoder.stack_states([state] * batch_size), dec_proj.expand(batch_size, -1)
+
+    @torch.no_grad()
+    def _recurrent_start(self, device: torch.device) -> Tuple[Any, torch.Tensor]:
+        """A recurrent predictor's start for one row: a step of its LSTM.
+
+        The same step for every row there ever is, so it is kept until a weight it
+        read is written or replaced; a streaming tick would otherwise run one for each
+        stream it takes in.  Nothing writes a state in place, so rows can share it.
+        """
+        joiner, decoder = self._surface()
+        project = cast(torch.nn.Module, joiner.decoder_proj)
+        read = [t for m in (decoder, project) for t in (*m.parameters(), *m.buffers())]
+        key = (device, *((id(t), _version_of(t)) for t in read))
+        if self._start is None or self._start[0] != key:
+            state = decoder.init_state(1, device)
+            # ``read`` as well: an id is a tensor's own only while the tensor lives.
+            self._start = (key, read, state, project(decoder.predict(state)))
+        return self._start[2], self._start[3]
 
     # ------------------------------------------------------------------
     # Offline greedy
@@ -953,7 +998,7 @@ class TransducerDecodeStrategy(DecodeStrategy):
     ) -> Optional[_FusedReadback]:
         """Queue a fresh batch's fused decode and its read-back on the current stream."""
         state, dec_proj = self._init_state(enc_proj.size(0), enc_proj.device)
-        res = self._fused_launch(enc_proj, enc_lengths, state, dec_proj, False)
+        res = self._kernel_launch(enc_proj, enc_lengths, state, dec_proj, False)
         return None if res is None else _FusedReadback(res, False)
 
     @torch.no_grad()
@@ -973,8 +1018,9 @@ class TransducerDecodeStrategy(DecodeStrategy):
         :meth:`decode_offline` inside the returned call, so the result is the
         same either way.
 
-        With ``side_stream`` the decode and its read-back are issued on a side
-        stream.  The kernel keeps one CTA per row resident for the whole decode
+        With ``side_stream`` a stateless predictor's decode and its read-back are
+        issued on a side stream (an LSTM predictor's takes every SM, so nothing could
+        run beside it).  The kernel keeps one CTA per row resident for the whole decode
         (64 of a 5090's 170 SMs at ``B=64``) and the rest of the GPU idles behind
         it; on the side stream the executor's next forward, queued on the main
         stream a tick later, fills those SMs instead.  The side stream waits for
@@ -983,20 +1029,22 @@ class TransducerDecodeStrategy(DecodeStrategy):
         stream reads ``enc_proj`` and ``enc_lengths``, so the next forward cannot
         be handed their blocks while the kernel still reads them.
         """
-        if requests is not None or self._beam > 1 or not self._fused_enabled:
+        if requests is not None or self._beam > 1:
             return None
         if not (enc_out.is_cuda and enc_out.dtype in (torch.float16, torch.bfloat16)):
             return None
-        # Before any work: a model without the stateless surface (Nemotron's LSTM
-        # predictor) latches the fused path off here, once.  ``_fused_launch``
-        # rejects such a state before it ever asks, so without this every batch
-        # computed ``encoder_proj`` and an initial state only to return ``None``
-        # and have the synchronous loop compute both again.
-        if self._fused_surface() is None:
+        # Before any work: a model that declares neither surface latches both off
+        # here, once.  The launches reject a state they cannot read before they ever
+        # ask, so without this every batch computed ``encoder_proj`` and an initial
+        # state only to return ``None`` and have the synchronous loop compute both
+        # again.
+        stateless = self._fused_surface()
+        weights = stateless if stateless is not None else self._lstm_surface()
+        if weights is None:
             return None
         joiner, _decoder = self._surface()
         enc_proj = joiner.encoder_proj(enc_out)  # type: ignore[operator]
-        side = self._decode_stream(enc_out.device)
+        side = self._decode_stream(enc_out.device) if stateless is not None else None
         if side is None:
             read = self._fused_issue(enc_proj, enc_lengths)
         else:
@@ -1009,7 +1057,7 @@ class TransducerDecodeStrategy(DecodeStrategy):
             return None
         # The weights ride with the read-back until it is consumed: a re-laid-out
         # set must not free the tensors a side-stream kernel is still reading.
-        pending: Tuple[_FusedReadback, Any] = (read, self._fused_weights)
+        pending: Tuple[_FusedReadback, Any] = (read, weights)
 
         def collect() -> List[RequestOutput]:
             parsed = pending[0].result()
@@ -1111,22 +1159,24 @@ class TransducerDecodeStrategy(DecodeStrategy):
 
     @torch.no_grad()
     def prewarm_streaming(self, batch_sizes: Sequence[int], frames: int) -> None:
-        """Capture the decode-loop graph (greedy or beam) for every streaming width up front.
+        """Load the decode kernel, or capture the loop graph, for every streaming width.
 
         A stream's chunk is always ``frames`` encoder frames, so the loop graph's
         key is just the cohort width, and it walks ``1..max_batch_size`` as streams
         come and go -- each new width a capture on a live tick otherwise.  Measured
-        on Nemotron streaming: a 52.7 ms tick against a 17.9 ms p50 when one landed
-        mid-run.  All rows are passed with length zero, so each warm-up call is one
-        inert replay after its capture.
+        on Nemotron streaming, while its loop decoded every cohort: a 52.7 ms tick
+        against a 17.9 ms p50 when one landed mid-run.  All rows are passed with
+        length zero, so each warm-up call decodes nothing.
 
-        Beam search warms through :meth:`_beam_frames`, the path a tick takes: a
-        chunk the fused kernel serves needs no graph, so that only loads the
-        kernel, and a graph is captured only where the frame loop would run.
+        Both searches warm the path a tick takes: a chunk the fused kernel serves
+        needs no graph, so that only lays out its weights and loads it, and a graph
+        is captured only where the loop would run.
         """
-        greedy = self._greedy_loop_graphs()
+        greedy = self._beam <= 1 and (
+            self._fused_enabled or self._lstm_enabled or self._loop_graphs_enabled
+        )
         beam = self._beam > 1 and (self._fused_enabled or self._beam_graphs_enabled)
-        if greedy is None and not beam:
+        if not (greedy or beam):
             return
         joiner, _decoder = self._surface()
         weight = first_compute_parameter(joiner)
@@ -1138,10 +1188,16 @@ class TransducerDecodeStrategy(DecodeStrategy):
         for b in sorted(widths):
             enc = torch.zeros(b, int(frames), width, dtype=weight.dtype, device=weight.device)
             lengths = torch.zeros(b, dtype=torch.long, device=weight.device)
-            if greedy is not None:
+            if greedy:
                 enc_proj = joiner.encoder_proj(enc)  # type: ignore[operator]
                 state, dec_proj = self._init_state(b, weight.device)
-                greedy.run(enc_proj, lengths, state, dec_proj, max_steps=_TERMINATION_CHECK_STRIDE)
+                if self._kernel_launch(enc_proj, lengths, state, dec_proj, False) is None:
+                    graphs = self._greedy_loop_graphs()
+                    if graphs is None:
+                        return
+                    graphs.run(
+                        enc_proj, lengths, state, dec_proj, max_steps=_TERMINATION_CHECK_STRIDE
+                    )
             if beam:
                 st = init_beam_state(self._model.decoder, b, self._beam, weight.device)
                 self._beam_frames(enc, lengths, st.context, st.scores, b)

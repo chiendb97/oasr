@@ -298,6 +298,17 @@ class TestRegisteredFamilies:
         opts = build_options(_REGISTRY[family].options_cls, cfg)
         assert getattr(opts, attr) == value
 
+    @pytest.mark.parametrize("key", ["max_sym_per_frame", "transducer_max_sym_per_frame"])
+    @pytest.mark.parametrize("cap", [0, 2**31])
+    def test_a_symbol_cap_the_kernels_cannot_hold_is_refused(self, key, cap):
+        """Theirs is an int32: a cap past it wrapped, and a decode dropped tokens."""
+        from oasr.engine.config import EngineConfig
+        from oasr.engine.decode.base import _REGISTRY
+
+        knob = {key: cap} if key.startswith("transducer") else {"decode_options": {key: cap}}
+        with pytest.raises(ValueError, match="max_sym_per_frame"):
+            build_options(_REGISTRY["transducer"].options_cls, EngineConfig(ckpt_dir="x", **knob))
+
     @pytest.mark.parametrize(
         "key,raw,want",
         [

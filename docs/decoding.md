@@ -116,11 +116,11 @@ device→host copy at the end. The predictor declares itself through
 `TransducerPredictor.stateless_tensors()` (a label-window embedding + grouped
 conv, as icefall's stateless decoder) and the joiner through
 `Joiner.additive_tensors()` (`output(act(enc_proj + dec_proj))`, tanh or ReLU);
-either returning `None` — an LSTM predictor, a non-additive joint — keeps the
-loop above. Half precision only. `lengths` are clamped to `[0, T]` on the device,
-as the beam kernel clamps them, and `supports()` asks the kernel whether its
-shared memory (static included) fits the device, so an oversized model takes
-the loop instead of failing its launch.
+either returning `None` — a non-additive joint, say — keeps the loop above (an
+LSTM predictor has a kernel of its own, below). Half precision only. `lengths`
+are clamped to `[0, T]` on the device, as the beam kernel clamps them, and
+`supports()` asks the kernel whether its shared memory (static included) fits the
+device, so an oversized model takes the loop instead of failing its launch.
 
 * `TransducerOptions.fused` (default on). Offline, streaming and
   `decode_offline_async` all take it; a batch whose emissions overflow the
@@ -163,36 +163,69 @@ the loop instead of failing its launch.
 ### An LSTM predictor's greedy decode is one cooperative launch
 
 NeMo's RNN-T (Nemotron) carries recurrent state, so the kernel above does not
-apply; its loop, even replayed from graphs, runs a dozen small kernels a step —
-~53 µs a step and two thirds of a batch-1 request's GPU time. A predictor that
-declares its layers (`TransducerPredictor.recurrent_tensors()`: an embedding and
-a stacked LSTM, gates i, f, g, o, prediction = the top layer's `h`) with an
-additive ReLU joint (`Joiner.additive_tensors()`, declined when the head or the
-decoder projection is quantized) is decoded instead by
+apply; its loop, even replayed from graphs, runs a dozen small kernels a step. A
+predictor that declares its layers (`TransducerPredictor.recurrent_tensors()`: an
+embedding and a stacked LSTM, gates i, f, g, o, prediction = the top layer's `h`)
+with an additive ReLU joint (`Joiner.additive_tensors()`, declined when the head
+or the decoder projection is quantized) is decoded instead by
 `oasr.transducer_lstm_greedy_decode`
-(`include/oasr/transducer/lstm_greedy.cuh`) for a batch of at most 4.
+(`include/oasr/transducer/lstm_greedy.cuh`): up to 64 rows a launch, a wider
+batch in several, offline and streaming.
 
 A step there reads the 16.75 MB vocabulary head, and an emission also the two
-LSTM layers (13.1 MB), far more than one SM — or one cluster — streams quickly,
-so the kernel is one cooperative launch over every SM, its rows in lockstep:
+LSTM layers (13.1 MB), far more than one SM -- or one cluster -- streams quickly.
+So the kernel is one cooperative launch, one CTA an SM, its rows in lockstep:
 each CTA owns a share of the vocabulary, of the hidden units (all four gates of
-each, so the cell update stays local) and of the decoder projection, and the
-CTAs meet at a grid-wide barrier after the joiner (the argmax travels as a
-round-tagged 64-bit `atomicMax`, so it needs no exchange of its own), after each
-LSTM layer and after the projection. Whatever shared memory the buffers leave
-holds the CTA's vocabulary rows for the whole launch — at batch 1 on Nemotron
-~72 of each CTA's ~77, so a step streams ~5 rows from L2 instead of all of them.
+each, so the cell update stays local) and of the decoder projection, and the CTAs
+meet at a grid-wide barrier after each LSTM layer, the projection and the joint.
+The weights are the tensor cores' A operand and the batch its B, so one read of a
+weight serves eight columns and a step costs the weights rather than the rows.
+The columns need not be different rows, either: a row evaluates its next frames
+together, up to eight, and the first of them that is not blank decides. The ones
+before it were blank under that very predictor state, so this is the
+frame-by-frame loop's decision exactly, in ~40 % of its rounds on read speech
+(0.62 a frame against 1.59, Nemotron on LibriSpeech dev-clean).
+
 Every rounding point of the loop is kept (fp32 gates, the cell stored rounded
 while `h = round(o · tanh(c))` uses the unrounded cell, the joiner input rounded
-before its ReLU, logits rounded before the argmax); the dot products accumulate
-in their own order. Each output is one warp's dot product in a fixed order, so a
-row's result does not depend on the grid size or the batch it shares.
+before its ReLU, logits rounded before the argmax). The dot products accumulate
+in an order of their own, but a fixed one, so a row's tokens, frames and carried
+state are the same bits whatever batch it shares, however many frames a round
+takes and whichever of the plans below runs it.
 
-On the LJSpeech-200 manifest (RTX 5090, fp16, a backlog of batches) RTFx goes
-from 596 to 1,264 at batch 1 (p50 11.2 → 5.1 ms), 1.78× at 2, 1.58× at 3 and
-1.45× at 4, and WER stays 2.62 % (69S 9D 11I) at every width. Past 4 rows the
-graph-replayed loop serves. The launch is cooperative, so it waits for whatever
-else occupies the GPU to drain; it is not issued on the side stream.
+**One kernel, a plan per GPU.** What differs between GPUs is how many 16-output
+blocks of the weights a CTA owns and how much shared memory it has to stream them
+through, so `lstmGreedyPlan` sizes every launch from those two:
+
+| GPU | CTAs | head blocks a CTA owns | stage ring | resident head blocks |
+|---|---|---|---|---|
+| T4 (sm_75, 64 KB) | 40 | 21 | 46 KB | 0 |
+| A10G (sm_86, 100 KB) | 80 | 11 | 81 KB | 0 |
+| L4 (sm_89, 100 KB) | 58 | 15 | 81 KB | 0 |
+| A100 (sm_80, 164 KB) | 108 | 8 | 89 KB | 3 |
+| H100 (sm_90, 228 KB) | 132 | 7 | 74 KB | 7 (all) |
+| B200 (sm_100, 228 KB) | 148 | 6 | 94 KB | 6 (all) |
+| RTX 5090 (sm_120, 100 KB) | 170 | 5 | 81 KB | 0 |
+
+(Nemotron, 64 rows.) `oasr.functionals.transducer.lstm_greedy_plan(..., sms=, smem=)`
+prints any GPU's plan on any other, and `grid=` / `smem=` on the decode run a
+smaller GPU's plan on a larger one, which is how the tests hold every plan to the
+same bits. A GPU that cannot hold a batch at all takes it in narrower launches.
+
+**Two things are compiled in instead.** Below sm_80 the instruction is the 8-wide one,
+the loads are plain and only fp16 is served; its sums round in other places, so a
+Turing GPU's last bits are its own. And a pass is cut among a CTA's warps by the rate
+of the architecture's tensor cores, which changes no bit. `-DOASR_LSTM_TARGET_SM=<sm>`
+builds another architecture's code for the GPU at hand, and the tests run all of it.
+
+The launch takes every SM, so `decode_offline_async` queues it on the forward's
+own stream, not the side stream, and a streaming engine's pre-warm loads it
+instead of capturing a loop graph per cohort width.
+
+Every utterance starts from the same state, a step of the LSTM on blank. The
+strategy computes it for one row, repeats it, and keeps it until a weight changes:
+at the batch's own width a GEMM picks its kernel by its rows, and the start would
+carry the batch into the transcript.
 
 ## Per-family options
 
