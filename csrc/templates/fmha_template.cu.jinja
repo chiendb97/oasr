@@ -192,6 +192,9 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC({{ func_name }}, {{ func_name }});
  *                     `(S, H, rows, cols)` bias read through its strides, its
  *                     rows and columns local to each segment (a broadcast view
  *                     -- one per-key row for every segment -- reads one row)
+ *                     With `bias_by_row` its first axis is the packed query
+ *                     row instead, `(total_q, H, rows, cols)`: segment `s`
+ *                     reads the plane at `cu_seqlens_q[s]`
  * \param bias_offsets optional (S+1,) int64 element offsets into a packed `bias`
  * \param cu_seqlens_q (S+1,) int32 prefix sums
  * \param cu_seqlens_k (S+1,) int32 prefix sums
@@ -201,7 +204,7 @@ void {{ func_name }}_varlen(TensorView output, TensorView q, TensorView k, Tenso
                             Optional bias, Optional bias_offsets, TensorView cu_seqlens_q,
                             TensorView cu_seqlens_k, int64_t max_seqlen_q,
                             int64_t max_seqlen_k, double softmax_scale, int64_t window_left,
-                            int64_t window_right) {
+                            int64_t window_right, int64_t window_chunk, bool bias_by_row) {
     CHECK_INPUT(q);
     CHECK_DIM(3, q);
     CHECK_DIM(3, k);
@@ -231,6 +234,9 @@ void {{ func_name }}_varlen(TensorView output, TensorView q, TensorView k, Tenso
     TVM_FFI_ICHECK_EQ(H % H_kv, 0) << "num_heads " << H << " must be divisible by "
                                    << "num_kv_heads " << H_kv;
     TVM_FFI_ICHECK_GT(max_seqlen_q, 0) << "max_seqlen_q must be positive";
+    TVM_FFI_ICHECK_GE(window_chunk, 1) << "a window chunk is at least one query row";
+    TVM_FFI_ICHECK(!bias_by_row || (bias.has_value() && !bias_offsets.has_value()))
+        << "bias_by_row describes a strided bias, without bias_offsets";
 
     cudaStream_t stream = oasr::get_stream(q.device());
 
@@ -267,7 +273,8 @@ void {{ func_name }}_varlen(TensorView output, TensorView q, TensorView k, Tenso
         // of `(segment, head)` with the segment's local query row and key
         // column, exactly as a dense call indexes `(batch, head)`.
         TensorView const b = bias.value();
-        checkDenseBias(b, kElementType, kElementName, S, H, q);
+        checkDenseBias(b, kElementType, kElementName, bias_by_row ? int(q.size(0)) : S, H, q);
+        args.bias_by_row = bias_by_row;
         args.ptr_bias = static_cast<Element const*>(b.data_ptr());
         args.shape_bias = {int(b.size(2)), int(b.size(3)), int(b.size(1)), int(b.size(0))};
         args.stride_bias = {b.stride(2), cute::_1{}, b.stride(1), b.stride(0)};
@@ -282,6 +289,7 @@ void {{ func_name }}_varlen(TensorView output, TensorView q, TensorView k, Tenso
     args.softmax_scale = float(softmax_scale);
     args.window_size_left = int(window_left);
     args.window_size_right = int(window_right);
+    args.window_chunk = int(window_chunk);
 
     auto params = to_underlying_arguments(args);
     cudaError_t status =

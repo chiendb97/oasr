@@ -19,10 +19,13 @@ from torch import nn
 from oasr.cache.state import StreamStateSpec
 from oasr.layers import Conv2d, Conv2dActivation, Linear
 
+from ..conformer.packing import EDGE_LEFT, EDGE_RIGHT
 from .config import NemotronEncoderConfig
 
 if TYPE_CHECKING:
     from oasr.cache.state import SlotTensor
+
+    from ..conformer.packing import PackedLayout
 
 #: Prefix the per-stage streaming caches are declared and read back under.
 SUBSAMPLE_STATE = "subsample"
@@ -125,6 +128,52 @@ class NemotronSubsampling(nn.Module):
         x = _mask_time(x, lengths)
         b, t, f, c = x.shape
         return self.linear(x.reshape(b, t, f * c)), lengths
+
+    # ------------------------------------------------------------------
+    # Sequence packing
+    # ------------------------------------------------------------------
+
+    @property
+    def packable(self) -> bool:
+        """Whether :meth:`forward_packed` serves this geometry: the released kernel 3, stride 2."""
+        return (self._pad.kernel, self._pad.stride) == (EDGE_LEFT + 1, EDGE_RIGHT + 1)
+
+    @property
+    def conv_specs(self) -> Tuple[Tuple[int, int], ...]:
+        """``(kernel, stride)`` per stage as a valid convolution: the kernel less its padding.
+
+        ``out = (n + left + right - kernel) // stride + 1``, which
+        :mod:`~oasr.models.conformer.packing` plans a packed row with.
+        """
+        spec = (self._pad.kernel - sum(self._pad.time), self._pad.stride)
+        return (spec,) * (len(self.layers) + 1)
+
+    def output_frames(self, frames: int) -> int:
+        """Encoder frames of ``frames`` valid input frames (:meth:`forward`'s lengths)."""
+        for kernel, stride in self.conv_specs:
+            frames = (frames - kernel) // stride + 1
+        return frames
+
+    def forward_packed(self, x: torch.Tensor, layout: "PackedLayout") -> torch.Tensor:
+        """One packed input row ``(1, F, n_mels)`` → its tokens' embeddings ``(1, N, hidden)``.
+
+        A stage pads each utterance, and a segment of a packed row has its
+        neighbours there instead.  They are a spare output slot away
+        (``layout.gap``), so the rows a segment's edge taps read -- two before it
+        and one past it, at every stage -- are nobody's, and zeroing them
+        (``layout.stem_edges``) gives each segment the padding :meth:`forward`
+        gives a row of its own.
+        """
+        assert layout.stem_edges is not None
+        time = (self._pad.time[0], 0)  # the row ends in a spare slot: it needs no right pad
+        x = self._pad.apply(x.unsqueeze(-1), time)  # a copy, this call's own
+        x[:, time[0] :].index_fill_(1, layout.stem_edges[0], 0.0)
+        x = self.conv_in(x)
+        for stage, edges in zip(self.layers, layout.stem_edges[1:]):
+            x.index_fill_(1, edges, 0.0)
+            x = stage(x, (time, self._pad.freq))
+        out: torch.Tensor = self.linear(x.reshape(1, x.size(1), -1))
+        return out.index_select(1, layout.stem_index)
 
     # ------------------------------------------------------------------
     # Streaming

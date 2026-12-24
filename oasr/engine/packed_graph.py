@@ -58,7 +58,8 @@ capacity covers -- runs the exact packed forward, counted ``fallback_oversized``
 
 What a replay returns
 ---------------------
-The graph writes every token's log-probs into a static ``(1, N_cap, V)`` buffer.
+The graph writes every token's log-probs into a static ``(1, N_cap, V)`` buffer
+(or, ``encoder_only``, its hidden state, for a family that decodes from those).
 The batch's own are scattered from it into a fresh ``(B, T_out, V)`` tensor,
 zero past each row's length, and the lengths are copied out of the static
 layout: the decoder reads both on a side stream after the next forward has
@@ -89,7 +90,18 @@ import math
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 import torch
 import tvm_ffi
@@ -135,7 +147,7 @@ class _Captured:
     graph: "torch.cuda.CUDAGraph"
     row: torch.Tensor  # (1, input_frames, F)
     layout_words: torch.Tensor  # the layout's int64 words (``PackedCapacity.layout_words``)
-    out: torch.Tensor  # (1, N_cap, V)
+    out: torch.Tensor  # (1, N_cap, V), or (1, N_cap, D) of an encoder-only cache
     #: What this capture added to the pool, as measured; returned on eviction.
     nbytes: int = 0
     #: ``(buffer, generation)`` of each view, for the byte accounting.
@@ -168,6 +180,10 @@ class PackedOfflineGraphs:
     pool : tuple of int, optional
         Graph memory-pool handle, shared across buckets; never with another
         capture family.
+    encoder_only : bool
+        Capture :meth:`~oasr.models.base.BaseAsrModel.encode_packed_row` -- the
+        hidden states, for a decode family that consumes those -- rather than the
+        encoder and the head.
     """
 
     def __init__(
@@ -185,11 +201,13 @@ class PackedOfflineGraphs:
         max_capture_failures: int = 1,
         eager_reserve_factor: float = ACTIVATION_SAFETY,
         pool: Optional[Tuple[int, int]] = None,
+        encoder_only: bool = False,
     ) -> None:
         if capture_mode not in CAPTURE_MODES:
             raise ValueError(f"capture_mode must be one of {CAPTURE_MODES}, got {capture_mode!r}")
         self._model = model
         self._encoder = model.encoder
+        self._encoder_only = bool(encoder_only)
         self._device = device
         self._buckets = token_buckets(max_tokens)
         self._max_rows = max(1, int(max_rows))
@@ -393,6 +411,7 @@ class PackedOfflineGraphs:
         features: torch.Tensor,
         lengths: torch.Tensor,
         host_lengths: Optional[Sequence[int]] = None,
+        conditioning: Optional[Mapping[str, torch.Tensor]] = None,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         """The packed forward of a padded ``(B, T_in, F)`` batch, at its bucket's capacity.
 
@@ -405,6 +424,10 @@ class PackedOfflineGraphs:
 
         ``host_lengths`` are ``lengths`` on the host; without them they are
         read back, which waits for the work queued before.
+
+        ``conditioning`` (per batch row) runs the capacity eagerly, as the padded
+        cache runs a conditioned batch: a graph replays the values it was captured
+        with.
         """
         if not self._enabled:
             return None
@@ -421,17 +444,33 @@ class PackedOfflineGraphs:
         self._padded_tokens += bucket
         flat = features.reshape(batch * width, features.size(2))
 
-        state = self._serve(bucket, cap, extent, flat)
+        state = None if conditioning else self._serve(bucket, cap, extent, flat)
         if state is None:
             layout = self._encoder.packed_layout(extent, self._device, cap)
-            row = flat.index_select(0, layout.input_index).unsqueeze(0)
-            out = self._model.forward_packed_row(row, layout)
+            row = layout.pack(features)
+            out = self._forward(row, layout, conditioning=conditioning)
         else:
             layout = self._fill(state.row, state.layout_words, cap, extent, flat)
             state.graph.replay()
             self.hits += 1
             out = state.out
-        return self._unpack(out, layout, batch)
+        return layout.unpack(out), layout.out_lengths.clone()
+
+    def _forward(
+        self,
+        row: torch.Tensor,
+        layout: Any,
+        out: Optional[torch.Tensor] = None,
+        conditioning: Optional[Mapping[str, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        """The packed forward this cache serves; ``out`` is where a head may write it."""
+        if self._encoder_only:
+            extra = {k: layout.per_token(v) for k, v in (conditioning or {}).items()}
+            hidden: torch.Tensor = self._model.encode_packed_row(row, layout, **extra)
+            return hidden
+        if conditioning:
+            raise ValueError("a packed forward with its head takes no encoder conditioning")
+        return self._model.forward_packed_row(row, layout, out=out)
 
     def _serve(self, bucket: int, cap: Any, extent: Any, flat: torch.Tensor) -> Optional[_Captured]:
         """The capture that serves ``bucket``, taking it if it may; ``None`` to run eagerly."""
@@ -521,15 +560,6 @@ class PackedOfflineGraphs:
             torch.index_select(flat, 0, layout.input_index, out=row[0])
         return layout
 
-    @staticmethod
-    def _unpack(out: torch.Tensor, layout: Any, batch: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        """The batch's tokens of ``out`` ``(1, N_cap, V)`` at their padded positions."""
-        vocab = int(out.size(-1))
-        log_probs = out.new_zeros((batch * layout.out_width, vocab))
-        if layout.valid_tokens:
-            log_probs.index_copy_(0, layout.unpack_index, out[0, : layout.valid_tokens])
-        return log_probs.view(batch, layout.out_width, vocab), layout.out_lengths.clone()
-
     # ------------------------------------------------------------------
     # Capture
     # ------------------------------------------------------------------
@@ -553,7 +583,7 @@ class PackedOfflineGraphs:
         layout = self._encoder.packed_layout(self._empty_extent(), self._device, cap, into=words)
         row = torch.zeros(1, cap.input_frames, feat_dim, dtype=dtype, device=self._device)
         try:
-            self._model.forward_packed_row(row, layout)
+            self._forward(row, layout)
         except Exception as exc:
             # It does not even run eagerly: not a capture verdict, so leave the
             # cache on and let the eager path raise where the caller sees it.
@@ -568,7 +598,7 @@ class PackedOfflineGraphs:
             pool = torch.cuda.graph_pool_handle()
             ctx = torch.cuda.graph(graph, pool=pool)  # type: ignore[arg-type]
             with capture_guard(), tvm_ffi.use_torch_stream(ctx):
-                self._model.forward_packed_row(row, layout)
+                self._forward(row, layout)
             torch.cuda.synchronize(self._device)
         except Exception as exc:
             ok = False
@@ -697,7 +727,7 @@ class PackedOfflineGraphs:
         graph = torch.cuda.CUDAGraph()
         ctx = torch.cuda.graph(graph, pool=self._pool)  # type: ignore[arg-type]
         with capture_guard(), tvm_ffi.use_torch_stream(ctx):
-            got = self._model.forward_packed_row(row, layout, out=out)
+            got = self._forward(row, layout, out=out)
             if got.shape != out.shape or got.dtype != out.dtype:
                 raise RuntimeError(
                     f"packed forward returned {tuple(got.shape)} {got.dtype} under capture, "
@@ -756,7 +786,7 @@ class PackedOfflineGraphs:
         torch.cuda.synchronize(self._device)
         torch.cuda.empty_cache()
         before = int(torch.cuda.memory_reserved(self._device))
-        out = self._model.forward_packed_row(row, layout)
+        out = self._forward(row, layout)
         torch.cuda.synchronize(self._device)
         need = max(0, int(torch.cuda.memory_reserved(self._device)) - before)
         return need, (tuple(out.shape), out.dtype)

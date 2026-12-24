@@ -166,8 +166,8 @@ policy (`"window"`, `"bucket"`, `"sjf"`):
   A configured `max_offline_pad_ratio` tighter than it is kept. `None` turns
   it off.
 - **Neither guard applies under sequence packing.** When the packed forward
-  serves the decode family (`enable_sequence_packing`, a family that reads
-  log-probs), no layer computes a padded frame, so the engine switches the
+  serves the engine (`enable_sequence_packing`, a family that reads log-probs or
+  decodes the hidden states in one shot, an encoder that packs), no layer computes a padded frame, so the engine switches the
   scheduler to padding-free selection (`Scheduler.set_offline_padding_free`):
   the policy sees `max_offline_pad_ratio = 0` and no backlog guard, and a batch
   is as wide as `max_batch_size`, the partitioner's `max_packed_frames` and the

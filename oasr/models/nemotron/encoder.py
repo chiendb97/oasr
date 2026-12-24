@@ -51,6 +51,7 @@ from typing import (
     Mapping,
     NamedTuple,
     Optional,
+    Sequence,
     Tuple,
     Union,
     cast,
@@ -61,6 +62,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from oasr.cache.state import StreamStateSpec
+from oasr.functionals.attention import fmha_varlen
 from oasr.layers import (
     Attention,
     AttentionWindow,
@@ -77,6 +79,14 @@ from oasr.layers.matmul import bmm
 from oasr.layers.norm import LayerNormActivation
 
 from ..base import BaseEncoder
+from ..conformer.packing import (
+    PackedCapacity,
+    PackedExtent,
+    PackedLayout,
+    layout_from_extent,
+    packed_capacity,
+    packed_extent,
+)
 from .config import NemotronEncoderConfig
 from .subsampling import NemotronSubsampling
 
@@ -91,6 +101,7 @@ __all__ = [
     "BlockPlan",
     "NemotronEncoder",
     "NemotronEncoderLayer",
+    "PackedPlan",
     "WindowPlan",
     "blocked_window_mask",
     "chunked_limited_mask",
@@ -120,6 +131,12 @@ MASK_FLOOR = -1.0e4
 #: about twice the ~60 its queries can see on the released window.  From 60 s up,
 #: 64 measured 0.3-2% faster than 128 and 4-8% faster than 256 (RTX 5090, fp16).
 OFFLINE_BLOCK_FRAMES = 64
+
+
+#: Output slots between two utterances of a packed row, ahead of the first and
+#: after the last.  At its last stage an utterance's zeroed rows -- one past its
+#: end, and the two before the next -- take one slot more than its outputs do.
+PACKED_GAP = 1
 
 
 def _round_up(n: int) -> int:
@@ -175,7 +192,14 @@ class WindowPlan(NamedTuple):
     kv_starts: Optional[torch.Tensor] = None
 
 
-AttentionPlan = Union[WindowPlan, BlockPlan]
+class PackedPlan(NamedTuple):
+    """What the layers share over a sequence-packed row: the window, and whose row is whose."""
+
+    window: AttentionWindow
+    layout: PackedLayout
+
+
+AttentionPlan = Union[WindowPlan, BlockPlan, PackedPlan]
 
 
 class _PositionRows(NamedTuple):
@@ -406,6 +430,19 @@ class NemotronConvolutionModule(nn.Module):
         # an ``F.pad`` copy of the whole activation; a tap in it reads zero.
         return self._tail(x, padding=(self.lorder, 0))
 
+    def forward_packed(self, x: torch.Tensor, layout: PackedLayout) -> torch.Tensor:
+        """:meth:`forward` over a packed row ``(1, N, C)``, zero before each segment's start."""
+        x = self.glu(self.pointwise_conv1(x))
+        x = self.depthwise_conv.forward_varlen(
+            x[0],
+            layout.cu_seqlens,
+            layout.max_seg_len,
+            padding=(self.lorder, 0),
+            seq_ids=layout.seq_ids,
+        )
+        out: torch.Tensor = self.pointwise_conv2(self.norm(x.unsqueeze(0)))
+        return out
+
     def forward_chunk(
         self, x: torch.Tensor, cache: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -472,7 +509,10 @@ class NemotronEncoderLayer(nn.Module):
         attn = self.self_attn(x, plan)
         x, residual = self.norm_conv.forward_add_residual(attn, residual)
 
-        conv = self.conv(x, plan.silent if isinstance(plan, BlockPlan) else None)
+        if isinstance(plan, PackedPlan):
+            conv = self.conv.forward_packed(x, plan.layout)
+        else:
+            conv = self.conv(x, plan.silent if isinstance(plan, BlockPlan) else None)
         x, residual = self.norm_feed_forward2.forward_add_residual(conv, residual)
 
         ff2 = self.feed_forward2(x)
@@ -545,6 +585,8 @@ class NemotronRelPositionAttention(nn.Module):
         """``x (B, T, C)`` → ``(B, T, C)``; the encoder builds ``plan`` once per forward."""
         if isinstance(plan, WindowPlan):
             return self._windowed(x, plan)
+        if isinstance(plan, PackedPlan):
+            return self._packed(x, plan)
         blocks, pos_emb, attn_mask, silent = plan
         q = self._blocks(self.q_proj(x), blocks, 0)
         k = self._blocks(self.k_proj(x), blocks, blocks.left)
@@ -598,6 +640,48 @@ class NemotronRelPositionAttention(nn.Module):
             out=out.transpose(1, 2),
         )
         projected: torch.Tensor = self.o_proj(out.view(b, t, -1))
+        return projected
+
+    def _packed(self, x: torch.Tensor, plan: PackedPlan) -> torch.Tensor:
+        """:meth:`_windowed` over a packed row ``(1, N, C)``, each segment on its own keys.
+
+        A row's position scores depend on its distance to a key and on nothing of
+        its segment, so they are computed once per packed row and the relative
+        shift is the same view, started at a segment's first row: plane ``r`` is
+        the one a segment starting at row ``r`` reads (``bias_by_row``).  The
+        buffer holds ``max_seg_len`` rows past the last, so that every plane of the
+        view is inside it.
+        """
+        layout, window = plan.layout, plan.window
+        n, longest = x.size(1), layout.max_seg_len
+        h, d = self.num_heads, self.head_dim
+        rows = self._position_rows(window)
+        q = self.q_proj(x, bias=rows.query_bias).view(n, h, d)
+        k, v = self.k_proj(x).view(n, h, d), self.v_proj(x).view(n, h, d)
+        p = rows.rel_k.size(1)
+        height, width = n + longest, p + 1
+        padded = q.new_empty((h, height, width))
+        scores = bmm(q.transpose(0, 1), rows.rel_k)
+        torch.add(scores, rows.key_bias[:, 0], out=padded[:, :n, :p])
+        bias = padded.as_strided(
+            (n, h, longest, longest), (width, height * width, width - 1, 1), rows.reach
+        )
+        out = fmha_varlen(
+            q,
+            k,
+            v,
+            softmax_scale=self.scaling,
+            cu_seqlens_q=layout.cu_seqlens,
+            cu_seqlens_k=layout.cu_seqlens,
+            max_seqlen_q=longest,
+            max_seqlen_k=longest,
+            attn_bias=bias,
+            bias_by_row=True,
+            window_left=window.left,
+            window_right=window.right,
+            window_chunk=window.chunk,
+        )
+        projected: torch.Tensor = self.o_proj(out.view(1, n, h * d))
         return projected
 
     def _window_bias(self, q: torch.Tensor, rows: _PositionRows, cached: int) -> torch.Tensor:
@@ -727,6 +811,7 @@ class NemotronRelPositionAttention(nn.Module):
         """
         if isinstance(plan, WindowPlan):
             return self._windowed(x, plan, cache)
+        assert isinstance(plan, BlockPlan), "a streaming chunk is not packed"
         blocks, pos_emb, attn_mask, _ = plan
         cache_t1, key_len = blocks.left, blocks.keys
         q = self.attn.split_heads(self.q_proj(x))
@@ -905,6 +990,96 @@ class NemotronEncoder(BaseEncoder):
             hidden = layer(hidden, plan)
         frames = torch.arange(hidden.size(1), device=hidden.device)
         return hidden, (frames.unsqueeze(0) < out_lengths.unsqueeze(1)).unsqueeze(1)
+
+    # ------------------------------------------------------------------
+    # Sequence packing
+    # ------------------------------------------------------------------
+
+    @property
+    def supports_packing(self) -> bool:  # type: ignore[override]
+        """Whether this encoder, on its device and in its dtype, runs a packed row.
+
+        It needs the attention kernel's per-row window: without one the packed
+        forward would score every pair of a segment's frames in the reference
+        lane, where the padded forward has its query blocks.
+        """
+        weight = cast(NemotronEncoderLayer, self.layers[0]).norm_out.weight
+        return (
+            self.subsampling.packable
+            and self.config.num_key_value_heads == self.config.num_attention_heads
+            and self._attention_window(weight) is not None
+        )
+
+    def packed_extent(self, lengths: Sequence[int], input_width: int) -> PackedExtent:
+        """The packed shape of rows of ``lengths`` input frames, on the host."""
+        stem = self.subsampling
+        return packed_extent(
+            lengths,
+            input_width,
+            self.subsampling_rate,
+            stem.output_frames,
+            stem.conv_specs,
+            gap=PACKED_GAP,
+        )
+
+    def packed_capacity(self, tokens: int, rows: int, seg_len: int) -> PackedCapacity:
+        """Fixed extents for ``tokens`` packed tokens from at most ``rows`` batch rows."""
+        stem = self.subsampling
+        return packed_capacity(
+            tokens,
+            rows,
+            seg_len,
+            self.subsampling_rate,
+            stem.output_frames,
+            gap=PACKED_GAP,
+            edge_levels=len(stem.conv_specs),
+        )
+
+    def packed_layout(
+        self,
+        extent: PackedExtent,
+        device: torch.device,
+        capacity: Optional[PackedCapacity] = None,
+        into: Optional[torch.Tensor] = None,
+    ) -> PackedLayout:
+        """Lay ``extent`` out, at its own extents or at ``capacity``."""
+        return layout_from_extent(extent, device, capacity, into)
+
+    def forward_packed_row(self, x: torch.Tensor, layout: PackedLayout) -> torch.Tensor:
+        """The encoder over one packed input row: ``(1, F, n_mels) -> (1, N, C)``.
+
+        Each segment computes what :meth:`forward` computes for a row of its own,
+        and reads no other's frames.  The extents are the layout's host integers,
+        so at a fixed capacity this is what a CUDA graph captures.
+        """
+        hidden = self.subsampling.forward_packed(x, layout)
+        if self.input_scale != 1.0:
+            hidden = hidden * self.input_scale
+        left, right = self.attention_context()
+        chunk = right + 1
+        if left < 0:
+            raise NotImplementedError("a packed row needs a bounded attention window")
+        plan = PackedPlan(AttentionWindow(left // chunk * chunk, 0, chunk), layout)
+        for layer in self.layers:
+            hidden = layer(hidden, plan)
+        return hidden
+
+    def forward_packed(
+        self,
+        xs: torch.Tensor,
+        xs_lens: torch.Tensor,
+        host_lens: Optional[Sequence[int]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """:meth:`forward` as one packed row, at the batch's own extents.
+
+        ``host_lens`` are ``xs_lens`` on the host; without them they are read back.
+        """
+        if host_lens is None:
+            host_lens = [int(t) for t in xs_lens.tolist()]
+        layout = self.packed_layout(self.packed_extent(host_lens, xs.size(1)), xs.device)
+        hidden = layout.unpack(self.forward_packed_row(layout.pack(xs), layout))
+        frames = torch.arange(layout.out_width, device=xs.device)
+        return hidden, (frames.unsqueeze(0) < layout.out_lengths.unsqueeze(1)).unsqueeze(1)
 
     def _attention_window(
         self, hidden: torch.Tensor, cache_t1: Optional[int] = None

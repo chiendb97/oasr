@@ -1017,13 +1017,12 @@ class ConformerEncoder(BaseEncoder):
         if host_lens is None:
             host_lens = [int(t) for t in xs_lens.tolist()]
         layout = self.packed_layout(self.packed_extent(host_lens, T_in), xs.device)
-        hidden = xs.new_zeros(B * layout.out_width, self._output_size)
         if layout.num_tokens:
-            x = xs.reshape(B * T_in, -1).index_select(0, layout.input_index).unsqueeze(0)
-            x = self.forward_packed_row(x, layout)
-            hidden.index_copy_(0, layout.unpack_index, x[0])
+            hidden = layout.unpack(self.forward_packed_row(layout.pack(xs), layout))
+        else:
+            hidden = xs.new_zeros(B, layout.out_width, self._output_size)
         masks = make_pad_mask(layout.out_lengths, layout.out_width).unsqueeze(1)
-        return hidden.view(B, layout.out_width, self._output_size), masks
+        return hidden, masks
 
     def packed_extent(self, lengths: Sequence[int], input_width: int) -> PackedExtent:
         """The packed shape of rows of ``lengths`` input frames, on the host."""

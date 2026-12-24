@@ -229,6 +229,8 @@ def _sdpa_varlen_reference(
     causal: bool = False,
     window_left: int = -1,
     window_right: int = -1,
+    window_chunk: int = 1,
+    bias_by_row: bool = False,
 ) -> torch.Tensor:
     """Varlen (sequence-packed) attention reference via per-segment SDPA.
 
@@ -238,7 +240,8 @@ def _sdpa_varlen_reference(
     packed block-diagonal bias -- a flat buffer whose segment ``s`` block is
     ``(H, T_q_s, T_k_s)`` row-major at ``bias_offsets[s]`` -- or, without
     ``bias_offsets``, a per-segment ``(S, H, rows, cols)`` one indexed by each
-    segment's local rows and columns (already pre-scaled, SDPA semantics).
+    segment's local rows and columns (already pre-scaled, SDPA semantics); with
+    ``bias_by_row`` its first axis is the packed query row a segment starts at.
     Writes into ``out`` ``(total_q, H, D)`` and returns it.
     """
     H = q.size(1)
@@ -266,7 +269,8 @@ def _sdpa_varlen_reference(
             if bias_s.data_ptr() % 16 != 0:
                 bias_s = bias_s.clone()
         elif attn_bias is not None:
-            bias_s = attn_bias[s : s + 1, :, : qb - qa, : kb - ka]
+            plane = qa if bias_by_row else s
+            bias_s = attn_bias[plane : plane + 1, :, : qb - qa, : kb - ka]
         else:
             bias_s = None
         out_s = _sdpa_reference(
@@ -280,6 +284,7 @@ def _sdpa_varlen_reference(
             None,
             window_left,
             window_right,
+            window_chunk,
         )
         out[qa:qb] = out_s.squeeze(0).transpose(0, 1)
     return out
@@ -1065,6 +1070,7 @@ def _validate_varlen_inputs(
     out,
     max_seqlen_q: int = 0,
     max_seqlen_k: int = 0,
+    bias_by_row: bool = False,
 ) -> None:
     if q.dim() != 3 or k.dim() != 3 or v.dim() != 3:
         raise ValueError(
@@ -1085,9 +1091,12 @@ def _validate_varlen_inputs(
         raise ValueError("cu_seqlens_q and cu_seqlens_k must have equal length")
     if bias_offsets is not None and attn_bias is None:
         raise ValueError("bias_offsets locates a packed attn_bias; there is none")
+    if bias_by_row and (attn_bias is None or bias_offsets is not None):
+        raise ValueError("bias_by_row describes a strided attn_bias, without bias_offsets")
     if attn_bias is not None and bias_offsets is None:
-        # Per segment, read through its strides: (S, H, >= T_q_s, >= T_k_s).
-        S = cu_seqlens_q.numel() - 1
+        # Per segment, read through its strides: (S, H, >= T_q_s, >= T_k_s); or per
+        # packed query row, of which each segment reads its first row's plane.
+        S = q.size(0) if bias_by_row else cu_seqlens_q.numel() - 1
         if (
             attn_bias.dim() != 4
             or attn_bias.size(0) != S
@@ -1096,7 +1105,8 @@ def _validate_varlen_inputs(
             or attn_bias.size(3) < max_seqlen_k
         ):
             raise ValueError(
-                "attn_bias without bias_offsets is a per-segment bias, (S, H, >= max_seqlen_q, "
+                "attn_bias without bias_offsets is a per-segment bias (per packed query row "
+                "with bias_by_row), (S, H, >= max_seqlen_q, "
                 f">= max_seqlen_k) = ({S}, {H}, >={max_seqlen_q}, >={max_seqlen_k}); got "
                 f"{tuple(attn_bias.shape)}"
             )
@@ -1129,6 +1139,8 @@ def fmha_varlen(
     causal: bool = False,
     window_left: int = -1,
     window_right: int = -1,
+    window_chunk: int = 1,
+    bias_by_row: bool = False,
     out: Optional[torch.Tensor] = None,
     validate: bool = True,
     backend: Optional[str] = None,
@@ -1173,6 +1185,15 @@ def fmha_varlen(
     window_left, window_right : int
         Sliding window within each segment; ``-1`` is unbounded on that side.
         ``cxx`` only, same reasoning.
+    window_chunk : int
+        Query rows that share a window, as in :func:`fmha`; chunks are counted
+        from each segment's first row.
+    bias_by_row : bool
+        The strided bias has a plane per packed query *row*, ``(total_q, H, >=
+        max_seqlen_q, >= max_seqlen_k)``, and segment ``s`` reads the one at
+        ``cu_seqlens_q[s]``.  For a bias that is a view of scores computed once
+        per packed row -- Nemotron's relative shift -- whose planes start where
+        their segment does.  Same lanes as the per-segment form.
     out : Tensor, optional
         Pre-allocated ``(total_q, H, D)`` output.
     backend : str, optional
@@ -1197,7 +1218,10 @@ def fmha_varlen(
             out,
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
+            bias_by_row=bias_by_row,
         )
+        if window_chunk < 1:
+            raise ValueError(f"window_chunk must be at least 1, got {window_chunk}")
         if attn_bias is not None and attn_bias.dtype != q.dtype:
             attn_bias = attn_bias.to(q.dtype)
         if cu_seqlens_q.dtype != torch.int32:
@@ -1235,7 +1259,9 @@ def fmha_varlen(
         # packed bias past int32, and under `auto` a caller asking for one
         # should be routed to a lane that can serve it rather than told no.
         # A named backend skips this -- naming one means requiring it.
-        backend = select_backend()
+        # No fused lane takes another dtype (fp32, the parity oracles' and the
+        # CPU's): the reference serves it, masked or not.
+        backend = select_backend() if fused_dtype else "sdpa"
         if (causal or windowed or wide_bias or segment_bias) and backend != "cxx" and fused_dtype:
             # `fmha_backend_for` is the dense arbiter and would answer "cute"
             # here: the CuTeDSL kernel *does* do causal -- just not in its
@@ -1285,6 +1311,8 @@ def fmha_varlen(
             causal=causal,
             window_left=window_left,
             window_right=window_right,
+            window_chunk=window_chunk,
+            bias_by_row=bias_by_row,
         )
 
     if (causal or windowed) and backend != "sdpa":
@@ -1343,6 +1371,8 @@ def fmha_varlen(
         causal=causal,
         window_left=window_left,
         window_right=window_right,
+        window_chunk=window_chunk,
+        bias_by_row=bias_by_row,
     )
 
 
@@ -2325,6 +2355,8 @@ def _call_cxx_varlen(
     causal: bool = False,
     window_left: int = -1,
     window_right: int = -1,
+    window_chunk: int = 1,
+    bias_by_row: bool = False,
 ) -> torch.Tensor:
     """Invoke the C++ kernel on packed inputs.
 
@@ -2383,6 +2415,8 @@ def _call_cxx_varlen(
         float(softmax_scale),
         int(window_left),
         int(window_right),
+        int(window_chunk),
+        bool(bias_by_row),
     )
     if out_target is not out:
         out_target.copy_(out)

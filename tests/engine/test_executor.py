@@ -2064,8 +2064,9 @@ class TestPackedPipelineShare:
     """
 
     @staticmethod
-    def _executor(load, *, overlap=True, packing=True, consumes="log_probs"):
+    def _executor(load, *, overlap=True, packing=True, consumes="log_probs", packs=False):
         ex = OfflineExecutor.__new__(OfflineExecutor)
+        ex._mr = SimpleNamespace(packs_offline=packs)
         ex._enable_packing = packing
         ex._decode_overlap = overlap
         ex._op = SimpleNamespace(strategy=SimpleNamespace(consumes=consumes))
@@ -2103,6 +2104,21 @@ class TestPackedPipelineShare:
     )
     def test_only_a_packed_forward_takes_a_share(self, packing, consumes):
         assert self._executor(64, packing=packing, consumes=consumes)._pipeline_share() is None
+
+    def test_a_hidden_states_family_packs_where_the_runner_does(self):
+        """Nemotron: the runner knows whether the encoder packs on this GPU."""
+        ex = self._executor(64, consumes="hidden", packs=True)
+        assert ex._pipeline_share() == 22
+        calls = []
+        ex._mr.encode_offline = lambda *a: calls.append(("padded", a)) or (None, None)
+        ex._mr.encode_offline_packed = lambda *a: calls.append(("packed", a)) or (None, None)
+        ex._forward_for("hidden", "x", "n", ({"prompt_ids": 1},), [3])
+        ex._mr.packs_offline = False
+        ex._forward_for("hidden", "x", "n", ({"prompt_ids": 1},), None)
+        assert calls == [
+            ("packed", ("x", "n", [3], {"prompt_ids": 1})),
+            ("padded", ("x", "n", {"prompt_ids": 1})),
+        ]
 
     def test_the_share_reaches_the_scheduler_as_its_limit(self):
         ex, sched = _closed_loop_executor(packing=True, budget=64)

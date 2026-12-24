@@ -1,6 +1,6 @@
 # Copyright 2024 OASR Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Sequence-packing layout for the Conformer encoder.
+"""Sequence-packing layout for the Conformer encoders (WeNet's and Nemotron's).
 
 Packing runs a micro-batch's utterances as one gapless row ``(1, N, D)``: ``N``
 is the sum of their encoder frames and nothing else, so no layer computes a
@@ -13,6 +13,10 @@ three that mix frames keep each utterance -- a *segment* -- to itself:
   frames only, and it lands on the row's output grid at the segment's offset
   over the rate: one gather keeps a segment's outputs and drops the frames
   between them.
+  A stem that *pads* its stages (Nemotron's causal one) reads past a segment's
+  edges, where a row of its own reads zero.  Its segments are laid out ``gap``
+  output slots apart and the layout names the rows of each stage's input to zero
+  first (``stem_edges``): two before a segment and one after it.
 * **Attention** is ``fmha_varlen`` over ``cu_seqlens``, with the rel-pos term
   folded into the keys at each token's position *within its segment*.
 * **The depthwise convolution** is the varlen kernel, a segment's left context
@@ -61,6 +65,11 @@ import torch
 
 _INT32_MAX = 2**31 - 1
 
+#: Rows a stage of a gapped stem reads before a segment and past it: its padding,
+#: for the kernel 3 and stride 2 such a stem's stages have.
+EDGE_LEFT, EDGE_RIGHT = 2, 1
+_EDGE_ROWS = EDGE_LEFT + EDGE_RIGHT
+
 #: The C++ planner, when ``_C`` was built; ``None`` plans in numpy (the reference).
 _NATIVE = None
 if os.environ.get("OASR_PACKING_NATIVE", "1") != "0":
@@ -104,6 +113,12 @@ class PackedExtent:
     num_tokens, max_seg_len, input_frames : int
         The segments' encoder frames together, the longest segment's, and the
         packed input row's frames (each segment's span rounded up to the rate).
+    gap : int
+        Spare output slots before the first segment and after each, for a stem
+        that pads; 0 for one of valid convolutions.
+    conv_specs : tuple of (int, int)
+        The stem's ``(kernel, stride)`` per stage, as valid convolutions: a padded
+        stage's kernel less its padding.  A gapped layout needs them.
     """
 
     lengths: np.ndarray
@@ -115,10 +130,17 @@ class PackedExtent:
     num_tokens: int
     max_seg_len: int
     input_frames: int
+    gap: int = 0
+    conv_specs: Tuple[Tuple[int, int], ...] = ()
 
     @property
     def batch(self) -> int:
         return int(self.lengths.size)
+
+    @property
+    def edge_levels(self) -> int:
+        """Stages whose input has rows to zero."""
+        return len(self.conv_specs) if self.gap else 0
 
     @property
     def num_segs(self) -> int:
@@ -131,15 +153,20 @@ def packed_extent(
     rate: int,
     out_frames: Callable[[int], int],
     conv_specs: Optional[Sequence[Tuple[int, int]]] = None,
+    gap: int = 0,
 ) -> PackedExtent:
     """The packed shape of a batch of ``lengths`` input frames (see :func:`build_packed_layout`).
 
     ``conv_specs`` -- the stem's ``(kernel, stride)`` per valid convolution,
-    which ``out_frames`` applies -- lets the C++ planner compute it.
+    which ``out_frames`` applies -- lets the C++ planner compute it.  ``gap`` is
+    the output slots kept free around each segment (:class:`PackedExtent`).
     """
+    if gap and not conv_specs:
+        raise ValueError("a gapped layout needs its stem's conv_specs")
+    specs = tuple((int(k), int(s)) for k, s in conv_specs) if gap and conv_specs else ()
     if _NATIVE is not None and conv_specs is not None:
         lens, outs, rows, n, tm, frames, width = _NATIVE.packed_extent(
-            [int(t) for t in lengths], int(input_width), int(rate), conv_specs
+            [int(t) for t in lengths], int(input_width), int(rate), conv_specs, int(gap)
         )
         return PackedExtent(
             lengths=lens,
@@ -151,13 +178,15 @@ def packed_extent(
             num_tokens=n,
             max_seg_len=tm,
             input_frames=frames,
+            gap=int(gap),
+            conv_specs=specs,
         )
     lens = np.clip(np.asarray(lengths, dtype=np.int64), 0, input_width)
     batch = int(lens.size)
     outs = np.fromiter(map(out_frames, lens.tolist()), dtype=np.int64, count=batch)
     rows = np.flatnonzero(outs > 0)
     seg_out = outs[rows]
-    span = -(-lens[rows] // rate) * rate
+    span = _segment_spans(lens[rows], seg_out, rate, gap)
     return PackedExtent(
         lengths=lens,
         out_frames=outs,
@@ -167,8 +196,15 @@ def packed_extent(
         out_width=max(int(out_frames(int(input_width))), 0),
         num_tokens=int(seg_out.sum()),
         max_seg_len=int(seg_out.max()) if rows.size else 0,
-        input_frames=int(span.sum()),
+        input_frames=rate * gap + int(span.sum()),
+        gap=int(gap),
+        conv_specs=specs,
     )
+
+
+def _segment_spans(lengths: np.ndarray, outs: np.ndarray, rate: int, gap: int) -> np.ndarray:
+    """Input frames each segment takes in the stem's row, whole output slots of them."""
+    return rate * (outs + gap) if gap else -(-lengths // rate) * rate
 
 
 def segment_input_slack(rate: int, out_frames: Callable[[int], int]) -> int:
@@ -209,6 +245,8 @@ class PackedCapacity:
         The longest segment the attention launch covers, padding included.
     input_frames : int
         Frames of the stem's input row.
+    edge_levels : int
+        Stages of a gapped stem (:attr:`PackedExtent.edge_levels`), else 0.
     """
 
     tokens: int
@@ -216,6 +254,7 @@ class PackedCapacity:
     segments: int
     seg_len: int
     input_frames: int
+    edge_levels: int = 0
 
     def holds(self, extent: PackedExtent) -> bool:
         """Whether ``extent`` lays out at this capacity (:func:`layout_from_extent`)."""
@@ -226,12 +265,15 @@ class PackedCapacity:
             and extent.num_segs + _pad_segments(pad, self.seg_len) <= self.segments
             and extent.max_seg_len <= self.seg_len
             and extent.input_frames <= self.input_frames
+            and extent.edge_levels == self.edge_levels
         )
 
     @property
     def layout_words(self) -> int:
         """int64 words of a layout at this capacity (:func:`layout_from_extent`'s ``into``)."""
-        return _layout_words(self.tokens, self.segments, self.rows, self.input_frames)
+        return _layout_words(
+            self.tokens, self.segments, self.rows, self.input_frames, self.edge_levels
+        )
 
 
 def packed_capacity(
@@ -240,6 +282,8 @@ def packed_capacity(
     seg_len: int,
     rate: int,
     out_frames: Callable[[int], int],
+    gap: int = 0,
+    edge_levels: int = 0,
 ) -> PackedCapacity:
     """The capacity for ``tokens`` packed tokens from at most ``rows`` batch rows.
 
@@ -247,7 +291,8 @@ def packed_capacity(
     and one for the padding, or as many as a row of padding alone needs; the
     attention launch covers ``seg_len`` positions, no more than the tokens; the
     stem's input row holds what the most segments' spans can
-    (:func:`segment_input_slack`).
+    (:func:`segment_input_slack`), or, for a stem that keeps ``gap`` slots around
+    each, exactly that many more.
     """
     tokens, rows = max(1, int(tokens)), max(1, int(rows))
     seg_len = max(1, min(int(seg_len), tokens))
@@ -257,7 +302,12 @@ def packed_capacity(
         rows=rows,
         segments=max(segs, _pad_segments(tokens, seg_len)) + 1,
         seg_len=seg_len,
-        input_frames=rate * tokens + segs * segment_input_slack(rate, out_frames),
+        input_frames=(
+            rate * (tokens + gap * (segs + 1))
+            if gap
+            else rate * tokens + segs * segment_input_slack(rate, out_frames)
+        ),
+        edge_levels=edge_levels if gap else 0,
     )
 
 
@@ -266,11 +316,13 @@ def _pad_segments(pad: int, seg_len: int) -> int:
     return -(-pad // seg_len) if pad > 0 else 0
 
 
-def _layout_words(tokens: int, segments: int, rows: int, input_frames: int) -> int:
-    # ``unpack_index`` (int64), then the int32 arrays: stem index, positions,
+def _layout_words(
+    tokens: int, segments: int, rows: int, input_frames: int, edge_levels: int = 0
+) -> int:
+    # ``unpack_index`` and ``stem_edges`` (int64), then the int32 arrays: stem index, positions,
     # segment ids, cu_seqlens, output lengths, input index.
     n32 = 3 * tokens + segments + 1 + rows + input_frames
-    return tokens + (n32 + 1) // 2
+    return tokens + edge_levels * segments * _EDGE_ROWS + (n32 + 1) // 2
 
 
 @dataclass(frozen=True)
@@ -317,6 +369,13 @@ class PackedLayout:
         padded output each of the batch's tokens goes to.
     out_lengths : Tensor
         ``(B,)`` int32 encoder frames per batch row.
+    token_rows : Tensor
+        ``(N,)`` int64: ``b * out_width + t`` for every token, padding tokens
+        reading 0 -- :attr:`unpack_index` before it is cut to the batch's.
+    stem_edges : Tensor, optional
+        ``(stages, segments * 3)`` int64, a gapped stem's: the rows of each
+        stage's input that a segment reads outside itself, to be zeroed.  An empty
+        slot names row 0, which is in the leading gap.
     """
 
     batch: int
@@ -333,6 +392,25 @@ class PackedLayout:
     stem_index: torch.Tensor
     unpack_index: torch.Tensor
     out_lengths: torch.Tensor
+    token_rows: torch.Tensor
+    stem_edges: Optional[torch.Tensor] = None
+
+    def pack(self, features: torch.Tensor) -> torch.Tensor:
+        """The stem's input row ``(1, input_frames, F)`` of padded ``(B, T_in, F)`` features."""
+        flat = features.reshape(-1, features.size(-1))
+        return flat.index_select(0, self.input_index).unsqueeze(0)
+
+    def unpack(self, row: torch.Tensor) -> torch.Tensor:
+        """The batch's tokens of ``row (1, N, D)`` as ``(B, out_width, D)``, zero past each length."""
+        out = row.new_zeros((self.batch * self.out_width, row.size(-1)))
+        if self.valid_tokens:
+            out.index_copy_(0, self.unpack_index, row[0, : self.valid_tokens])
+        return out.view(self.batch, self.out_width, row.size(-1))
+
+    def per_token(self, values: torch.Tensor) -> torch.Tensor:
+        """``values (B, ...)``, one per batch row, as ``(N, ...)``: each token's row's."""
+        rows = torch.div(self.token_rows, max(self.out_width, 1), rounding_mode="floor")
+        return values.index_select(0, rows)
 
 
 def build_packed_layout(
@@ -369,14 +447,15 @@ def _fill_layout_numpy(
 ) -> None:
     """The reference planner: ``ext`` laid out at the given extents into ``buf``.
 
-    ``buf`` holds ``_layout_words(n_cap, s_cap, b_cap, f_cap)`` int64 words:
-    ``unpack`` int64[n_cap], then as int32 ``stem | positions | seq_ids``
+    ``buf`` holds ``_layout_words(n_cap, s_cap, b_cap, f_cap, levels)`` int64 words:
+    ``unpack`` int64[n_cap], ``edges`` int64[levels * s_cap * 3], then as int32 ``stem | positions | seq_ids``
     [n_cap each], ``cu_seqlens`` [s_cap + 1], ``out_lengths`` [b_cap] and
     ``input_index`` [f_cap].  ``_C.packing.fill_layout`` writes the same.
     """
     N, S, B = ext.num_tokens, ext.num_segs, ext.batch
     unpack = buf[:n_cap]
-    i32 = buf[n_cap:].view(np.int32)
+    n_edges = ext.edge_levels * s_cap * _EDGE_ROWS
+    i32 = buf[n_cap + n_edges :].view(np.int32)
     o_cu = 3 * n_cap
     o_olen = o_cu + s_cap + 1
     o_inp = o_olen + b_cap
@@ -387,8 +466,9 @@ def _fill_layout_numpy(
     # every one is a single ``repeat`` of that term over the segments' tokens.
     rows = ext.rows
     seg_out = ext.out_frames[rows]
-    span = -(-ext.lengths[rows] // ext.rate) * ext.rate
-    in_off = np.cumsum(span) - span
+    span = _segment_spans(ext.lengths[rows], seg_out, ext.rate, ext.gap)
+    lead = ext.rate * ext.gap
+    in_off = lead + np.cumsum(span) - span
     F = ext.input_frames
     ar = _arange(max(N, F, n_cap - N + 1))
     cu[0] = 0
@@ -401,8 +481,19 @@ def _fill_layout_numpy(
     # A frame past its segment's span reads on into the next row, or the last
     # frame of the batch: the value is never used, the read must only be valid.
     flat = np.repeat(rows * ext.input_width - in_off, span)
-    np.add(flat, ar[:F], out=flat)
-    np.minimum(flat, max(B * ext.input_width - 1, 0), out=inp[:F], casting="unsafe")
+    np.add(flat, ar[lead:F], out=flat)
+    inp[:lead] = 0
+    np.minimum(flat, max(B * ext.input_width - 1, 0), out=inp[lead:F], casting="unsafe")
+    # The rows of each stage's input a segment reads outside itself.
+    edges = buf[n_cap : n_cap + n_edges].reshape(ext.edge_levels, s_cap, _EDGE_ROWS)
+    edges[:] = 0
+    first, lens = in_off, ext.lengths[rows]
+    for level, (kernel, stride) in zip(edges, ext.conv_specs):
+        for i in range(EDGE_LEFT):
+            level[:S, i] = first - EDGE_LEFT + i
+        for i in range(EDGE_RIGHT):
+            level[:S, EDGE_LEFT + i] = first + lens + i
+        first, lens = first // stride, (lens - kernel) // stride + 1
     olen[:B] = ext.out_frames
     # The capacity's padding: tokens in segments of their own, at most
     # ``tm_cap`` long; empty slots after them; input frames that read row 0;
@@ -458,7 +549,8 @@ def layout_from_extent(
     if max(B * ext.input_width, B * ext.out_width, f_cap) > _INT32_MAX:
         raise ValueError("a packed layout indexes its rows in int32")
 
-    words = _layout_words(n_cap, s_cap, b_cap, f_cap)
+    levels = ext.edge_levels
+    words = _layout_words(n_cap, s_cap, b_cap, f_cap, levels)
     pinned = device.type == "cuda"
     host = torch.empty(words, dtype=torch.int64, pin_memory=pinned)
     if _NATIVE is not None:
@@ -475,6 +567,8 @@ def layout_from_extent(
             f_cap,
             tm_cap,
             host,
+            ext.gap,
+            ext.conv_specs,
         )
     else:
         _fill_layout_numpy(ext, n_cap, s_cap, b_cap, f_cap, tm_cap, host.numpy())
@@ -491,7 +585,8 @@ def layout_from_extent(
         dev.copy_(host, non_blocking=pinned)
     else:
         dev = host.to(device, non_blocking=True) if pinned else host
-    dev32 = dev[n_cap:].view(torch.int32)
+    o32 = n_cap + levels * s_cap * _EDGE_ROWS
+    dev32 = dev[o32:].view(torch.int32)
     stem_t, pos_t, sid_t = dev32[:n_cap], dev32[n_cap : 2 * n_cap], dev32[2 * n_cap : o_cu]
     cu_t, olen_t, inp_t = (
         dev32[o_cu:o_olen],
@@ -513,4 +608,6 @@ def layout_from_extent(
         stem_index=stem_t,
         unpack_index=dev[:N],
         out_lengths=olen_t,
+        token_rows=dev[:n_cap],
+        stem_edges=dev[n_cap:o32].view(levels, -1) if levels else None,
     )

@@ -321,8 +321,13 @@ forms segments of its own (`packing.PackedCapacity`). A batch runs at its
 bucket's capacity whether a graph serves it or not; see
 [engine.md](engine.md), *The packed forward is captured by token count*.
 Grouped-query attention is not packed
-(`supports_packing` is false), and the engine refuses `enable_sequence_packing`
-at construction for an encoder that cannot pack.
+(`supports_packing` is false), and for a decode family that reads the log-probs
+the engine refuses `enable_sequence_packing` at construction when the encoder
+cannot pack. A family that decodes from the hidden states in one shot (the
+transducers) packs where the encoder can, and otherwise runs the padded forward
+with a warning. The autoregressive families and CTC + AED rescoring always run
+the padded one. Nemotron's packed forward differs in its stem and its attention;
+see [below](#nemotron-asr-fastconformer--rnn-t).
 `tests/models/arch/test_conformer_packing.py` checks each layer against a row
 of its own, and checks isolation by rewriting every other segment: a segment's
 output must not change by one bit.
@@ -446,6 +451,20 @@ sum of encoder and decoder projections before the vocabulary head.
     not cut to half the dense scores (`T <= 2 * keys`, 240 frames on the release)
     stays one dense block, because copying K and V into overlapping blocks costs
     more than it saves there.
+- **It packs** ([Sequence packing](#sequence-packing)) wherever `WindowPlan` runs;
+  elsewhere `supports_packing` is false and the padded forward serves. Two layers
+  differ from the Conformer's packed forward:
+  - *The stem.* Each stage pads, two rows before an utterance and one after, so an
+    edge would read its neighbour. The utterances sit one spare output slot apart
+    (`PACKED_GAP`), which leaves the rows those edges read to no utterance at every
+    stage, and the layout lists them (`PackedLayout.stem_edges`) for the stem to
+    zero before each convolution.
+  - *Attention.* A frame's position scores depend on its distances alone, so they
+    are computed once per packed row. Each utterance reads the same strided view,
+    started at its own first row (`fmha_varlen(bias_by_row=True)`), under the
+    trained window counted in chunks from there.
+
+  The prompt is a bias row per token, so one packed row mixes languages.
 - `predictor.py` — 2-layer **LSTM** predictor on `oasr.layers.LSTM`'s fused
   recurrent kernels + additive joint
   `head(relu(enc_proj + dec_proj))` + the language-prompt projector, with **no

@@ -366,6 +366,88 @@ class TestOfflineTranscribe:
         assert seen and all(host == device_lengths for device_lengths, host in seen), seen
         assert all(isinstance(t, str) and t for t in texts)
 
+    def test_nemotron_packs_and_transcribes_as_its_padded_forward(
+        self, device, wav_dir: str, monkeypatch, caplog
+    ):
+        """A family that decodes the hidden states: the packed encoder, replayed
+        from the token-bucket graphs, planned from the host's frame counts, with
+        a request's language reaching its own row.  Without the attention kernel's
+        window the same configuration serves the padded forward, and says so."""
+        from helpers.engine import make_engine
+
+        from oasr.engine.packed_graph import PackedOfflineGraphs
+        from oasr.engine.request import DecodingOptions
+
+        ckpt = assets.require("NEMOTRON_CKPT")
+        assets.require_wavs(6)  # before an engine is built
+        waves = waveforms(wav_dir, 6)
+        options = [None, DecodingOptions(language="en"), DecodingOptions(language="de")] * 2
+
+        def build(packing):
+            return make_engine(ckpt, device=str(device), enable_sequence_packing=packing)
+
+        def run(engine):
+            texts = [engine.transcribe_offline(waves) for _ in range(2)]
+            ids = [
+                engine.add_request(w, streaming=False, decoding=o) for w, o in zip(waves, options)
+            ]
+            done = {}
+            while len(done) < len(ids):
+                done.update({o.request_id: o.text for o in engine.step() if o.finished})
+            return texts, [done[i] for i in ids]
+
+        padded = build(False)
+        want = run(padded)
+        del padded
+        gc.collect()
+
+        engine = build(True)
+        runner = engine._model_runner
+        if not runner.packs_offline:
+            pytest.skip("this GPU has no kernel for the packed forward")
+        assert engine._scheduler._padding_free
+        assert isinstance(runner.offline_graphs, PackedOfflineGraphs)
+        seen, packed = [], runner.encode_offline_packed
+
+        def spy(features, lengths, host_lengths=None, conditioning=None):
+            seen.append((lengths.tolist(), host_lengths, conditioning))
+            return packed(features, lengths, host_lengths, conditioning)
+
+        runner.encode_offline_packed = spy
+        assert run(engine) == want
+        assert runner.offline_graphs.hits > 0
+        assert any(c for _, _, c in seen) and not all(c for _, _, c in seen)
+        exact = engine._input_processor.frame_counts_exact
+        assert all(h == (n if exact else None) for n, h, _ in seen), seen
+        engine = runner = packed = None  # the spy holds ``packed``: rebind, do not delete
+        gc.collect()
+
+        monkeypatch.setattr("oasr.layers.attention.core._KERNEL_WINDOW", False)
+        with caplog.at_level("WARNING"):
+            engine = build(True)
+        assert "enable_sequence_packing is ignored" in caplog.text
+        assert not engine._model_runner.packs_offline and not engine._scheduler._padding_free
+        assert all(engine.transcribe_offline(waves[:2]))
+
+    @pytest.mark.parametrize(
+        "consumes, incremental, packs",
+        [
+            ("log_probs", False, True),
+            ("hidden", False, True),
+            ("hidden", True, False),
+            ("both", False, False),
+        ],
+    )
+    def test_which_families_pack(self, consumes, incremental, packs):
+        from oasr.engine.model_runner import packs_offline
+
+        on = SimpleNamespace(enable_sequence_packing=True)
+        off = SimpleNamespace(enable_sequence_packing=False)
+        can, cannot = (SimpleNamespace(supports_packing=v) for v in (True, False))
+        assert packs_offline(on, can, consumes, incremental) == packs
+        assert not packs_offline(on, cannot, consumes, incremental)
+        assert not packs_offline(off, can, consumes, incremental)
+
     def test_sequence_packing_refuses_an_encoder_with_no_packed_forward(self, device):
         """Refused at construction, naming the encoder, rather than by the
         first request's forward."""

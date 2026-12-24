@@ -366,10 +366,12 @@ class EngineConfig:
     # Offline-only: run each micro-batch as one gapless encoder row, every
     # layer isolating its utterances -- the stem by starting each on its
     # stride grid, attention and the convolution per segment, positions per
-    # segment -- so no layer computes a padded frame.  An encoder that cannot
-    # is refused at construction (``supports_packing``).  Where the decode
-    # family reads log-probs, the packed forward replaces the padded one:
-    # graphs then capture it by token bucket (oasr/engine/packed_graph.py, the
+    # segment -- so no layer computes a padded frame.  It serves CTC,
+    # where an encoder that cannot pack is refused at construction
+    # (``supports_packing``), and the transducers, where one that cannot --
+    # Nemotron's, on a GPU whose attention kernel takes no window -- keeps the
+    # padded forward with a warning, as every other family does.  Where it packs,
+    # graphs capture it by token bucket (oasr/engine/packed_graph.py, the
     # ``offline_graph_*`` knobs that describe a ``(B, T)`` key -- batch and
     # frame buckets, granularity, padding -- do not apply), and the scheduler
     # drops its padding guards, ``max_offline_pad_ratio`` and the backlogged

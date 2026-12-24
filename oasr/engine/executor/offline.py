@@ -127,8 +127,10 @@ class OfflineExecutor(Executor):
     budget and the forward runs each micro-batch as one gapless row
     (``forward_offline_packed``): no layer computes a padded frame, and no
     utterance reads another's.  It plans its row from :meth:`_host_lengths`;
-    under a log-probs family with offline graphs on, a CUDA graph per token
-    bucket serves it (:class:`~oasr.engine.packed_graph.PackedOfflineGraphs`).
+    with offline graphs on, a CUDA graph per token bucket serves it
+    (:class:`~oasr.engine.packed_graph.PackedOfflineGraphs`).  A decode family or
+    an encoder that packing does not serve
+    (:func:`~oasr.engine.model_runner.packs_offline`) keeps the padded forward.
     """
 
     streaming: ClassVar[bool] = False
@@ -1092,8 +1094,8 @@ class OfflineExecutor(Executor):
     ) -> List[RequestOutput]:
         """Forward + CTC decode + finalise on the default stream.
 
-        Packing mode runs ``forward_offline_packed``, the micro-batch as one
-        gapless row; otherwise the padded ``forward_offline``.  Decode and
+        Packing mode runs the packed forward the family consumes, the micro-batch
+        as one gapless row; otherwise the padded one.  Decode and
         finalisation are identical for both.
         """
         enc_out, output_lengths = self._encode_stage(chunk, features, lengths)
@@ -1161,7 +1163,9 @@ class OfflineExecutor(Executor):
 
     def _packed(self, consumes: str) -> bool:
         """Whether :meth:`_forward_for` takes the packed forward for ``consumes``."""
-        return self._enable_packing and consumes not in ("hidden", "both")
+        if not self._enable_packing or consumes == "both":
+            return False
+        return consumes == "log_probs" or bool(getattr(self._mr, "packs_offline", False))
 
     def _host_lengths(
         self, chunk: List[Request], features: torch.Tensor, consumes: str
@@ -1269,7 +1273,11 @@ class OfflineExecutor(Executor):
 
         ``host_lengths`` (:meth:`_host_lengths`) reach the packed forward only.
         """
-        if consumes == "hidden":
+        if consumes == "hidden" and self._packed(consumes):
+            enc_out, output_lengths = self._mr.encode_offline_packed(
+                features, lengths, host_lengths, *extra
+            )
+        elif consumes == "hidden":
             # Autoregressive families (transducer/AED/LLM) consume raw encoder
             # hidden states and own their decoder; CTC consumes the fused-head
             # log-probs (the CUDA-graph fast path).
