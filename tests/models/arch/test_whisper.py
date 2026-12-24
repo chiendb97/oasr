@@ -712,20 +712,28 @@ def _loop_strategy(loop_steps, *, suppress_eos=False, readahead=True, device="cu
     return strat
 
 
-def _drive_to_finals(strat, caps, enc):
-    from oasr.engine.generation import StepBudget
+def _capped_requests(caps, start=0):
     from oasr.engine.request import DecodingOptions, Request
 
-    requests = [
+    return [
         Request(
             audio=torch.zeros(16000),
-            request_id=f"r{i}",
+            request_id=f"r{start + i}",
             streaming=False,
             decoding=None if cap is None else DecodingOptions(max_new_tokens=cap),
         )
         for i, cap in enumerate(caps)
     ]
+
+
+def _begin(strat, requests, enc):
     strat.begin_offline(requests, enc, torch.tensor([enc.size(1)] * len(requests)))
+
+
+def _finals(strat):
+    """Advance until nothing is pending: ``{request_id: (tokens, finish_reason)}``."""
+    from oasr.engine.generation import StepBudget
+
     finals = {}
     for _ in range(200):
         if not strat.has_pending():
@@ -735,6 +743,11 @@ def _drive_to_finals(strat, caps, enc):
                 finals[out.request_id] = (out.tokens[0], out.finish_reason)
     assert not strat.has_pending()
     return finals
+
+
+def _drive_to_finals(strat, caps, enc):
+    _begin(strat, _capped_requests(caps), enc)
+    return _finals(strat)
 
 
 @pytest.mark.cuda
@@ -815,6 +828,45 @@ class TestWhisperLoopGraphs:
         free0 = mgr.pool.num_free_blocks
         _drive_to_finals(strat, [None, 5, 9], self._enc(strat, 3))
         assert mgr.pool.num_free_blocks == free0 and mgr.num_active() == 0
+
+    def test_a_batch_joining_a_group_its_loop_has_ended_decodes(self):
+        """The join reads the loop in flight first, and that can end every row
+        the group had.  The group then stayed on the queue with no row to launch,
+        ``advance`` took it from the front until each tick's budget was spent,
+        and the batch that had come to join it never decoded a token.
+
+        Two rows capped at three tokens and one launch of three steps: both end
+        in a loop whose tokens are still in flight when the second batch arrives.
+        Every row must decode what it decodes when the two batches never meet.
+        """
+        if not torch.cuda.is_available():
+            pytest.skip("needs CUDA")
+        from oasr.engine.generation import StepBudget
+
+        def run(*, joined):
+            strat = _loop_strategy(8, suppress_eos=True)
+            mgr = strat.kv_manager()
+            free0 = mgr.pool.num_free_blocks
+            enc = self._enc(strat, 4)
+            first, late = _capped_requests([3, 3]), _capped_requests([5, 2], start=2)
+            finals = {}
+            _begin(strat, first, enc[:2])
+            if joined:
+                strat.advance(StepBudget(max_steps=3))  # one launch: the rows' whole room
+                assert strat._groups[0].pending_read is not None, "nothing is in flight"
+            else:
+                finals.update(_finals(strat))
+            _begin(strat, late, enc[2:])
+            # Nothing to join either way, and no emptied group left on the queue.
+            assert [[r.request_id for r in g.requests] for g in strat._groups] == [["r2", "r3"]]
+            finals.update(_finals(strat))
+            assert mgr.pool.num_free_blocks == free0 and mgr.num_active() == 0
+            return finals
+
+        want = run(joined=False)
+        assert [len(want[f"r{i}"][0]) for i in range(4)] == [3, 3, 5, 2]
+        assert {reason for _, reason in want.values()} == {"length"}
+        assert run(joined=True) == want
 
 
 @pytest.mark.cuda

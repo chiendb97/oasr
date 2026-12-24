@@ -21,7 +21,7 @@ import torch
 from torch import nn
 
 from oasr.cache import build_kv
-from oasr.engine.decode.incremental import IncrementalArStrategy, Prefill
+from oasr.engine.decode.incremental import IncrementalArStrategy, Prefill, _LoopRead
 from oasr.engine.executor.offline import OfflineExecutor
 from oasr.engine.generation import StepBudget
 from oasr.engine.request import Request, RequestState
@@ -146,7 +146,12 @@ def _detok():
 
 
 def _strategy(
-    *, pool_blocks: int, admission: str = "expected", max_new: int = MAX_NEW, rows: int = 8
+    *,
+    pool_blocks: int,
+    admission: str = "expected",
+    max_new: int = MAX_NEW,
+    rows: int = 8,
+    merge: bool = True,
 ):
     model = SimpleNamespace(
         decoder=_PagedDecoder(),
@@ -167,6 +172,7 @@ def _strategy(
             "kv_admission": admission,
             "step_graphs": False,
             "loop_steps": 0,
+            "merge_groups": merge,
         },
     )
     return _PagedStrategy(cfg, _detok(), model)
@@ -315,6 +321,74 @@ class TestExpectedFootprint:
         strategy.begin_offline(reqs, *_encode(reqs))
         strategy._preempt_youngest([])  # noqa: SLF001
         assert strategy.kv_admissible_rows() == 0
+
+
+def _end_every_row_in_flight(group) -> None:
+    """Leave ``group`` a loop in flight whose tokens end each of its rows.
+
+    What ``loop_readahead`` leaves between two launches: the tokens the last
+    loop chose, not read yet.  No loop graph runs on the CPU, so the read is
+    made by hand, and every row chose EOS at its first step.
+    """
+    tokens = torch.full((len(group.requests), 1), EOS, dtype=torch.long)
+    group.pending_read = _LoopRead(list(group.requests), tokens, None, 1)
+
+
+@pytest.mark.parametrize("admission", ["expected", "ceiling"])
+class TestAGroupItsLoopInFlightEnded:
+    """A group emptied by the read of its loop in flight leaves the queue.
+
+    A group that loops on the device hears of its rows' ends one launch late,
+    so whatever changes its rows reads the tokens in flight first, and they can
+    end every row it has.  The join of a newly admitted batch did that and left
+    the emptied group on the queue.  ``advance`` takes the front group until
+    the tick's budget is spent, so once that group was at the front it took
+    every step of every tick: the batch that had come to join it never decoded
+    a token, nor did anything admitted later.  Qwen2-Audio stopped answering
+    that way under 64 concurrent clients, for the life of the process.
+
+    Both admission modes, because ``_make_room`` answers for an empty group on
+    a different line in each.
+    """
+
+    @staticmethod
+    def _finish(strategy, late):
+        """Drive to the end; the late batch decodes what it decodes on its own."""
+        finals = _drive(strategy, [], max_ticks=200)
+        assert not strategy.has_pending(), "the queue is held"
+        assert set(finals) == {"r0", "r1", "r2", "r3", "r4"}
+        assert finals["r0"] == finals["r1"] == []  # ended by the loop, at its first step
+        assert {rid: finals[rid] for rid in ("r2", "r3", "r4")} == _reference([late])
+        pool = strategy.kv_manager().pool
+        assert pool.num_free_blocks == pool.num_blocks, "every page came back"
+
+    def test_the_batch_that_came_to_join_it_decodes(self, admission):
+        strategy = _strategy(pool_blocks=4096, admission=admission)
+        first, late = _requests(2), _requests(3, start=2)
+        strategy.begin_offline(first, *_encode(first))
+        _end_every_row_in_flight(strategy._groups[0])  # noqa: SLF001
+        strategy.begin_offline(late, *_encode(late))
+        # The join found nothing to join, and took what it had emptied off the queue.
+        queued = [[r.request_id for r in g.requests] for g in strategy._groups]  # noqa: SLF001
+        assert queued == [["r2", "r3", "r4"]]
+        self._finish(strategy, late)
+
+    def test_an_empty_group_on_the_queue_does_not_hold_the_ones_behind_it(self, admission):
+        """Whatever left it there: ``advance`` drops a group with no row to launch.
+
+        Every path that empties a group takes it off the queue, and the step loop
+        must not depend on each of them remembering to.  Here the tokens in flight
+        are read the way a join reads them, and nothing takes the group off.
+        """
+        strategy = _strategy(pool_blocks=4096, admission=admission, merge=False)
+        first, late = _requests(2), _requests(3, start=2)
+        strategy.begin_offline(first, *_encode(first))
+        strategy.begin_offline(late, *_encode(late))
+        emptied = strategy._groups[0]  # noqa: SLF001
+        _end_every_row_in_flight(emptied)
+        strategy._drain(emptied, strategy._ready)  # noqa: SLF001
+        assert not emptied.requests and strategy._groups[0] is emptied  # noqa: SLF001
+        self._finish(strategy, late)
 
 
 # ---------------------------------------------------------------------------

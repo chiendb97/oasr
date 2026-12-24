@@ -1520,6 +1520,12 @@ class IncrementalArStrategy(DecodeStrategy):
             # tokens are listed by the rows it was launched with.
             self._drain(group, self._ready)
             if not group.requests:
+                # The loop ended every row the group had: nothing is left to
+                # join, or to advance.  Off the queue with it, as with every
+                # other group a drain empties.  Left there it reached the
+                # front, where ``advance`` took it until each tick's budget was
+                # spent, and no group behind it ever decoded another token.
+                self._groups = [g for g in self._groups if g is not group]
                 continue
             logits = torch.cat([group.last_logits, fresh.last_logits], dim=0)
             try:
@@ -1597,9 +1603,13 @@ class IncrementalArStrategy(DecodeStrategy):
                 self._groups = [g for g in self._groups if g is not front]
                 outputs.extend(self._fail_group(front, exc, outputs))
                 continue
-            if not runnable:
-                continue  # every row it had was swapped out; it is off the queue
+            # Off the queue while it runs, and for good with no row to launch.
+            # Swapping a group's rows out takes it off already; one that was
+            # empty before must leave here, or it is the front group again
+            # until the budget is spent, on this tick and on every later one.
             self._groups = [g for g in self._groups if g is not front]
+            if not runnable:
+                continue
             group = front
             try:
                 if isinstance(group, ArBeamGroup):
