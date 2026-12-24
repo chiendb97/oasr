@@ -27,6 +27,32 @@ which the kernel loads and then gives zero softmax weight — every column past
 ``cache_seqlens`` is masked, and a pool page is finite, which is the one thing
 masked columns must be.  The third member is ``0`` for a decoder-only LM.
 
+How many shapes, and what one costs
+-----------------------------------
+A server can reach ``max_decode_slots`` row counts times the width buckets its
+prompts and transcripts span: Qwen2-Audio-7B at 64 slots was measured at 197
+shapes after 2,000 requests, every row count among them, seven buckets wide.
+The cache has to hold the ones in use, because a shape it does not hold steps
+eager at about twice a replay's cost — at 64 shapes it was full inside the
+first minute, and from then on 9-55 % of the steps ran eager for the life of
+the process.
+
+So a captured shape has to be cheap, and what made it expensive was its output:
+each kept its own ``(rows, V)`` logits, 0.30 MiB a row at a 156k vocabulary,
+which was all of the tensor memory a shape held.  The logits are now **one
+buffer every shape writes into** (:class:`~oasr.engine.offline_graph._SharedBuffer`,
+as the offline forward's captures share theirs): the step's own logits are an
+ordinary block of the graph pool, copied into the shared buffer inside the graph
+and reused by the next capture.  What a shape still holds is its small static
+inputs and the driver's copy of the graph.
+
+At ``max_captures`` a new shape takes the place of the least recently replayed
+one (:meth:`DecoderStepGraphCache._earned`), but only once it has been asked for
+:data:`REPLACE_AFTER_MISSES` times while that one sat unused.  Until then it
+steps eager.  Replacing on the first miss would make a cache smaller than the
+set of live shapes capture on every step, and a capture costs several eager
+steps.
+
 The cross-attention side cache
 ------------------------------
 An AED also reads the encoder output's K/V every step.  Dense, that is a
@@ -38,8 +64,10 @@ self-attention's, so the step captures whole.
 
 What is *not* captured
 ----------------------
-* **Prefill.** Its shapes follow the prompt, so it would key a capture per
-  prompt length, and it runs once per batch against a step's many.
+* **Prefill, by the step cache.** Its shapes follow the prompt, so it would key
+  a capture per prompt length, and it runs once per batch against a step's many.
+  A decoder that splits its prompt forward off (``supports_prefill_graphs``) has
+  that half replayed by :class:`DecoderPrefillGraphCache`.
 * **Any state with a component outside the pool** (a dense ``cross_k`` list).
   Declared by :attr:`~oasr.models.decoders.base.BaseDecoder.supports_step_graphs`
   and checked per state rather than discovered — a decoder that quietly
@@ -52,10 +80,12 @@ Correctness notes
 * Page mapping is host work and cannot be inside the graph, so :meth:`step`
   calls ``kv.reserve(1)`` first — the page a row is about to cross into must
   exist before the recorded write lands.
-* The returned logits are the graph's **output buffer**, live only until the
-  next replay of the same key.  :meth:`step` clones, because two decode groups
-  can hit one key in a single tick and the caller keeps ``last_logits`` across
-  ticks (the same aliasing rule the encoder cache documents).
+* The graph writes its logits into a buffer **every shape of the cache
+  shares**, live only until the next replay of any of them.  :meth:`step`
+  clones, because a tick steps several decode groups and the caller keeps
+  ``last_logits`` across ticks (the same aliasing rule the encoder cache
+  documents).  Replays run one at a time on one stream, so the clone is queued
+  ahead of whatever overwrites the buffer next.
 * The captured path and the eager path must pick the same kernels, per the
   repo's rule against branching dispatch on capture state.  Nothing here
   branches: the routing in :class:`oasr.layers.Attention` is a function of
@@ -65,8 +95,10 @@ Correctness notes
 from __future__ import annotations
 
 import logging
+import math
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypeVar, cast
 
 import torch
 import tvm_ffi
@@ -75,10 +107,40 @@ from oasr.cache import PagedDecoderKv
 from oasr.utils.capture_guard import capture_guard
 
 from .capture_recovery import recover_from_failed_capture
+from .offline_graph import _SharedBuffer
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["DecoderLoopGraphCache", "DecoderPrefillGraphCache", "DecoderStepGraphCache"]
+__all__ = [
+    "DEFAULT_MAX_CAPTURES",
+    "REPLACE_AFTER_MISSES",
+    "DecoderLoopGraphCache",
+    "DecoderPrefillGraphCache",
+    "DecoderStepGraphCache",
+]
+
+#: Shapes a cache keeps unless told otherwise.  A server can reach its decode
+#: slots times the block-table width buckets its rows span (448 for Qwen2-Audio-7B
+#: at 64 slots and seven buckets, 197 of them met in 2,000 requests), and a shape
+#: the cache does not hold steps eager.
+DEFAULT_MAX_CAPTURES = 1024
+
+#: Times a shape must be asked for, while the least recently replayed capture
+#: sits unused, before it takes that capture's place in a full cache.  Just past
+#: the break-even: a capture costs four to six times what a replay saves over an
+#: eager step (Qwen2-Audio-7B: 41 ms to capture at the median and 59 ms at the
+#: 90th percentile, 16-23 ms eager, 7-11 ms replayed).  Lower is not safer.  On
+#: recorded shape sequences priced at those costs, 6 to 16 came out alike, 4
+#: replaced twice as many shapes for the same share of replayed steps, and 1
+#: (plain LRU) doubled the decode time of a 64-client sequence against a cache
+#: that never replaces.
+REPLACE_AFTER_MISSES = 8
+
+#: Shapes a full cache keeps a count for at once: well above what a server
+#: reaches, so the counts are bounded without one being dropped in practice.
+_TRACKED_MISSES = 4096
+
+_T = TypeVar("_T")
 
 
 class _GraphKv(PagedDecoderKv):
@@ -138,6 +200,8 @@ class _Captured:
     #: them) and the cross side not at all within a group, so most steps refilled
     #: them with what they already held: two to six launches a step for nothing.
     filled: Dict[str, Tuple[torch.Tensor, int]] = field(default_factory=dict)
+    #: The cache's lookup count when this capture last replayed.
+    used: int = 0
 
 
 def _refill(captured: Any, name: str, dst: torch.Tensor, src: torch.Tensor, fill) -> None:
@@ -175,14 +239,28 @@ class DecoderStepGraphCache:
         Block-table bucket granularity, in pages.  Larger buckets mean fewer
         captures and more masked columns per step.
     max_captures :
-        Ceiling on distinct shapes; past it :meth:`step` returns ``None`` and the
-        caller runs eager, rather than growing graph memory without bound.
+        Shapes kept at once.  A full cache does not stop at the shapes it met
+        first: a new shape replaces the least recently replayed one once it has
+        been asked for :data:`REPLACE_AFTER_MISSES` times while that one sat
+        unused, and steps eager until then (:meth:`_earned`).
+    rows_hint :
+        The most rows a decode group can hold, when the caller knows it.  The
+        shared logits buffer is then allocated once at that width instead of
+        doubling its way there.
 
     Capture is best-effort and each attempt costs a warm-up forward, so a failure
     is remembered rather than retried: a shape that raised is never attempted
     again, and an *out-of-memory* stops capture for the whole cache, because that
-    is a fact about the process rather than about the shape.
+    is a fact about the process rather than about the shape.  A cache that is off
+    never replays, so it also hands back the graphs it already held.
+
+    Every step the cache does not serve is counted under one cause
+    (:meth:`stats`), so a cache that has stopped serving shows up as fallbacks
+    rather than as a slowdown nobody can attribute.
     """
+
+    #: What one capture is, for the log.
+    _what = "decoder-step"
 
     def __init__(
         self,
@@ -190,18 +268,39 @@ class DecoderStepGraphCache:
         manager: Any,
         *,
         width_pages: int = 8,
-        max_captures: int = 64,
+        max_captures: int = DEFAULT_MAX_CAPTURES,
         pool: Any = None,
+        rows_hint: int = 0,
     ) -> None:
         self._decoder = decoder
         self._mgr = manager
         self._width_pages = max(1, int(width_pages))
         self._max_captures = int(max_captures)
+        self._rows_hint = max(0, int(rows_hint))
         self._pool: Optional[Tuple[int, int]] = (
             pool if pool is not None else torch.cuda.graph_pool_handle()
         )
-        self._captured: Dict[_Key, _Captured] = {}
+        #: Least recently replayed first.
+        self._captured: "OrderedDict[_Key, _Captured]" = OrderedDict()
         self._refused = False
+        #: The logits buffer every capture of this cache views, allocated with
+        #: the first of them.
+        self._logits: Optional[_SharedBuffer] = None
+        #: Lookups so far: the clock ``used`` and ``_misses`` are read against.
+        self._clock = 0
+        #: ``key -> (misses, since)`` for shapes a full cache turned away: how
+        #: often each was asked for, counted from lookup ``since``.
+        self._misses: Dict[Any, Tuple[int, int]] = {}
+        # Totals for the life of the cache; ``release`` does not zero them.
+        self.hits = 0  # steps served by a replay
+        self.captures = 0
+        self.capture_attempts = 0  # captures tried, whether or not they took
+        self.capture_failures = 0
+        self.evictions = 0
+        self.fallback_uncapturable = 0  # a state the cache cannot read (dense K/V)
+        self.fallback_saturated = 0  # the cache was full and the shape had not earned a place
+        self.fallback_failed = 0  # the shape's capture raised, now or earlier
+        self.fallback_disabled = 0  # a capture ran out of memory; the cache is off
         #: Shapes whose capture failed.  A capture costs a warm-up forward, so
         #: retrying one that already failed would pay that on *every* step of
         #: that shape and still run eager — the slowest possible outcome.
@@ -217,7 +316,43 @@ class DecoderStepGraphCache:
 
     @property
     def num_captured(self) -> int:
-        return len(self._captured)
+        return len(self._live())
+
+    def _live(self) -> "OrderedDict[Any, Any]":
+        """This cache's captures, least recently replayed first."""
+        return self._captured
+
+    def stats(self) -> Dict[str, float]:
+        """Counters for tests, benchmarks and the log.
+
+        ``hits`` are the calls a replay served, and each ``fallback_*`` the calls
+        one cause sent back to the eager path.  ``io_bytes`` is what the captures'
+        output buffers hold on the device, each buffer counted once.
+        """
+        return {
+            "captured_shapes": float(self.num_captured),
+            "captures": float(self.captures),
+            "capture_failures": float(self.capture_failures),
+            "hits": float(self.hits),
+            "evictions": float(self.evictions),
+            "fallback_uncapturable": float(self.fallback_uncapturable),
+            "fallback_saturated": float(self.fallback_saturated),
+            "fallback_failed": float(self.fallback_failed),
+            "fallback_disabled": float(self.fallback_disabled),
+            "io_bytes": float(self._io_bytes()),
+        }
+
+    def _io_bytes(self) -> int:
+        """Device bytes behind the captures' output buffers, each storage once."""
+        storages: Dict[int, int] = {}
+        outputs = [getattr(c, "logits", getattr(c, "hidden", None)) for c in self._live().values()]
+        if self._logits is not None:
+            outputs.append(self._logits.buf)
+        for out in outputs:
+            if out is not None:
+                storage = out.untyped_storage()
+                storages[storage.data_ptr()] = int(storage.nbytes())
+        return sum(storages.values())
 
     def capturable(self, state: Any) -> bool:
         """Whether this decode state's storage is one a captured step can read.
@@ -263,7 +398,7 @@ class DecoderStepGraphCache:
         it would after an eager step.  ``state`` is the decoder's state dict, or
         a bare self-attention :class:`PagedDecoderKv`.
         """
-        parts = None if self._disabled else self._parts(state)
+        parts = self._readable(state)
         if parts is None:
             return None
         kv, cross = parts
@@ -275,22 +410,11 @@ class DecoderStepGraphCache:
             self._bucket(table.size(1)),
             0 if cross_table is None else self._bucket(cross_table.size(1)),
         )
-        captured = self._captured.get(key)
+        captured = self._obtain(
+            self._captured, self._failed, key, lambda: self._capture(key, tokens, kv, cross)
+        )
         if captured is None:
-            if key in self._failed:
-                return None
-            if len(self._captured) >= self._max_captures:
-                if not self._refused:
-                    self._refused = True
-                    logger.info(
-                        "decoder-step graph cache full (%d shapes); further shapes " "run eager",
-                        self._max_captures,
-                    )
-                return None
-            captured = self._capture(key, tokens, kv, cross)
-            if captured is None:
-                return None
-            self._captured[key] = captured
+            return None
 
         captured.tokens.copy_(tokens)
         captured.lens.copy_(kv.lens)
@@ -302,8 +426,155 @@ class DecoderStepGraphCache:
             _refill(captured, "cross_lens", captured.cross_lens, cross.lens, _copy)
             _refill(captured, "cross_table", captured.cross_table, cross_table, self._fill_table)
         captured.graph.replay()
-        # The buffer is live only until the next replay of this key.
+        self.hits += 1
+        # Every shape writes this buffer: it is live only until the next replay.
         return captured.logits.clone()
+
+    # ------------------------------------------------------------------
+    # Which shapes are held
+    # ------------------------------------------------------------------
+
+    def _readable(self, state: Any) -> Optional[Tuple[PagedDecoderKv, Optional[PagedDecoderKv]]]:
+        """:meth:`_parts`, with a call this cache will not serve counted by cause."""
+        if self._disabled:
+            self.fallback_disabled += 1
+            return None
+        parts = self._parts(state)
+        if parts is None:
+            self.fallback_uncapturable += 1
+        return parts
+
+    def _obtain(
+        self,
+        live: "OrderedDict[Any, _T]",
+        failed: Set[Any],
+        key: Any,
+        capture: Callable[[], Optional[_T]],
+    ) -> Optional[_T]:
+        """The capture to replay for ``key``, taken now if it must be; ``None`` to run eager."""
+        self._clock += 1
+        captured = live.get(key)
+        if captured is not None:
+            live.move_to_end(key)
+        else:
+            if key in failed:
+                self.fallback_failed += 1
+                return None
+            if len(live) >= self._max_captures:
+                if not self._earned(live, key):
+                    self.fallback_saturated += 1
+                    if not self._refused:
+                        self._refused = True
+                        logger.info(
+                            "%s graph cache full (%d shapes); a new shape runs eager until "
+                            "it has been asked for %d times while the least recently "
+                            "replayed one sat unused, then takes its place",
+                            self._what,
+                            self._max_captures,
+                            REPLACE_AFTER_MISSES,
+                        )
+                    return None
+                self._evict(live)
+            self.capture_attempts += 1
+            captured = capture()
+            if captured is None:
+                # Counted by cause where the capture gave up.
+                return None
+            live[key] = captured
+            self.captures += 1
+        cast(Any, captured).used = self._clock
+        return captured
+
+    def _earned(self, live: "OrderedDict[Any, Any]", key: Any) -> bool:
+        """Whether ``key`` has earned the place of the least recently replayed capture.
+
+        It has once it was asked for :data:`REPLACE_AFTER_MISSES` times and that
+        capture did not replay in between: in that stretch the new shape was the
+        more useful of the two, by more steps than a capture costs.  The count
+        starts again once every capture has replayed since it began, which is
+        when the least recently replayed one has.
+
+        That is what keeps a cache smaller than the set of live shapes from
+        thrashing.  When more shapes take turns than the cache holds, each
+        capture replays between two misses of any other shape, so no count gets
+        past one and the cache keeps what it has -- as a cache that only refuses
+        does.  Replacing on the first miss instead captures on every one of
+        those steps, at several times an eager step's cost; and counting the
+        asks without regard to the captures' use replaces shapes that are in
+        use with ones no more useful (on a recorded 64-client sequence and a
+        cache of 16 shapes, 12 % more decode time than never replacing, where
+        this rule saved 5 %).
+        """
+        if not live:
+            return False
+        coldest = next(iter(live.values()))
+        count, since = self._misses.get(key, (0, self._clock))
+        if since <= coldest.used:
+            count, since = 0, self._clock
+        count += 1
+        if count < REPLACE_AFTER_MISSES:
+            if key not in self._misses and len(self._misses) >= _TRACKED_MISSES:
+                # Mostly counts for shapes that stopped coming.  Starting them
+                # all again only delays a replacement by a few eager steps.
+                self._misses.clear()
+            self._misses[key] = (count, since)
+            return False
+        self._misses.pop(key, None)
+        return True
+
+    def _evict(self, live: "OrderedDict[Any, Any]") -> None:
+        """Release the least recently replayed capture of ``live``.
+
+        ``CUDAGraph.reset`` frees the driver's copy of the graph; the blocks the
+        capture used in the shared pool were handed back when it ended, and the
+        next capture reuses them.
+        """
+        key, state = live.popitem(last=False)
+        try:
+            # Its last replay may still be running, and nothing says a graph may
+            # be destroyed under its own launch.
+            if state.lens.is_cuda:
+                torch.cuda.synchronize(state.lens.device)
+            state.graph.reset()
+        except Exception:  # pragma: no cover - eviction must not raise
+            logger.debug("%s graph reset failed during eviction", self._what, exc_info=True)
+        self.evictions += 1
+        logger.debug("evicted %s graph %s", self._what, key)
+
+    def _logits_view(self, shape: Sequence[int], dtype: torch.dtype, device: Any) -> torch.Tensor:
+        """A view of the logits buffer every capture of this cache shares.
+
+        ``shape`` is ``(rows, ..., V)``.  The first view sizes the buffer for
+        ``rows_hint`` rows when the caller gave one; a wider shape than the
+        buffer holds starts a new generation of at least twice the size, which
+        the captures viewing the old one keep alive until they are evicted.
+        """
+        if self._logits is None:
+            self._logits = _SharedBuffer(torch.device(device))
+        numel = math.prod(shape)
+        if not self._logits.fits(numel, dtype):
+            rows = max(1, int(shape[0]))
+            self._logits.grow(numel, dtype, hint=numel // rows * self._rows_hint)
+        return self._logits.view(shape, dtype)
+
+    def _disable_after_oom(self, device: Any) -> None:
+        """Turn the cache off after a capture ran out of memory, and free its graphs.
+
+        Capture OOM is a fact about the process, not about the shape: the next
+        shape is no more likely to fit, and each attempt burns a forward.  And a
+        cache that is off never replays, so the graphs it holds would only take
+        memory from the eager steps that now serve every shape.
+        """
+        self._disabled = True
+        self.fallback_disabled += 1
+        recover_from_failed_capture(device, self._pool)
+        self._pool = None
+        try:
+            torch.cuda.synchronize(device)  # a replay may still be running
+        except Exception:  # pragma: no cover - the release below is best-effort
+            logger.debug("synchronize failed after a capture OOM", exc_info=True)
+        self.release()
+        torch.cuda.empty_cache()
 
     # ------------------------------------------------------------------
     # Capture
@@ -339,6 +610,26 @@ class DecoderStepGraphCache:
                 pass
         self._captured.clear()
         self._failed.clear()
+        self._misses.clear()
+        # The captures' views are gone with them; this drops the buffer itself.
+        self._logits = None
+
+    def _record(self, body: Callable[[], Any]) -> "torch.cuda.CUDAGraph":
+        """Capture ``body`` into this cache's pool.
+
+        Its own frame, so that when the capture raises, the graph and its
+        context are referenced only by the traceback and die with it.
+        """
+        graph = torch.cuda.CUDAGraph()
+        with torch.no_grad():
+            # torch types the pool handle as an opaque ``_POOL_HANDLE``; the
+            # engine passes the ``(int, int)`` tuple it actually is.
+            ctx = torch.cuda.graph(graph, pool=self._pool)  # type: ignore[arg-type]
+            # ``tvm_ffi.use_torch_stream`` is what gets a TVM-FFI kernel launch
+            # recorded into the graph instead of escaping to the default stream.
+            with capture_guard(), tvm_ffi.use_torch_stream(ctx):
+                body()
+        return graph
 
     def _capture(
         self,
@@ -380,37 +671,41 @@ class DecoderStepGraphCache:
             logits, _ = self._decoder.step(tokens_buf, graph_state)
             return cast(torch.Tensor, logits)
 
+        oom: Optional[str] = None
         try:
             # Warm up before capture so libraries allocate workspaces. The first
             # replay overwrites the temporary next-position KV writes.
             with torch.no_grad():
-                _run()
+                warm = _run()
             torch.cuda.synchronize(device)
-            graph = torch.cuda.CUDAGraph()
-            # ``tvm_ffi.use_torch_stream`` is what gets a TVM-FFI kernel launch
-            # recorded into the graph instead of escaping to the default stream.
-            with torch.no_grad():
-                # torch types the pool handle as an opaque ``_POOL_HANDLE``;
-                # the engine passes the ``(int, int)`` tuple it actually is.
-                ctx = torch.cuda.graph(graph, pool=self._pool)  # type: ignore[arg-type]
-                with capture_guard(), tvm_ffi.use_torch_stream(ctx):
-                    logits_buf = _run()
+            # The warm-up says what the step returns; the graph writes it into a
+            # view of the buffer every shape shares, allocated outside the pool.
+            logits_buf = self._logits_view(tuple(warm.shape), warm.dtype, device)
+            del warm
+
+            def _write() -> None:
+                got = _run()
+                # ``copy_`` broadcasts and casts without a word, so a step whose
+                # output differs from its warm-up's must fail here, not replay.
+                if got.shape != logits_buf.shape or got.dtype != logits_buf.dtype:
+                    raise RuntimeError(
+                        f"decoder step returned {tuple(got.shape)} {got.dtype} under "
+                        f"capture, {tuple(logits_buf.shape)} {logits_buf.dtype} in its warm-up"
+                    )
+                # The step's own logits are a pool block the next capture
+                # reuses.  Kept as each shape's output they were all of the
+                # tensor memory a shape held: 1.5 GiB over Qwen2-Audio's 197.
+                logits_buf.copy_(got)
+
+            graph = self._record(_write)
         except torch.cuda.OutOfMemoryError as exc:
-            # Treat capture OOM as process-wide and stop retrying costly warmups.
-            self._disabled = True
-            recover_from_failed_capture(device, self._pool)
-            self._pool = None
-            torch.cuda.empty_cache()
-            logger.warning(
-                "decoder-step graph capture ran out of memory at rows=%d width=%d "
-                "(%s); step graphs are off for this engine and steps run eager",
-                rows,
-                width,
-                exc,
-            )
-            return None
+            # Kept as text only: the traceback holds the failed graph and every
+            # tensor the capture allocated.
+            oom = str(exc)
         except Exception as exc:  # pragma: no cover - capture is best-effort
             self._failed.add(key)
+            self.capture_failures += 1
+            self.fallback_failed += 1
             recover_from_failed_capture(device, self._pool)
             self._pool = torch.cuda.graph_pool_handle()
             logger.warning(
@@ -419,6 +714,20 @@ class DecoderStepGraphCache:
                 rows,
                 width,
                 exc,
+            )
+            return None
+        if oom is not None:
+            # Treat capture OOM as process-wide and stop retrying costly warmups.
+            held = len(self._captured)
+            self._disable_after_oom(device)
+            logger.warning(
+                "decoder-step graph capture ran out of memory at rows=%d width=%d "
+                "(%s); step graphs are off for this engine, steps run eager, and the "
+                "%d shape(s) already captured are released",
+                rows,
+                width,
+                oom,
+                held,
             )
             return None
         logger.info(
@@ -464,7 +773,8 @@ class _Loop:
 
     graph: "torch.cuda.CUDAGraph"
     #: ``(B, V)``: the logits the first selection reads; after a replay, the
-    #: logits of the last step, which the next selection reads.
+    #: logits of the last step, which the next selection reads.  A view of the
+    #: buffer every loop of the cache shares.
     logits: torch.Tensor
     #: ``(B,)`` bool: rows choosing their first token, which some families
     #: filter differently (Whisper's ``begin_suppress_tokens``).
@@ -477,6 +787,7 @@ class _Loop:
     cross_lens: Optional[torch.Tensor] = None
     cross_table: Optional[torch.Tensor] = None
     filled: Dict[str, Tuple[torch.Tensor, int]] = field(default_factory=dict)
+    used: int = 0
 
 
 #: ``(logits (B, V), fresh (B,) bool or None) -> filtered logits``, out of place
@@ -508,7 +819,16 @@ class DecoderLoopGraphCache(DecoderStepGraphCache):
     ``steps`` are mapped before the replay, so the block table is fixed for its
     duration.  On return the self-attention KV has **not** advanced on the host:
     the caller commits ``steps``, as it commits one after a single step.
+
+    A loop both reads and writes ``(rows, V)`` logits, and every key views the
+    same buffer for them, as the single steps do: the caller's logits are copied
+    in before each replay and the last step's copied out by the caller after it.
+    The step count is a key, but a loop runs fewer than the configured steps only
+    for a row within that many tokens of its cap, so the keys in use are about
+    those of the single steps and ``max_captures`` means the same here.
     """
+
+    _what = "decoder loop"
 
     def __init__(
         self,
@@ -517,19 +837,24 @@ class DecoderLoopGraphCache(DecoderStepGraphCache):
         *,
         logits_filter: LogitsFilter,
         width_pages: int = 8,
-        max_captures: int = 256,
+        max_captures: int = DEFAULT_MAX_CAPTURES,
         pool: Any = None,
+        rows_hint: int = 0,
     ) -> None:
         super().__init__(
-            decoder, manager, width_pages=width_pages, max_captures=max_captures, pool=pool
+            decoder,
+            manager,
+            width_pages=width_pages,
+            max_captures=max_captures,
+            pool=pool,
+            rows_hint=rows_hint,
         )
         self._filter = logits_filter
-        self._loops: Dict[_LoopKey, _Loop] = {}
+        self._loops: "OrderedDict[_LoopKey, _Loop]" = OrderedDict()
         self._loop_failed: Set[_LoopKey] = set()
 
-    @property
-    def num_captured(self) -> int:
-        return len(self._loops)
+    def _live(self) -> "OrderedDict[Any, Any]":
+        return self._loops
 
     def loop(
         self,
@@ -541,11 +866,13 @@ class DecoderLoopGraphCache(DecoderStepGraphCache):
         """Run ``steps`` greedy steps from ``logits``; ``(tokens, logits)`` or ``None``.
 
         ``tokens`` is ``(B, steps)`` and ``logits`` the last step's ``(B, V)``.
-        Both are replay buffers, valid until the next replay of this key: read
-        the tokens and clone the logits before that.  ``None`` when the state
-        or the shape is not capturable, and the caller steps eagerly.
+        Both are replay buffers: the tokens are valid until the next replay of
+        this key, and the logits, which every key shares, until the next replay
+        of any.  Read the tokens and clone the logits before that.  ``None``
+        when the state or the shape is not capturable, and the caller steps
+        eagerly.
         """
-        parts = None if self._disabled else self._parts(state)
+        parts = self._readable(state)
         if parts is None:
             return None
         kv, cross = parts
@@ -558,22 +885,14 @@ class DecoderLoopGraphCache(DecoderStepGraphCache):
             0 if cross_table is None else self._bucket(cross_table.size(1)),
             int(steps),
         )
-        captured = self._loops.get(key)
+        captured = self._obtain(
+            self._loops,
+            self._loop_failed,
+            key,
+            lambda: self._capture_loop(key, logits, fresh, kv, cross),
+        )
         if captured is None:
-            if key in self._loop_failed:
-                return None
-            if len(self._loops) >= self._max_captures:
-                if not self._refused:
-                    self._refused = True
-                    logger.info(
-                        "decoder loop graph cache full (%d shapes); further shapes step eager",
-                        self._max_captures,
-                    )
-                return None
-            captured = self._capture_loop(key, logits, fresh, kv, cross)
-            if captured is None:
-                return None
-            self._loops[key] = captured
+            return None
 
         captured.logits.copy_(logits)
         captured.fresh.copy_(fresh)
@@ -586,6 +905,7 @@ class DecoderLoopGraphCache(DecoderStepGraphCache):
             _refill(captured, "cross_lens", captured.cross_lens, cross.lens, _copy)
             _refill(captured, "cross_table", captured.cross_table, cross_table, self._fill_table)
         captured.graph.replay()
+        self.hits += 1
         return captured.tokens, captured.logits
 
     def release(self) -> None:
@@ -609,8 +929,6 @@ class DecoderLoopGraphCache(DecoderStepGraphCache):
     ) -> Optional[_Loop]:
         rows, width, cross_width, steps = key
         device = kv.lens.device
-        logits_buf = torch.empty_like(logits)
-        logits_buf.copy_(logits)
         fresh_buf = torch.empty(rows, dtype=torch.bool, device=device)
         fresh_buf.copy_(fresh)
         tokens_buf = torch.zeros(rows, steps, dtype=torch.long, device=device)
@@ -637,7 +955,10 @@ class DecoderLoopGraphCache(DecoderStepGraphCache):
                 self._mgr, cross_lens_buf, None, cross_table_buf, cross.lens_host
             )
 
+        logits_buf: Optional[torch.Tensor] = None
+
         def _run() -> None:
+            assert logits_buf is not None
             pending = logits_buf
             for i in range(steps):
                 # The first step alone can hold a row's first token: every row
@@ -651,32 +972,24 @@ class DecoderLoopGraphCache(DecoderStepGraphCache):
                 pending, _ = self._decoder.step(token, graph_state)
             logits_buf.copy_(pending)
 
+        oom: Optional[str] = None
         try:
+            # The logits a loop starts from and ends on, in the buffer every key
+            # shares; the caller's are copied in again before each replay.
+            logits_buf = self._logits_view(tuple(logits.shape), logits.dtype, device)
+            logits_buf.copy_(logits)
             # The warm-up runs the loop for real: it writes the K/V the replay
             # then rewrites with the same values, from inputs copied in again.
             with torch.no_grad():
                 _run()
             torch.cuda.synchronize(device)
-            graph = torch.cuda.CUDAGraph()
-            with torch.no_grad():
-                ctx = torch.cuda.graph(graph, pool=self._pool)  # type: ignore[arg-type]
-                with capture_guard(), tvm_ffi.use_torch_stream(ctx):
-                    _run()
+            graph = self._record(_run)
         except torch.cuda.OutOfMemoryError as exc:
-            self._disabled = True
-            recover_from_failed_capture(device, self._pool)
-            self._pool = None
-            torch.cuda.empty_cache()
-            logger.warning(
-                "decoder loop graph capture ran out of memory at rows=%d steps=%d (%s); "
-                "loop graphs are off for this engine and steps run one at a time",
-                rows,
-                steps,
-                exc,
-            )
-            return None
+            oom = str(exc)
         except Exception as exc:  # pragma: no cover - capture is best-effort
             self._loop_failed.add(key)
+            self.capture_failures += 1
+            self.fallback_failed += 1
             recover_from_failed_capture(device, self._pool)
             self._pool = torch.cuda.graph_pool_handle()
             logger.warning(
@@ -688,6 +1001,20 @@ class DecoderLoopGraphCache(DecoderStepGraphCache):
                 exc,
             )
             return None
+        if oom is not None:
+            held = len(self._loops)
+            self._disable_after_oom(device)
+            logger.warning(
+                "decoder loop graph capture ran out of memory at rows=%d steps=%d (%s); "
+                "loop graphs are off for this engine, steps run one at a time, and the "
+                "%d loop(s) already captured are released",
+                rows,
+                steps,
+                oom,
+                held,
+            )
+            return None
+        assert logits_buf is not None
         logger.info(
             "captured decoder loop: rows=%d steps=%d block-table width=%d cross width=%d",
             rows,
@@ -727,6 +1054,7 @@ class _Prefill:
     cross_lens: Optional[torch.Tensor] = None
     cross_table: Optional[torch.Tensor] = None
     filled: Dict[str, Tuple[torch.Tensor, int]] = field(default_factory=dict)
+    used: int = 0
 
 
 _PrefillKey = Tuple[int, int, int, int]
@@ -749,14 +1077,15 @@ class DecoderPrefillGraphCache(DecoderStepGraphCache):
     on the host: the caller commits the prompt.
     """
 
+    _what = "decoder prefill"
+
     def __init__(self, decoder: Any, manager: Any, *, width_pages: int = 8, **kw: Any) -> None:
         super().__init__(decoder, manager, width_pages=width_pages, **kw)
-        self._prefills: Dict[_PrefillKey, _Prefill] = {}
+        self._prefills: "OrderedDict[_PrefillKey, _Prefill]" = OrderedDict()
         self._prefill_failed: Set[_PrefillKey] = set()
 
-    @property
-    def num_captured(self) -> int:
-        return len(self._prefills)
+    def _live(self) -> "OrderedDict[Any, Any]":
+        return self._prefills
 
     def prefill(self, prompt_ids: torch.Tensor, state: Any) -> Optional[torch.Tensor]:
         """Replay the prompt forward; the ``(B, P, D)`` hidden, or ``None``.
@@ -765,7 +1094,7 @@ class DecoderPrefillGraphCache(DecoderStepGraphCache):
         the state or the shape is not capturable, and the caller runs
         ``prefill_hidden`` eagerly.
         """
-        parts = None if self._disabled else self._parts(state)
+        parts = self._readable(state)
         if parts is None:
             return None
         kv, cross = parts
@@ -777,14 +1106,14 @@ class DecoderPrefillGraphCache(DecoderStepGraphCache):
             self._bucket(table.size(1)),
             0 if cross_table is None else self._bucket(cross_table.size(1)),
         )
-        captured = self._prefills.get(key)
+        captured = self._obtain(
+            self._prefills,
+            self._prefill_failed,
+            key,
+            lambda: self._capture_prefill(key, prompt_ids, kv, cross),
+        )
         if captured is None:
-            if key in self._prefill_failed or len(self._prefills) >= self._max_captures:
-                return None
-            captured = self._capture_prefill(key, prompt_ids, kv, cross)
-            if captured is None:
-                return None
-            self._prefills[key] = captured
+            return None
         captured.ids.copy_(prompt_ids)
         captured.lens.copy_(kv.lens)
         if captured.starts is not None and kv.starts is not None:
@@ -795,6 +1124,7 @@ class DecoderPrefillGraphCache(DecoderStepGraphCache):
             _refill(captured, "cross_lens", captured.cross_lens, cross.lens, _copy)
             _refill(captured, "cross_table", captured.cross_table, cross_table, self._fill_table)
         captured.graph.replay()
+        self.hits += 1
         return captured.hidden
 
     def release(self) -> None:
@@ -846,31 +1176,23 @@ class DecoderPrefillGraphCache(DecoderStepGraphCache):
             hidden: torch.Tensor = self._decoder.prefill_hidden(ids_buf, graph_state)
             return hidden
 
+        oom: Optional[str] = None
+        # The hidden is small -- ``(B, P, D)`` against the logits' ``(B, V)`` --
+        # so each key keeps its own, as the pool block the capture wrote.
+        hidden: List[torch.Tensor] = []
         try:
             # The warm-up writes the prompt's K/V into its pages; the replay
             # rewrites the same values from the same inputs.
             with torch.no_grad():
                 _run()
             torch.cuda.synchronize(device)
-            graph = torch.cuda.CUDAGraph()
-            with torch.no_grad():
-                ctx = torch.cuda.graph(graph, pool=self._pool)  # type: ignore[arg-type]
-                with capture_guard(), tvm_ffi.use_torch_stream(ctx):
-                    hidden_buf = _run()
+            graph = self._record(lambda: hidden.append(_run()))
         except torch.cuda.OutOfMemoryError as exc:
-            self._disabled = True
-            recover_from_failed_capture(device, self._pool)
-            self._pool = None
-            torch.cuda.empty_cache()
-            logger.warning(
-                "decoder prefill graph capture ran out of memory at rows=%d (%s); "
-                "prefill graphs are off for this engine",
-                rows,
-                exc,
-            )
-            return None
+            oom = str(exc)
         except Exception as exc:  # pragma: no cover - capture is best-effort
             self._prefill_failed.add(key)
+            self.capture_failures += 1
+            self.fallback_failed += 1
             recover_from_failed_capture(device, self._pool)
             self._pool = torch.cuda.graph_pool_handle()
             logger.warning(
@@ -881,13 +1203,25 @@ class DecoderPrefillGraphCache(DecoderStepGraphCache):
                 exc,
             )
             return None
+        if oom is not None:
+            held = len(self._prefills)
+            self._disable_after_oom(device)
+            logger.warning(
+                "decoder prefill graph capture ran out of memory at rows=%d (%s); "
+                "prefill graphs are off for this engine and the %d prefill(s) already "
+                "captured are released",
+                rows,
+                oom,
+                held,
+            )
+            return None
         logger.info("captured decoder prefill: rows=%d prompt=%d", rows, prompt)
         return _Prefill(
             graph=graph,
             ids=ids_buf,
             lens=lens_buf,
             table=table_buf,
-            hidden=hidden_buf,
+            hidden=hidden[0],
             starts=starts_buf,
             cross_lens=cross_lens_buf,
             cross_table=cross_table_buf,

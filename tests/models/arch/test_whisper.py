@@ -829,6 +829,62 @@ class TestWhisperLoopGraphs:
         _drive_to_finals(strat, [None, 5, 9], self._enc(strat, 3))
         assert mgr.pool.num_free_blocks == free0 and mgr.num_active() == 0
 
+    def test_the_three_caches_take_one_limit_and_the_slot_count(self):
+        """``step_graph_max_captures`` is how many shapes *each* cache keeps.
+
+        The loop cache used to take four times it, which at a limit sized for a
+        server's shapes would be thousands of eight-step graphs.  And each cache
+        is told the widest group admission can form, so the logits buffer its
+        shapes share is allocated once, at that width.
+        """
+        if not torch.cuda.is_available():
+            pytest.skip("needs CUDA")
+        strat = _loop_strategy(8)
+        strat.options = replace(strat.options, step_graph_max_captures=7)
+        _drive_to_finals(strat, [None, 5, 9], self._enc(strat, 3))
+        caches = [strat._step_graphs(), strat._loop_cache(), strat._prefill_cache()]
+        assert all(cache is not None for cache in caches)
+        assert [cache._max_captures for cache in caches] == [7, 7, 7]  # noqa: SLF001
+        assert [cache._rows_hint for cache in caches] == [8, 8, 8]  # max_decode_slots
+        loops = strat._loop_graphs
+        assert loops.num_captured > 1
+        vocab, fp16 = strat._mcfg.vocab_size, 2
+        assert loops.stats()["io_bytes"] == 8 * vocab * fp16, "a loop kept logits of its own"
+
+    def test_a_step_that_captured_is_not_a_timing_sample_even_when_it_replaced_a_shape(self):
+        """Whether a width loops is decided from timed single steps, and a step
+        that captured its graph spent its host time capturing: two of those once
+        made Qwen2-Audio's steps look host-bound.  A capture that takes another
+        shape's place leaves the number of shapes held where it was, so the
+        strategy has to ask whether a capture was *tried*, not count the shapes.
+        """
+        if not torch.cuda.is_available():
+            pytest.skip("needs CUDA")
+        strat = _loop_strategy(8, suppress_eos=True)
+        strat._loop_verdict = {}  # undecided, so single steps are timed
+        _begin(strat, _capped_requests([None, None]), self._enc(strat, 2))
+        (group,) = strat._groups
+        graphs = strat._step_graphs()
+        strat._advance_group_once(group, [])
+        assert graphs.capture_attempts == 1 and group.timed_step is None  # it captured
+        strat._advance_group_once(group, [])
+        assert group.timed_step is not None  # a replay: a sample
+        step = strat._step
+
+        def replacing(tokens, state):
+            graphs.capture_attempts += 1  # as a capture inside this step would
+            return step(tokens, state)
+
+        strat._step = replacing
+        held = graphs.num_captured
+        strat._advance_group_once(group, [])
+        assert graphs.num_captured == held
+        assert group.timed_step is None, "a step that captured was timed as a sample"
+        strat._step = step
+        for request in list(group.requests):
+            strat.free_session(request)
+        assert strat.kv_manager().num_active() == 0
+
     def test_a_batch_joining_a_group_its_loop_has_ended_decodes(self):
         """The join reads the loop in flight first, and that can end every row
         the group had.  The group then stayed on the queue with no row to launch,
@@ -874,7 +930,7 @@ class TestWhisperPrefillGraphs:
     """The prefill's prompt forward replayed from a graph must be the same prefill:
     the same logits, and the same K/V written, which the steps after it read."""
 
-    def _prefill_then_step(self, dec, mgr, enc, prompt, cache=None, steps=5):
+    def _prefill_then_step(self, dec, mgr, enc, prompt, cache=None, steps=5, allow_eager=False):
         with torch.no_grad():
             if cache is None:
                 logits, state = dec.prefill(
@@ -883,8 +939,11 @@ class TestWhisperPrefillGraphs:
             else:
                 state = dec.prefill_state(enc, prompt, capacity=40, kv_manager=mgr)
                 hidden = cache.prefill(prompt, state)
-                assert hidden is not None, "the prefill was not captured"
-                state["kv"].commit(prompt.size(1))
+                if hidden is None:  # as the strategy does for a shape not served
+                    assert allow_eager, "the prefill was not captured"
+                    hidden = dec.prefill_hidden(prompt, state)
+                else:
+                    state["kv"].commit(prompt.size(1))
                 logits = dec.project(hidden)
             out = [logits.float().cpu()]
             token = logits[:, -1].argmax(dim=-1)
@@ -907,6 +966,49 @@ class TestWhisperPrefillGraphs:
             for a, b in zip(want, got):
                 assert torch.equal(a, b)
         assert cache.num_captured == 2
+        assert mgr.num_active() == 0
+
+    @pytest.mark.filterwarnings("ignore:The CUDA Graph is empty")
+    def test_a_capture_out_of_memory_turns_the_cache_off_and_frees_its_graphs(self):
+        """A prefill capture that runs out of memory ends prefill graphs for the
+        engine.  The cache never replays again, so the graph it already holds
+        goes back with its pool, where the eager prefills that now serve every
+        shape can use the memory; they return what they always did."""
+        from oasr.engine.decoder_graph import DecoderPrefillGraphCache
+
+        dec, mgr, enc, prompt, _ = TestWhisperStepGraphs._setup(rows=3)
+        want = [self._prefill_then_step(dec, mgr, enc[:rows], prompt[:rows]) for rows in (3, 2, 3)]
+        cache = DecoderPrefillGraphCache(dec, mgr)
+        seen = {}
+        real = dec.prefill_hidden
+
+        def prefill_hidden(ids, state):
+            if ids.size(0) == 2 and torch.cuda.is_current_stream_capturing():
+                seen["held"] = torch.cuda.memory_reserved()
+                raise torch.cuda.OutOfMemoryError("simulated: the capture outgrew the card")
+            if "held" in seen and "after" not in seen:
+                seen["after"] = torch.cuda.memory_reserved()
+            return real(ids, state)
+
+        dec.prefill_hidden = prefill_hidden
+        try:
+            got = [
+                self._prefill_then_step(
+                    dec, mgr, enc[:rows], prompt[:rows], cache, allow_eager=True
+                )
+                for rows in (3, 2, 3)
+            ]
+        finally:
+            dec.prefill_hidden = real
+        for want_rows, got_rows in zip(want, got):
+            for a, b in zip(want_rows, got_rows):
+                assert torch.equal(a, b)
+        # Three rows replayed; two rows ran out of memory capturing; three rows
+        # again found the cache off.
+        assert cache.captures == 1 and cache.hits == 1
+        assert cache.fallback_disabled == 2
+        assert cache.num_captured == 0 and cache.stats()["io_bytes"] == 0
+        assert seen["after"] < seen["held"], "the graph pool is still reserved"
         assert mgr.num_active() == 0
 
     def test_the_memory_probe_leaves_the_graphs_undecided(self):

@@ -31,6 +31,13 @@ from oasr.engine.capture_recovery import (
     recover_from_failed_capture,
     restore_rng_after_failed_capture,
 )
+from oasr.engine.decoder_graph import (
+    DEFAULT_MAX_CAPTURES,
+    REPLACE_AFTER_MISSES,
+    DecoderLoopGraphCache,
+    DecoderPrefillGraphCache,
+    DecoderStepGraphCache,
+)
 from oasr.engine.graph_cache import (
     CACHE_BUCKET_KNEE,
     cache_bucket_ladder,
@@ -1408,6 +1415,193 @@ class TestStrategyGraphRelease:
                 "super().shutdown()" in source or "self.release_graphs()" in source
             ), f"{cls.__name__}.shutdown releases nothing DecodeStrategy.shutdown would"
         assert overriding, "no family overrides shutdown, so this checked nothing"
+
+
+class _CountedGraph:
+    """Stands in for a captured graph: all the bookkeeping ever asks of one."""
+
+    def __init__(self):
+        self.resets = 0
+
+    def reset(self):
+        self.resets += 1
+
+
+class TestADecodeGraphCacheKeepsTheShapesInUse:
+    """Which decoder shapes a full cache holds, and what it does with the rest.
+
+    A decode step's shape is ``(rows, block-table width bucket)`` with rows
+    exact, so a server reaches hundreds of them, and a shape the cache does not
+    hold steps eager at about twice a replay's cost.  The cache used to stop at
+    the first 64 it met and refuse every other for the life of the process:
+    measured on Qwen2-Audio-7B, 9-55 % of the steps ran eager from the first
+    minute on, and nothing but one INFO line said so.
+
+    Two things can go wrong with the obvious fix, and these pin both.  A cache
+    that never lets go serves whatever the first minutes of traffic brought.
+    One that lets go on every miss captures on every step as soon as more shapes
+    are live than it holds, and a capture costs several eager steps.  So a new
+    shape replaces the least recently replayed one only once it has been asked
+    for ``REPLACE_AFTER_MISSES`` times while that one sat unused.
+
+    CPU-only: the bookkeeping, with stand-ins for the captures.  The graphs
+    themselves are replayed against the eager step in
+    ``test_speech_llm.py::TestStepGraphs``.
+    """
+
+    @staticmethod
+    def _cache(max_captures, cls=DecoderStepGraphCache, **kw):
+        # A pool handle of its own, so that nothing here needs a device.
+        return cls(object(), object(), max_captures=max_captures, pool=(0, 0), **kw)
+
+    @staticmethod
+    def _ask(cache, key, *, failed=(), takes=True):
+        """Look ``key`` up once; whether a replay would have served the step."""
+        captured = []
+
+        def capture():
+            if not takes:
+                return None
+            from types import SimpleNamespace
+
+            captured.append(SimpleNamespace(graph=_CountedGraph(), lens=torch.zeros(1), used=0))
+            return captured[0]
+
+        return cache._obtain(cache._live(), set(failed), key, capture) is not None
+
+    def test_below_the_limit_a_shape_is_captured_the_first_time_it_is_asked_for(self):
+        cache = self._cache(3)
+        assert [self._ask(cache, key) for key in "abca"] == [True] * 4
+        assert cache.captures == 3 and cache.num_captured == 3
+        assert cache.evictions == 0 and cache.fallback_saturated == 0
+
+    def test_a_shape_asked_for_often_enough_replaces_the_least_recently_replayed(self):
+        cache = self._cache(2)
+        for key in "aba":  # ``b`` is now the one replayed longest ago
+            assert self._ask(cache, key)
+        coldest = cache._live()["b"].graph
+        refused = [self._ask(cache, "c") for _ in range(REPLACE_AFTER_MISSES - 1)]
+        assert refused == [False] * (REPLACE_AFTER_MISSES - 1)
+        assert cache.num_captured == 2 and coldest.resets == 0
+        assert self._ask(cache, "c"), "a shape that kept being asked for never got a place"
+        assert list(cache._live()) == ["a", "c"]
+        assert coldest.resets == 1, "the replaced graph kept the driver's memory"
+        assert cache.evictions == 1 and cache.captures == 3
+        assert cache.fallback_saturated == REPLACE_AFTER_MISSES - 1
+        assert self._ask(cache, "c") and self._ask(cache, "a")
+
+    @pytest.mark.parametrize("live_shapes", [3, 5, 17])
+    def test_shapes_that_take_turns_never_replace_each_other(self, live_shapes):
+        """More shapes in use than the cache holds, each as often as the others.
+
+        Every capture replays between two misses of any other shape, so no shape
+        is asked for twice while a capture sat unused, and the cache keeps what
+        it has.  Replacing on the first miss would capture on every step here.
+        """
+        cache = self._cache(2)
+        keys = list(range(live_shapes))
+        rounds = 4 * REPLACE_AFTER_MISSES
+        served = [[self._ask(cache, key) for key in keys] for _ in range(rounds)]
+        assert all(row == [True, True] + [False] * (live_shapes - 2) for row in served)
+        assert cache.captures == 2 and cache.evictions == 0
+        assert cache.fallback_saturated == rounds * (live_shapes - 2)
+        assert cache.hits == 0  # counted where the graph replays, which nothing here does
+
+    def test_a_replay_of_the_coldest_capture_starts_the_count_again(self):
+        cache = self._cache(1)
+        assert self._ask(cache, "a")
+        for _ in range(2):
+            for _ in range(REPLACE_AFTER_MISSES - 1):
+                assert not self._ask(cache, "b")
+            assert self._ask(cache, "a")  # in use again: ``b`` has not earned its place
+        assert cache.evictions == 0
+        for _ in range(REPLACE_AFTER_MISSES - 1):
+            assert not self._ask(cache, "b")
+        assert self._ask(cache, "b") and cache.evictions == 1
+
+    def test_the_count_is_per_shape(self):
+        """Two new shapes share the misses between them; neither borrows the other's."""
+        cache = self._cache(1)
+        assert self._ask(cache, "a")
+        asked = []
+        for _ in range(REPLACE_AFTER_MISSES - 1):
+            asked += [self._ask(cache, "b"), self._ask(cache, "c")]
+        assert asked == [False] * len(asked) and cache.evictions == 0
+        assert self._ask(cache, "b") and list(cache._live()) == ["b"]
+        # ``c`` was asked for while ``a`` sat unused, not while ``b`` has: its
+        # count starts again against the capture that is now the coldest.
+        assert not self._ask(cache, "c")
+
+    def test_the_counts_are_bounded_and_dropping_them_only_delays_a_replacement(self, monkeypatch):
+        """A full cache counts the asks of every shape it turns away, and the
+        shapes a server can ask for are not bounded by the cache's size."""
+        from oasr.engine import decoder_graph
+
+        monkeypatch.setattr(decoder_graph, "_TRACKED_MISSES", 3)
+        cache = self._cache(1)
+        assert self._ask(cache, "a")
+        for key in range(50):
+            assert not self._ask(cache, key)
+            assert len(cache._misses) <= 3
+        for _ in range(REPLACE_AFTER_MISSES - 1):
+            assert not self._ask(cache, "b")
+        assert self._ask(cache, "b") and cache.evictions == 1
+
+    def test_a_shape_whose_capture_failed_is_not_tried_again(self):
+        cache = self._cache(2)
+        assert not self._ask(cache, "a", failed={"a"})
+        assert cache.capture_attempts == 0 and cache.fallback_failed == 1
+
+    def test_a_capture_that_gives_up_holds_no_place(self):
+        cache = self._cache(1)
+        assert not self._ask(cache, "a", takes=False)
+        assert cache.capture_attempts == 1 and cache.captures == 0 and cache.num_captured == 0
+        assert self._ask(cache, "b") and cache.num_captured == 1
+
+    def test_every_call_not_served_is_counted_under_one_cause(self):
+        cache = self._cache(1)
+        assert cache.step(torch.zeros(1), {"kv": object()}) is None  # not a paged state
+        assert self._ask(cache, "a") and not self._ask(cache, "b")
+        assert not self._ask(cache, "c", failed={"c"})
+        cache._disabled = True
+        assert cache.step(torch.zeros(1), {"kv": object()}) is None
+        stats = cache.stats()
+        assert {k: v for k, v in stats.items() if k.startswith("fallback_")} == {
+            "fallback_uncapturable": 1.0,
+            "fallback_saturated": 1.0,
+            "fallback_failed": 1.0,
+            "fallback_disabled": 1.0,
+        }
+        assert stats["captured_shapes"] == 1.0 and stats["captures"] == 1.0
+
+    @pytest.mark.parametrize(
+        "cls,kw",
+        [
+            (DecoderStepGraphCache, {}),
+            (DecoderLoopGraphCache, {"logits_filter": lambda logits, fresh: logits}),
+            (DecoderPrefillGraphCache, {}),
+        ],
+    )
+    def test_the_three_caches_follow_the_one_rule(self, cls, kw):
+        """Steps, loops and prefills each keep their own shapes, by the same rule."""
+        cache = self._cache(1, cls=cls, **kw)
+        assert self._ask(cache, "a") and cache.num_captured == 1
+        for _ in range(REPLACE_AFTER_MISSES - 1):
+            assert not self._ask(cache, "b")
+        assert self._ask(cache, "b") and list(cache._live()) == ["b"]
+        assert cache.evictions == 1 and cache.stats()["captured_shapes"] == 1.0
+        cache.release()
+        assert cache.num_captured == 0 and cache.captures == 2  # totals outlive a release
+
+    def test_the_option_ships_the_limit_the_caches_default_to(self):
+        """One number: a strategy built without the option and a cache built
+        without the argument must not disagree about how many shapes fit."""
+        from oasr.engine.decode.incremental import ArOptions
+
+        assert ArOptions().step_graph_max_captures == DEFAULT_MAX_CAPTURES
+        # Wide enough for a server's shapes: its decode slots times the width
+        # buckets its rows span (64 x 7 measured on Qwen2-Audio-7B).
+        assert DEFAULT_MAX_CAPTURES >= 64 * 8
 
 
 @pytest.mark.cuda

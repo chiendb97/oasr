@@ -427,6 +427,16 @@ extension cookbook for each axis.
 - **Retrying a capture that already failed.** Capture costs a warm-up forward before it records
   anything, then runs eager regardless — strictly worse than never trying. Remember the failed
   shape; treat an OOM as a fact about the process and stop capturing (`DecoderStepGraphCache`).
+- **A shape cache that keeps the first shapes it met, or one that replaces on every miss.** A
+  decoder step keys on exact rows and a width bucket, so a server reaches hundreds of shapes.
+  A cache of 64 that only refused was full in the first minute, and 9-55 % of Qwen2-Audio's
+  steps then ran eager for the life of the process, behind one INFO line. Replacing on the
+  first miss is the opposite trap: with more shapes live than the cache holds it captures on
+  every step, at several eager steps each. `DecoderStepGraphCache` replaces the least recently
+  replayed shape only for one asked for `REPLACE_AFTER_MISSES` times while it sat unused, and
+  counts every step it does not serve by cause (`stats()`). And size a per-shape output by
+  what the cache holds at its limit: one `(rows, V)` logits buffer per shape was all the
+  tensor memory a shape held, so the shapes share one.
 - **A paged block table whose width is not a whole number of K tiles.** The fused kernel's
   paged loader walks `N_BLOCK // block_size` pages per K tile *unpredicated*, so a short table
   reads its last tile past the tensor and dereferences whatever followed as a page id. Only
