@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from typing import (
+    Any,
     Callable,
     ContextManager,
     Dict,
@@ -46,6 +47,21 @@ from .streaming_backend import StreamingEncoderBackend, build_streaming_backend
 logger = logging.getLogger(__name__)
 
 
+def packs_offline(config: Any, encoder: Any, consumes: str, incremental: bool = False) -> bool:
+    """Whether an engine runs its offline micro-batches as packed rows.
+
+    It was asked to, its encoder can, and its decode family reads one tensor of
+    the forward in one shot: the head's log-probs, or the hidden states.  A family
+    that reads both, or that prefills a decoder from the hidden states over
+    several ticks (``incremental``), takes the padded forward.
+    """
+    return bool(
+        getattr(config, "enable_sequence_packing", False)
+        and (consumes == "log_probs" or (consumes == "hidden" and not incremental))
+        and getattr(encoder, "supports_packing", False)
+    )
+
+
 class ModelRunner:
     """Wraps a :class:`~oasr.models.base.BaseAsrModel` execution.
 
@@ -73,6 +89,7 @@ class ModelRunner:
         *,
         graph_pool: Optional[Tuple[int, int]] = None,
         consumes: str = "log_probs",
+        incremental: bool = False,
     ) -> None:
         self._model = model
         self._config = config
@@ -83,14 +100,8 @@ class ModelRunner:
         #: integers from tensor shapes, never a device read.  The packed
         #: forward is not counted here; its caller knows its valid frames.
         self.offline_encoded_frames = 0
-        #: Whether the offline forward is the packed one: the engine packs, and
-        #: the decode family consumes the head's log-probs, which is the forward
-        #: packing serves (the engine refuses an encoder that cannot pack).
-        self._packs = bool(
-            getattr(config, "enable_sequence_packing", False)
-            and consumes == "log_probs"
-            and getattr(model.encoder, "supports_packing", False)
-        )
+        #: Whether the offline forward is the packed one (:func:`packs_offline`).
+        self._packs = packs_offline(config, model.encoder, consumes, incremental)
 
         # Pick the streaming runtime from the encoder's declared cache model.
         # ``consumes`` (the active decode strategy's declared input) routes the
@@ -136,6 +147,7 @@ class ModelRunner:
                     max_captures=config.offline_graph_max_captures,
                     capture_after=config.offline_graph_capture_after,
                     evict_lru=config.offline_graph_evict,
+                    encoder_only=consumes == "hidden",
                 )
             elif device.type == "cuda":
                 # A fixed-window frontend (``whisper_logmel``, shared by
@@ -188,7 +200,7 @@ class ModelRunner:
 
     @property
     def packs_offline(self) -> bool:
-        """Whether the offline forward is the packed one (:meth:`forward_offline_packed`)."""
+        """Whether the offline forward is a packed one (:func:`packs_offline`)."""
         return self._packs
 
     @property
@@ -316,6 +328,28 @@ class ModelRunner:
         captured shape; otherwise run eagerly, which the cache counts.
         """
         return self._offline(FUSED, self._model.forward_offline, features, lengths, conditioning)
+
+    @torch.no_grad()
+    def encode_offline_packed(
+        self,
+        features: torch.Tensor,
+        lengths: torch.Tensor,
+        host_lengths: Optional[Sequence[int]] = None,
+        conditioning: Optional[Mapping[str, torch.Tensor]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """:meth:`encode_offline` by the packed forward, the hidden zero past each length.
+
+        As :meth:`forward_offline_packed`, for a decode family that consumes the
+        hidden states; ``conditioning`` is per batch row, and runs eager.
+        """
+        cache = self._packed_graphs
+        if cache is not None:
+            served = cache.run(features, lengths, host_lengths, conditioning)
+            if served is not None:
+                return served
+        return self._model.encode_offline_packed(
+            features, lengths, host_lengths, **(conditioning or {})
+        )
 
     @torch.no_grad()
     def forward_offline_packed(

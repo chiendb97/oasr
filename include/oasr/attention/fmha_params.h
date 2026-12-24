@@ -93,6 +93,10 @@ struct FmhaArguments {
     //! `bias_offsets[s]`.  64-bit, because the buffer is `sum_s H * T_s^2`
     //! elements and 256 segments of 1024 frames at 8 heads is already 2^31.
     int64_t const* bias_offsets = nullptr;
+    //! The bias's batch mode is indexed by packed query row, not by segment:
+    //! segment `s` reads the plane at `cu_seqlens_q[s]`.  What lets a view of
+    //! scores computed once per packed row serve as every segment's plane.
+    bool bias_by_row = false;
 
     //! Paged KV.  Null when the K/V above are dense.
     int32_t const* ptr_pagetable = nullptr;
@@ -162,6 +166,7 @@ struct FmhaParams {
     ShapeBias shape_bias;
     StrideBias stride_bias;
     int64_t const* bias_offsets;
+    bool bias_by_row;
     //! True when a bias row can be read as 32-bit pairs: the row stride is an
     //! even number of elements and the column stride is 1.  A CTA-uniform
     //! runtime bool rather than a template parameter, because the vectorised
@@ -221,12 +226,13 @@ FmhaParams<Element> to_underlying_arguments(FmhaArguments<Element> const& args) 
     // style view passing the test and issuing a misaligned 32-bit load.  A
     // packed bias's strides are all zero here (they are per segment), so for
     // it this is the base's alignment alone, and the mainloop ANDs in the
-    // segment's own offset and row length.
+    // segment's own offset and row length.  A bias by packed row may have an odd
+    // batch stride: the mainloop checks the address of the plane it reads.
     bool const bias_vec = args.ptr_bias != nullptr &&
                           (cute::get<1>(args.stride_bias) == 1) &&
                           ((cute::get<0>(args.stride_bias) % 2) == 0) &&
                           ((cute::get<2>(args.stride_bias) % 2) == 0) &&
-                          ((cute::get<3>(args.stride_bias) % 2) == 0) &&
+                          (args.bias_by_row || (cute::get<3>(args.stride_bias) % 2) == 0) &&
                           ((reinterpret_cast<uintptr_t>(args.ptr_bias) % 4) == 0);
     return FmhaParams<Element>{
         args.ptr_q,
@@ -243,6 +249,7 @@ FmhaParams<Element> to_underlying_arguments(FmhaArguments<Element> const& args) 
         args.shape_bias,
         args.stride_bias,
         args.bias_offsets,
+        args.bias_by_row,
         bias_vec,
         args.ptr_pagetable,
         args.shape_pagetable,

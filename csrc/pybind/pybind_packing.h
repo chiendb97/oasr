@@ -31,12 +31,13 @@ inline void registerPackingBindings(py::module_& m) {
     pm.def(
         "packed_extent",
         [](const std::vector<int64_t>& lengths, int64_t input_width, int64_t rate,
-           const oasr::packing::ConvSpecs& specs) {
+           const oasr::packing::ConvSpecs& specs, int64_t gap) {
             TORCH_CHECK(rate >= 1, "rate must be positive, got ", rate);
+            TORCH_CHECK(gap >= 0, "gap must not be negative, got ", gap);
             for (const auto& [kernel, stride] : specs) {
                 TORCH_CHECK(stride >= 1, "a stem stride must be positive, got ", stride);
             }
-            const auto ext = oasr::packing::packedExtent(lengths, input_width, rate, specs);
+            const auto ext = oasr::packing::packedExtent(lengths, input_width, rate, specs, gap);
             auto array = [](const std::vector<int64_t>& v) {
                 return Int64Array(static_cast<py::ssize_t>(v.size()), v.data());
             };
@@ -44,17 +45,20 @@ inline void registerPackingBindings(py::module_& m) {
                                   ext.num_tokens, ext.max_seg_len, ext.input_frames, ext.out_width);
         },
         py::arg("lengths"), py::arg("input_width"), py::arg("rate"), py::arg("conv_specs"),
+        py::arg("gap") = 0,
         R"doc(The packed extent of rows of ``lengths`` input frames.
 
 Returns ``(lengths, out_frames, rows, num_tokens, max_seg_len, input_frames,
 out_width)``: the fields of ``PackedExtent``, as its numpy reference computes
-them for a stem of valid convolutions ``conv_specs`` = ``[(kernel, stride), ...]``.)doc");
+them for a stem of valid convolutions ``conv_specs`` = ``[(kernel, stride), ...]``,
+the segments ``gap`` output slots apart.)doc");
 
     pm.def(
         "fill_layout",
         [](const Int64Array& lengths, const Int64Array& out_frames, const Int64Array& rows,
            int64_t input_width, int64_t rate, int64_t out_width, int64_t tokens, int64_t segments,
-           int64_t rows_cap, int64_t input_frames, int64_t seg_len, torch::Tensor words) {
+           int64_t rows_cap, int64_t input_frames, int64_t seg_len, torch::Tensor words,
+           int64_t gap, const oasr::packing::ConvSpecs& specs) {
             TORCH_CHECK(words.device().is_cpu() && words.scalar_type() == torch::kInt64 &&
                             words.is_contiguous(),
                         "words must be a contiguous CPU int64 tensor");
@@ -64,7 +68,17 @@ them for a stem of valid convolutions ``conv_specs`` = ``[(kernel, stride), ...]
             const int64_t batch = lengths.shape(0);
             const int64_t num_rows = rows.shape(0);
             TORCH_CHECK(out_frames.shape(0) == batch, "one out_frames entry per row");
-            const oasr::packing::LayoutDims dims{tokens, segments, rows_cap, input_frames, seg_len};
+            // A gapped stem's stages halve the row, down to the encoder's frames.
+            const int64_t levels = gap > 0 ? static_cast<int64_t>(specs.size()) : 0;
+            int64_t strides = 1;
+            for (int64_t l = 0; l < levels; ++l) {
+                TORCH_CHECK(specs[l].second == 2, "a gapped stem's stages have stride 2");
+                strides *= 2;
+            }
+            TORCH_CHECK(gap >= 0 && (gap == 0 || strides == rate),
+                        "a gapped stem's strides must multiply to its rate");
+            const oasr::packing::LayoutDims dims{tokens,       segments, rows_cap,
+                                                 input_frames, seg_len,  levels};
             TORCH_CHECK(words.numel() >= oasr::packing::layoutWords(dims), "a layout needs ",
                         oasr::packing::layoutWords(dims), " int64 words, got ", words.numel());
             // Every extent the fill writes through, checked before it writes: a
@@ -73,7 +87,7 @@ them for a stem of valid convolutions ``conv_specs`` = ``[(kernel, stride), ...]
             const int64_t* out = out_frames.data();
             const int64_t* row = rows.data();
             int64_t n = 0;
-            int64_t frames = 0;
+            int64_t frames = rate * gap;
             for (int64_t s = 0; s < num_rows; ++s) {
                 TORCH_CHECK(row[s] >= 0 && row[s] < batch && (s == 0 || row[s] > row[s - 1]),
                             "rows must be increasing batch rows");
@@ -83,7 +97,11 @@ them for a stem of valid convolutions ``conv_specs`` = ``[(kernel, stride), ...]
                             "a row's encoder frames exceed the output width: ", out[row[s]], " > ",
                             out_width);
                 n += out[row[s]];
-                frames += (len[row[s]] + rate - 1) / rate * rate;
+                TORCH_CHECK(
+                    gap == 0 || oasr::packing::outputFrames(len[row[s]], specs) == out[row[s]],
+                    "a row's encoder frames are not its stem's");
+                frames +=
+                    gap > 0 ? rate * (out[row[s]] + gap) : (len[row[s]] + rate - 1) / rate * rate;
             }
             const int64_t pad = tokens - n;
             TORCH_CHECK(pad <= 0 || seg_len >= 1, "padding tokens need a segment length");
@@ -97,12 +115,13 @@ them for a stem of valid convolutions ``conv_specs`` = ``[(kernel, stride), ...]
             {
                 py::gil_scoped_release release;
                 oasr::packing::fillLayout(len, out, batch, row, num_rows, input_width, rate,
-                                          out_width, dims, dst);
+                                          out_width, dims, dst, gap, specs);
             }
         },
         py::arg("lengths"), py::arg("out_frames"), py::arg("rows"), py::arg("input_width"),
         py::arg("rate"), py::arg("out_width"), py::arg("tokens"), py::arg("segments"),
         py::arg("rows_cap"), py::arg("input_frames"), py::arg("seg_len"), py::arg("words"),
+        py::arg("gap") = 0, py::arg("conv_specs") = oasr::packing::ConvSpecs{},
         R"doc(Write a batch's packed layout into ``words``, as ``layout_from_extent``'s
 numpy reference lays it out at ``(tokens, segments, rows_cap, input_frames,
 seg_len)``.  ``lengths`` / ``out_frames`` / ``rows`` are a ``PackedExtent``'s.)doc");

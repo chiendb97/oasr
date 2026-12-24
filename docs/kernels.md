@@ -801,6 +801,14 @@ Its point is the broadcast: a per-key bias, one `(H, T)` row table expanded to
 per-segment form runs on `cxx` (`auto` routes it there) and `sdpa`; the CuTeDSL
 varlen kernel reads the packed form only, so `backend="cute"` refuses it.
 
+With `bias_by_row` the first axis of that strided form is the packed query row
+instead of the segment, `(total_q, H, rows, cols)`, and segment `s` reads the
+plane at `cu_seqlens_q[s]`. It serves a bias held once per packed row, such as
+Nemotron's scores by distance, as a view with no copy per segment. A segment whose
+plane starts at an odd element is read element by element rather than in pairs.
+`window_chunk` works as in `fmha`, its chunks counted from each segment's first
+row.
+
 **A per-key bias is read as one row.** A dense or per-segment bias whose row
 stride is zero (`row.expand(B, H, T_q, T_k)`) reaches the C++ kernels without a
 copy, and both collectives read one row of it per K tile instead of a

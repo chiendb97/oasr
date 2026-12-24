@@ -56,7 +56,7 @@ from .metrics import (
     EngineMetrics,
     build_metrics,
 )
-from .model_runner import ModelRunner
+from .model_runner import ModelRunner, packs_offline
 from .output_processor import OutputProcessor
 from .request import DecodingOptions, Request, RequestOutput
 from .scheduler import Scheduler
@@ -283,34 +283,8 @@ class ASREngine:
                 "synchronous AR decoding (AED/LLM) is not genuinely streamable. "
                 "Use service_mode='offline'."
             )
-        if config.enable_sequence_packing and consumes in ("hidden", "both"):
-            logger.warning(
-                "enable_sequence_packing is ignored for decode_method=%r: the "
-                "%s offline path runs the plain padded encode "
-                "(packed hidden is a planned multi-paradigm follow-up)",
-                decode_method,
-                "hidden-states" if consumes == "hidden" else "hidden+log-probs",
-            )
-        packing_encoder = getattr(model, "encoder", None)
-        if (
-            config.enable_sequence_packing
-            and consumes == "log_probs"
-            and not getattr(packing_encoder, "supports_packing", False)
-        ):
-            # Refused here rather than by the first request's forward.
-            raise ValueError(
-                f"enable_sequence_packing cannot serve {type(model).__name__}: its "
-                f"encoder ({type(packing_encoder).__name__}) declares no packed forward "
-                "for this configuration"
-            )
-        conditioned = tuple(getattr(model, "encoder_options", ()) or ())
-        if config.enable_sequence_packing and consumes == "log_probs" and conditioned:
-            # The packed forward takes no per-row conditioning, so it would
-            # decode every row under the model's default.
-            raise ValueError(
-                f"enable_sequence_packing cannot serve {type(model).__name__}: it "
-                f"conditions its encoder per request on {list(conditioned)}"
-            )
+        if config.enable_sequence_packing:
+            self._check_packing(model, strategy_cls, decode_method)
         # Size the paged KV pool from free VRAM when the operator left it to the
         # engine (``max_num_blocks=None``).  Must happen before the pool is
         # allocated, and after everything else that is already resident, so the
@@ -339,7 +313,12 @@ class ASREngine:
                 )
             cache_config = config.build_cache_config(cache_spec)
         self._model_runner = ModelRunner(
-            model, config, cache_config, graph_pool=self._graph_pool, consumes=consumes
+            model,
+            config,
+            cache_config,
+            graph_pool=self._graph_pool,
+            consumes=consumes,
+            incremental=strategy_cls.incremental,
         )
         # A packed forward computes no padded frame, so the scheduler's padding
         # guards would only narrow its batches.
@@ -2142,9 +2121,13 @@ class ASREngine:
             # requests take.
             if packs:
                 feats, lengths = self._fit_packed_budget(feats, lengths)
-                enc_out, out_len = self._model_runner.forward_offline_packed(
-                    feats, lengths, [int(t) for t in lengths.tolist()]
+                run = self._model_runner
+                packed = (
+                    run.encode_offline_packed
+                    if consumes == "hidden"
+                    else run.forward_offline_packed
                 )
+                enc_out, out_len = packed(feats, lengths, [int(t) for t in lengths.tolist()])
             elif consumes == "hidden":
                 enc_out, out_len = self._model_runner.encode_offline(feats, lengths)
             elif consumes == "both":
@@ -2170,6 +2153,48 @@ class ASREngine:
                 consumes,
             )
         torch.cuda.synchronize()
+
+    def _check_packing(self, model: Any, strategy_cls: Any, decode_method: str) -> None:
+        """Refuse or report an ``enable_sequence_packing`` this engine cannot serve.
+
+        A family that decodes the head's log-probs is refused: packing is the only
+        reason to set the flag there.  One that decodes the hidden states runs the
+        padded forward instead, with a warning naming what packing lacks -- on
+        Nemotron it depends on the GPU, and one configuration may serve several.
+        """
+        encoder = getattr(model, "encoder", None)
+        consumes = strategy_cls.consumes
+        conditioned = tuple(getattr(model, "encoder_options", ()) or ())
+        name = f"{type(model).__name__}'s encoder ({type(encoder).__name__})"
+        if consumes == "log_probs":
+            # Refused here rather than by the first request's forward.
+            if not getattr(encoder, "supports_packing", False):
+                raise ValueError(
+                    f"enable_sequence_packing cannot serve {type(model).__name__}: its "
+                    f"encoder ({type(encoder).__name__}) declares no packed forward "
+                    "for this configuration"
+                )
+            if conditioned:
+                # That forward takes no per-row conditioning, so it would decode
+                # every row under the model's default.
+                raise ValueError(
+                    f"enable_sequence_packing cannot serve {type(model).__name__}: it "
+                    f"conditions its encoder per request on {list(conditioned)}"
+                )
+            return
+        if packs_offline(self._config, encoder, consumes, strategy_cls.incremental):
+            if conditioned and not getattr(model, "packs_conditioning", False):
+                raise ValueError(
+                    f"enable_sequence_packing cannot serve {type(model).__name__}: it "
+                    f"conditions its encoder per request on {list(conditioned)}, which its "
+                    "packed forward does not take"
+                )
+            return
+        if consumes == "both" or strategy_cls.incremental:
+            why = f"decode_method={decode_method!r} takes the padded encode"
+        else:
+            why = f"{name} declares no packed forward for this configuration and device"
+        logger.warning("enable_sequence_packing is ignored: %s", why)
 
     def _fit_packed_budget(
         self, feats: torch.Tensor, lengths: torch.Tensor

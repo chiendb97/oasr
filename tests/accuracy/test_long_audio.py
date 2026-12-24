@@ -63,6 +63,7 @@ CASES = {
     "transducer": ("transducer", {}),
     "zipformer_streaming": ("zipformer_streaming", {}),
     "nemotron": ("nemotron", {}),
+    "nemotron_packed": ("nemotron", {"enable_sequence_packing": True}),
     "nemotron_streaming": ("nemotron_streaming", {}),
     "whisper_long_form": ("whisper", {"long_form": True}),
     "llm_long_form": ("llm", {"long_form": True}),

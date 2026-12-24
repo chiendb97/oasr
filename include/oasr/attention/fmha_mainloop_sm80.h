@@ -478,7 +478,8 @@ struct CollectiveFmhaMainloopSm80 {
                 Element const* base = params.ptr_bias + info.bias_offset;
                 if (!bias_packed) {
                     base += int64_t(bidh) * get<2>(params.stride_bias) +
-                            int64_t(bidb) * get<3>(params.stride_bias);
+                            int64_t(params.bias_by_row ? info.offset_q : bidb) *
+                                get<3>(params.stride_bias);
                 } else {
                     base += int64_t(bidh) * int64_t(info.seqlen_q) * int64_t(info.seqlen_k);
                 }
@@ -497,11 +498,14 @@ struct CollectiveFmhaMainloopSm80 {
         // to look at (its strides are all zero), is one term of it.  Dropping
         // that term issued 32-bit loads from a packed bias starting at an odd
         // element: `misaligned address`.  Note `bias_offset` is an element
-        // count, not a byte count.
+        // count, not a byte count.  A bias by packed row starts each segment's
+        // plane at a multiple of its batch stride, which may be odd.
         bool const bias_vectorizable =
             bias_packed ? (params.bias_vectorizable && (info.seqlen_k % 2) == 0 &&
                            (info.bias_offset % 2) == 0)
-                        : params.bias_vectorizable;
+                        : (params.bias_vectorizable &&
+                           (!params.bias_by_row ||
+                            (int64_t(info.offset_q) * get<3>(params.stride_bias)) % 2 == 0));
 
         cute::for_each(cute::make_int_sequence<kStages>{}, [&](auto stage) {
             static constexpr bool Is_first_stage = CUTE_STATIC_V(stage) == 0;

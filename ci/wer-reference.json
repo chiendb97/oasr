@@ -745,6 +745,32 @@
       "insertions": 11
     },
     {
+      "key": "nemotron_packed",
+      "asset": "NEMOTRON_CKPT",
+      "architecture": "nemotron-3.5-asr-streaming-0.6b (FastConformer RNNT), sequence-packed offline encoder",
+      "decode_method": null,
+      "enable_sequence_packing": true,
+      "dtype": "float16",
+      "max_batch_size": 16,
+      "metric": "wer",
+      "normalizer": "english",
+      "error_rate_pct": 2.62,
+      "ref_units": 3403,
+      "substitutions": 69,
+      "deletions": 9,
+      "insertions": 11,
+      "recorded_on": "2026-12-23",
+      "recorded_gpu": "NVIDIA H100 80GB HBM3 (sm_90)",
+      "recorded_with": "pytest 'tests/accuracy/test_accuracy.py::test_wer_has_not_regressed[nemotron_packed]' (set error_rate_pct to 0 and the failure prints the measured rate)",
+      "_comment": [
+        "The nemotron row's configuration with the encoder run as one gapless",
+        "row (enable_sequence_packing), replayed from a CUDA graph per token",
+        "bucket. The counts are the padded row's. Skipped on a GPU whose",
+        "attention kernel takes no window (sm_75, sm_100): it serves the padded",
+        "forward there."
+      ]
+    },
+    {
       "_comment": [
         "Recorded 2026-08-05. The STREAMING service mode on the same manifest and",
         "the same denominator as the offline `nemotron` row above, so the two are",

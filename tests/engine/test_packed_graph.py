@@ -69,8 +69,8 @@ def _eager_at_capacity(cache, model, lengths: Sequence[int], seed: int = 0):
     extent = enc.packed_extent(list(lengths), feats.size(1))
     cap = cache.capacity(cache.token_bucket(extent.num_tokens))
     layout = enc.packed_layout(extent, feats.device, cap)
-    row = feats.reshape(-1, feats.size(2)).index_select(0, layout.input_index).unsqueeze(0)
-    return cache._unpack(model.forward_packed_row(row, layout), layout, len(lengths))
+    out = model.forward_packed_row(layout.pack(feats), layout)
+    return layout.unpack(out), layout.out_lengths
 
 
 def _equal(a, b) -> bool:

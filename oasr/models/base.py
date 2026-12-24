@@ -924,6 +924,11 @@ class BaseAsrModel(nn.Module, ABC):
         hidden, masks = self.encoder(features, lengths)
         return hidden, self._lengths_from_mask(masks)
 
+    #: Whether :meth:`encode_offline_packed` and :meth:`encode_packed_row` take what
+    #: :meth:`encoder_conditioning` returns -- per batch row, and per token.  The
+    #: engine refuses to pack a model that conditions its encoder without it.
+    packs_conditioning: bool = False
+
     def encode_offline_packed(
         self,
         features: torch.Tensor,

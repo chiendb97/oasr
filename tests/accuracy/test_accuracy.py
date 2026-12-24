@@ -286,11 +286,13 @@ def test_wer_has_not_regressed(spec, device, tmp_path_factory):
 
     engine = ASREngine(EngineConfig(**cfg_kwargs))
     if spec.get("enable_sequence_packing"):
-        # Packing serves a decode family that reads log-probs, and is ignored
-        # (with a warning) by one that reads hidden states: a row of the second
-        # kind would measure the padded forward under the packed row's name.
-        consumes = engine._output_processor.strategy.consumes
-        assert consumes == "log_probs", f"{spec['key']} measured a padded forward"
+        # A GPU whose attention kernel takes no window serves the padded forward:
+        # the row would measure that under the packed name.  Anywhere else a
+        # packed row that does not pack is a routing bug, not a skip.
+        runner = engine._model_runner
+        if not runner._model.encoder.supports_packing:
+            pytest.skip(f"{spec['key']}: this GPU has no kernel for the packed forward")
+        assert runner.packs_offline, f"{spec['key']} measured a padded forward"
     quant = dict(spec.get("quantization") or {})
     if quant.get("scheme") or spec.get("quantize_recipe"):
         assert engine.quantization_info() is not None, f"{spec['key']} measured an fp model"

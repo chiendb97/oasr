@@ -297,6 +297,40 @@ class NemotronModel(BaseAsrModel):
         hidden, masks = self.encoder(features, lengths)
         return self._fuse_prompt(hidden, prompt_ids), self._lengths_from_mask(masks)
 
+    #: The prompt is one bias row per frame, so a packed row takes one per token.
+    packs_conditioning = True
+
+    def encode_packed_row(  # type: ignore[override]
+        self, row: torch.Tensor, layout: Any, prompt_ids: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """One packed input row → ``(1, N, C)`` prompt-fused hidden, every token's.
+
+        ``prompt_ids (N,)`` is each *token's* prompt slot (``layout.per_token`` of the
+        rows'); ``None`` gives them all :attr:`prompt_id`.
+        """
+        hidden = self.encoder.forward_packed_row(row, layout)
+        if prompt_ids is None:
+            return self._fuse_prompt(hidden)
+        # A token per batch row: the projector conditions row by row.
+        return self._fuse_prompt(hidden.transpose(0, 1), prompt_ids).transpose(0, 1)
+
+    def encode_offline_packed(  # type: ignore[override]
+        self,
+        features: torch.Tensor,
+        lengths: torch.Tensor,
+        host_lengths: Optional[Sequence[int]] = None,
+        prompt_ids: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """:meth:`encode_offline` as one packed row, the hidden zero past each length."""
+        if host_lengths is None:
+            host_lengths = [int(t) for t in lengths.tolist()]
+        extent = self.encoder.packed_extent(host_lengths, int(features.size(1)))
+        layout = self.encoder.packed_layout(extent, features.device)
+        if prompt_ids is not None:
+            prompt_ids = layout.per_token(prompt_ids)
+        hidden = self.encode_packed_row(layout.pack(features), layout, prompt_ids)
+        return layout.unpack(hidden), layout.out_lengths
+
     def encode_chunk_paged(
         self,
         input_features: torch.Tensor,

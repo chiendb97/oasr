@@ -1033,6 +1033,11 @@ holds counts as waiting and can be aborted.
    `max_packed_frames`, or a segment longer than `offline_graph_max_frames`
    gives.
 
+   For a family that decodes from the hidden states, the same cache captures the
+   encoder alone (`encoder_only`). A batch with per-row conditioning (a request
+   that names Nemotron's language) runs its capacity eagerly, as the padded
+   cache runs it eagerly.
+
    The capture modes, the cap, eviction, deferral, `capture_after` and the
    memory rule are the padded cache's. `stats()` reports the same counters, so
    the metrics are unchanged. The start-up plan is the whole ladder, captured

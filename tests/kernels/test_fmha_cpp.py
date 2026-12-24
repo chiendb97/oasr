@@ -457,13 +457,13 @@ def _dense_call(q=None, k=None, v=None, out=None, bias=None, seqlens=None, block
     return lambda: fn(out, q, k, v, bias, seqlens, None, block_table, 0.125, -1, -1, 1, 0)
 
 
-def _varlen_call(q=None, cu=None, bias=None, offsets=None):
+def _varlen_call(q=None, cu=None, bias=None, offsets=None, chunk=1, by_row=False):
     q = _t(24, 2, 64) if q is None else q
     k, v = _t(24, 2, q.size(2)), _t(24, 2, q.size(2))
     cu = _lens(0, 8, 24) if cu is None else cu
     fn = _module(has_bias=bias is not None, varlen=True)
     out = torch.empty_like(q)
-    return lambda: fn(out, q, k, v, bias, offsets, cu, cu, 16, 16, 0.125, -1, -1)
+    return lambda: fn(out, q, k, v, bias, offsets, cu, cu, 16, 16, 0.125, -1, -1, chunk, by_row)
 
 
 def _split_call(q=None, o_partial=None):
@@ -573,6 +573,13 @@ _REFUSALS = [
         ),
         "must be contiguous",
     ),
+    ("window_chunk_zero", lambda: _varlen_call(chunk=0), "a window chunk is at least one"),
+    ("by_row_without_a_bias", lambda: _varlen_call(by_row=True), "describes a strided bias"),
+    (
+        "by_row_with_a_plane_per_segment",
+        lambda: _varlen_call(bias=_t(2, 2, 16, 16), by_row=True),
+        "bias must be (B, H, T_q, T_k) with q's B = 24",
+    ),
     (
         "split_workspace_strided",
         lambda: _split_call(o_partial=torch.empty(2, 1, 2, 1, 128, device="cuda")[..., ::2]),
@@ -619,6 +626,7 @@ class TestTheLauncherRefusesWhatItCannotAddress:
             _dense_call(bias=_t(2, 2, 16, 16), seqlens=_lens(16, 9)),
             _varlen_call(),
             _varlen_call(bias=flat, offsets=_lens(*offs, dtype=torch.int64)),
+            _varlen_call(bias=_t(24, 2, 16, 16), chunk=4, by_row=True),
             _split_call(),
             _paged_call(torch.zeros(2, 1, dtype=torch.int32, device="cuda")),
         ):
@@ -1096,6 +1104,87 @@ class TestVarlenIsTheDenseKernel:
                 rtol=0,
                 msg=f"segment {s} of {lens}: packed bias read with the wrong stride",
             )
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("chunk,left", [(1, 9), (4, 8), (4, 56), (7, 14)])
+    @pytest.mark.parametrize("lens", [[8, 13, 64], [33, 1, 70, 150], [5, 0, 129, 6]])
+    def test_a_chunked_window_and_a_bias_by_row(
+        self, fmha_cxx, fmha_varlen_cxx, lens, chunk, left, dtype
+    ):
+        """Nemotron's packed attention: chunks counted from each segment's first
+        row, and a bias that is a skewed view of scores held once per packed row.
+
+        Segment ``s`` reads the plane at ``cu_seqlens_q[s]``, whose base is an odd
+        element for some segments and an even one for others (the view's plane
+        stride is odd), so both reads of the bias are taken.  Compared with the
+        same rows run dense, and with the reference lane.
+        """
+        H, D, width = 4, 64, 73
+        q, k, v, cu_q, cu_k, _b, _o = _pack(lens, lens, H, H, D, seed=sum(lens) + chunk)
+        q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
+        n, longest = q.size(0), max(lens)
+        assert {int(c) % 2 for c in cu_q[:-1]} == {0, 1}
+        g = torch.Generator(device="cuda").manual_seed(5)
+        scores = torch.randn(
+            H, n + longest, width, device="cuda", dtype=torch.float32, generator=g
+        ).to(dtype)
+        reach = 64
+        bias = scores.as_strided(
+            (n, H, longest, longest), (width, (n + longest) * width, width - 1, 1), reach
+        )
+        window = {"window_left": left, "window_right": 0, "window_chunk": chunk}
+        kw = {
+            "softmax_scale": 0.125,
+            "cu_seqlens_q": cu_q,
+            "cu_seqlens_k": cu_k,
+            "max_seqlen_q": longest,
+            "max_seqlen_k": longest,
+            "attn_bias": bias,
+            "bias_by_row": True,
+            **window,
+        }
+        got = fmha_varlen_cxx(q, k, v, **kw)
+        for s, (a, b) in enumerate(zip(cu_q[:-1].tolist(), cu_q[1:].tolist())):
+            if a == b:
+                continue
+            row = lambda t: t[a:b].transpose(0, 1).unsqueeze(0)  # noqa: B023, E731
+            # Column ``p`` of a row's scores is its key ``reach - p`` rows back.
+            i, j = torch.meshgrid(*[torch.arange(b - a, device="cuda")] * 2, indexing="ij")
+            column = reach - (i - j)
+            seen = (column >= 0) & (column < width)
+            own = scores[:, a:b].gather(2, column.clamp(0, width - 1).expand(H, -1, -1))
+            want = fmha_cxx(
+                row(q),
+                row(k),
+                row(v),
+                softmax_scale=0.125,
+                attn_bias=(own * seen).unsqueeze(0),
+                **window,
+            )
+            # The dense call may run the Hopper kernel, whose tiles differ.
+            torch.testing.assert_close(row(got), want, **FMHA_TOL, msg=f"segment {s} of {lens}")
+        from oasr.functionals.attention import fmha_varlen
+
+        torch.testing.assert_close(got, fmha_varlen(q, k, v, backend="sdpa", **kw), **FMHA_TOL)
+
+    def test_a_bias_by_row_is_refused_where_it_means_nothing(self, fmha_varlen_cxx):
+        q, k, v, cu_q, cu_k, flat, offs = _pack([8, 8], [8, 8], 4, 4, 64, seed=3, bias=True)
+        kw = {
+            "softmax_scale": 0.125,
+            "cu_seqlens_q": cu_q,
+            "cu_seqlens_k": cu_k,
+            "max_seqlen_q": 8,
+            "max_seqlen_k": 8,
+        }
+        with pytest.raises(ValueError, match="bias_by_row"):
+            fmha_varlen_cxx(q, k, v, bias_by_row=True, **kw)
+        with pytest.raises(ValueError, match="bias_by_row"):
+            fmha_varlen_cxx(q, k, v, attn_bias=flat, bias_offsets=offs, bias_by_row=True, **kw)
+        per_segment = q.new_zeros(2, 4, 8, 8)  # a plane per segment, not per row
+        with pytest.raises(ValueError, match="per packed query row"):
+            fmha_varlen_cxx(q, k, v, attn_bias=per_segment, bias_by_row=True, **kw)
+        with pytest.raises(ValueError, match="window_chunk"):
+            fmha_varlen_cxx(q, k, v, window_left=4, window_chunk=0, **kw)
 
     def test_a_packed_bias_starting_at_an_odd_element_is_read(self, fmha_varlen_cxx):
         """Only the base is off: every offset and every segment length is even.
