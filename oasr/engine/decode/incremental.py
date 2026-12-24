@@ -408,13 +408,22 @@ class ArOptions:
         ),
     )
     step_graph_max_captures: int = option(
-        64,
+        1024,
         doc=(
-            "Ceiling on distinct (rows, width bucket) shapes captured.  Past it a "
-            "step runs eager rather than growing graph memory without bound, "
-            "which matters because rows are an *exact* key: a pool whose width "
-            "changes every tick can reach many shapes.  Lower it to bound graph "
-            "memory without giving up graphs entirely."
+            "Shapes each decode graph cache keeps at once: single steps, loops "
+            "and prefills count separately.  Rows are an *exact* key, so a server "
+            "can reach max_decode_slots row counts times the width buckets its "
+            "rows span (448 single-step shapes for Qwen2-Audio-7B at 64 slots, "
+            "197 of them met in 2,000 requests), and a shape the cache does not "
+            "hold steps eager at about twice a replay's cost: at the previous "
+            "limit of 64, 9-55 % of that model's steps did.  A captured shape "
+            "holds its small inputs and the driver's copy of the graph (about "
+            "3 MiB for a 7B decoder's step); the logits are one buffer every "
+            "shape shares.  At the limit a new shape replaces the least recently "
+            "replayed one once it has been asked for repeatedly while that one "
+            "sat unused, and steps eager until then, so a limit below the shapes "
+            "in use costs eager steps rather than a capture on every step.  Lower "
+            "it to bound graph memory."
         ),
     )
 
@@ -858,12 +867,7 @@ class IncrementalArStrategy(DecodeStrategy):
         ):
             from ..decoder_graph import DecoderStepGraphCache
 
-            self._graphs = DecoderStepGraphCache(
-                decoder,
-                manager,
-                width_pages=int(getattr(self.options, "step_graph_width_pages", 8)),
-                max_captures=int(getattr(self.options, "step_graph_max_captures", 64)),
-            )
+            self._graphs = DecoderStepGraphCache(decoder, manager, **self._graph_cache_kwargs())
         elif bool(getattr(self.options, "step_graphs", False)):
             # A family that cannot capture is the normal case, not a mistake, so
             # this is only worth an INFO when somebody actually asked for graphs
@@ -876,6 +880,25 @@ class IncrementalArStrategy(DecodeStrategy):
                 "decoder KV is not paged" if manager is None else "decoder does not declare it",
             )
         return self._graphs
+
+    def _graph_cache_kwargs(self) -> Dict[str, Any]:
+        """What the three decode graph caches are built with in common.
+
+        One limit for each: a loop's step count is a key too, but a loop runs
+        fewer than ``loop_steps`` only for a row that close to its cap, so the
+        loops in use are about as many as the single steps.
+        """
+        from ..decoder_graph import DEFAULT_MAX_CAPTURES
+
+        return {
+            "width_pages": int(getattr(self.options, "step_graph_width_pages", 8)),
+            "max_captures": int(
+                getattr(self.options, "step_graph_max_captures", DEFAULT_MAX_CAPTURES)
+            ),
+            # The widest group admission can form, which sizes the logits
+            # buffer the captures share in one allocation.
+            "rows_hint": int(self._config.max_decode_slots or self._config.max_batch_size),
+        }
 
     def _loop_cache(self):
         """The multi-step greedy loop graph cache, or ``None`` when steps run singly.
@@ -897,10 +920,7 @@ class IncrementalArStrategy(DecodeStrategy):
                 self._decoder(),
                 self.kv_manager(),
                 logits_filter=logits_filter,
-                width_pages=int(getattr(self.options, "step_graph_width_pages", 8)),
-                # Rows are an exact key and walk down one at a time as a group
-                # finishes, and the step count is a key too.
-                max_captures=4 * int(getattr(self.options, "step_graph_max_captures", 64)),
+                **self._graph_cache_kwargs(),
             )
         return self._loop_graphs
 
@@ -923,10 +943,7 @@ class IncrementalArStrategy(DecodeStrategy):
             from ..decoder_graph import DecoderPrefillGraphCache
 
             self._prefill_graphs = DecoderPrefillGraphCache(
-                decoder,
-                self.kv_manager(),
-                width_pages=int(getattr(self.options, "step_graph_width_pages", 8)),
-                max_captures=int(getattr(self.options, "step_graph_max_captures", 64)),
+                decoder, self.kv_manager(), **self._graph_cache_kwargs()
             )
         return self._prefill_graphs
 
@@ -1737,7 +1754,9 @@ class IncrementalArStrategy(DecodeStrategy):
         rows = len(group.requests)
         started: Optional["torch.cuda.Event"] = None
         graphs = self._step_graphs()
-        captured = graphs.num_captured if graphs is not None else 0
+        # Attempts, not the shapes held: a capture that replaced another leaves
+        # the count of shapes where it was.
+        attempts = graphs.capture_attempts if graphs is not None else 0
         if self._times_steps(group, rows):
             started = torch.cuda.Event(enable_timing=True)
             started.record()
@@ -1746,7 +1765,7 @@ class IncrementalArStrategy(DecodeStrategy):
         # A step that captured its graph spent its host time capturing -- a
         # 7B's capture is hundreds of milliseconds -- and is not a sample: two
         # of them made Qwen2-Audio's steps look host-bound.
-        if started is not None and (graphs is None or graphs.num_captured == captured):
+        if started is not None and (graphs is None or graphs.capture_attempts == attempts):
             ended = torch.cuda.Event(enable_timing=True)
             ended.record()
             group.timed_step = (rows, started, ended, time.perf_counter() - t0 - waited)

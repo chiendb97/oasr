@@ -440,13 +440,40 @@ addresses it reads, and a capacity buffer is allocated per decode group. A famil
 whose decoder does not declare `supports_step_graphs` runs eager, and that is not
 an error — `auto` then keeps it on dense storage too, so it pays nothing.
 
-Rows are an **exact** key and the width is bucketed, so shapes are bounded by
-`max_decode_slots` times a handful of buckets; `step_graph_max_captures` (64) is
-the backstop, past which a step runs eager rather than growing graph memory. A
-capture that fails is remembered rather than retried — each attempt costs a
-warm-up forward and then runs eager anyway — and an out-of-memory during capture
-turns the cache off for the engine, because that is a fact about the process
-rather than about the shape.
+Rows are an **exact** key and the width is bucketed, so a server can reach
+`max_decode_slots` row counts times the buckets its rows span. That is hundreds
+of shapes, not a handful: Qwen2-Audio-7B at 64 slots spans seven buckets, and one
+server held 197 shapes after 2,000 requests. The cache has to hold the shapes in
+use, because a step whose shape it does not hold runs eager, at about twice a
+replay's cost. `step_graph_max_captures` (1024) is how many each cache keeps;
+single steps, loops and prefills count separately.
+
+Two things make that many affordable and keep the limit from becoming a cliff:
+
+* **The logits are one buffer every shape writes.** A captured shape used to keep
+  its own `(rows, V)` output, 0.30 MiB a row at a 156k vocabulary, which was all
+  the tensor memory it held: 1.5 GiB over those 197 shapes. The step's logits
+  are now an ordinary block of the graph pool, copied inside the graph into a
+  buffer the whole cache shares and reused by the next capture. `step` clones
+  that buffer before returning, as it always did; the loop graphs share theirs
+  the same way. What a shape still holds is its small static inputs and the
+  driver's copy of the graph.
+* **A full cache keeps the shapes in use, not the first ones it met.** At the
+  limit, a new shape replaces the least recently replayed one, but only once it
+  has been asked for `REPLACE_AFTER_MISSES` (8) times while that one sat unused;
+  until then it steps eager. Replacing on the first miss would capture on every
+  step whenever more shapes are live than the cache holds, and a capture costs
+  several eager steps. When the shapes in use simply take turns, each capture
+  replays between two misses of any other shape, nothing is replaced, and the
+  cache behaves as one that only refuses.
+
+Every call a cache does not serve is counted under one cause
+(`DecoderStepGraphCache.stats()`: `fallback_saturated`, `fallback_failed`,
+`fallback_disabled`, `fallback_uncapturable`), next to its replays, captures and
+evictions. A capture that fails is remembered rather than retried — each attempt
+costs a warm-up forward and then runs eager anyway — and an out-of-memory during
+capture turns the cache off for the engine and releases the graphs it held,
+because that is a fact about the process rather than about the shape.
 
 **The win is a small-batch win.** A decoder step is weight-read bound, so what a
 graph removes is the *launch* half: at one row that is most of the step, and by

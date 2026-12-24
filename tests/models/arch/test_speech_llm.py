@@ -1147,10 +1147,16 @@ class TestStepGraphs:
         """Rows are an *exact* key, so shapes are not bounded by anything else.
 
         A pool whose row count changes every tick reaches many keys, and each
-        one costs graph memory that is never reclaimed while the engine lives.
-        Past ``step_graph_max_captures`` a step has to run eager rather than keep
-        capturing — a ceiling that silently kept allocating would be worse than
-        no ceiling, because it would look like it was holding.
+        one costs graph memory.  ``step_graph_max_captures`` is what bounds it:
+        the cache never holds more shapes than that, and a step whose shape it
+        does not hold runs eager — a ceiling that silently kept allocating would
+        be worse than no ceiling, because it would look like it was holding.
+
+        Two states take turns here against a ceiling of one, so the shape that
+        is held replays between any two misses of the other and keeps its place.
+        Under a 2-page bucket both tables then widen, and a shape that is no
+        longer asked for gives its place to one that is, once that one has been
+        turned away the times the rule asks for.
         """
         from oasr.engine.decoder_graph import DecoderStepGraphCache
 
@@ -1162,6 +1168,12 @@ class TestStepGraphs:
         eager = self._interleaved(lm, self._manager(lm), None)
         mixed = self._interleaved_allowing_eager(lm, mgr, graphs)
         assert graphs.num_captured == 1
+        # One shape held throughout: every capture after the first replaced one.
+        assert graphs.captures == graphs.evictions + 1 and graphs.evictions >= 1
+        # Every call is either a replay or an eager step counted as the full
+        # cache's: 24 steps of each of two states.
+        assert graphs.hits + graphs.fallback_saturated == 48
+        assert graphs.hits > 0 and graphs.fallback_saturated > 0
         # Whatever ran eager must still agree with the eager reference exactly:
         # the fallback is a different code path, not a different answer.
         for a, b in zip(eager, mixed):
@@ -1192,6 +1204,200 @@ class TestStepGraphs:
         for state in states:
             state["kv"].free()
         return out
+
+    def _scheduled(self, lm, mgr, graphs, schedule):
+        """Step two states of different row counts in the order ``schedule`` names.
+
+        Rows are the cache's exact key, and one 8-page bucket holds either table
+        for the whole run, so each state is one shape.  Returns every step's
+        logits **as they were returned**, held to the end rather than copied
+        out, and whether a replay served each.
+        """
+        torch.manual_seed(11)
+        states, feeds = [], []
+        for rows, prompt in ((2, 20), (1, 12)):
+            ids = torch.randint(0, 128, (rows, prompt), device="cuda")
+            valid = torch.ones(rows, prompt, dtype=torch.bool, device="cuda")
+            with torch.no_grad():
+                _, state = lm.prefill(lm.embed_tokens(ids), valid, capacity=64, kv_manager=mgr)
+            states.append(state)
+            feeds.append(torch.randint(0, 128, (rows, len(schedule)), device="cuda"))
+        out, served, taken = [], [], [0, 0]
+        with torch.no_grad():
+            for i in schedule:
+                token = feeds[i][:, taken[i]]
+                taken[i] += 1
+                logits = graphs.step(token, states[i]["kv"]) if graphs is not None else None
+                served.append(logits is not None)
+                if logits is None:
+                    logits, states[i] = lm.step(token, states[i])
+                else:
+                    states[i]["kv"].commit(1)
+                out.append(logits)
+        for state in states:
+            state["kv"].free()
+        return out, served
+
+    def test_a_returned_step_outlives_every_later_replay(self):
+        """Every shape writes its logits into one buffer, so what :meth:`step`
+        returns has to be the caller's own: here each result is held while the
+        other shape, and then its own, replay over that buffer.  A strategy
+        keeps a group's logits across the tick in just this way."""
+        from oasr.engine.decoder_graph import DecoderStepGraphCache
+
+        if not torch.cuda.is_available():
+            pytest.skip("needs CUDA")
+        lm = self._lm()
+        schedule = [0, 1] * 8
+        eager, _ = self._scheduled(lm, self._manager(lm), None, schedule)
+        mgr = self._manager(lm)
+        graphs = DecoderStepGraphCache(lm, mgr)
+        replayed, served = self._scheduled(lm, mgr, graphs, schedule)
+        assert all(served) and graphs.num_captured == 2 and graphs.hits == len(schedule)
+        for want, got in zip(eager, replayed):
+            assert torch.equal(want, got)
+
+    def test_every_shape_writes_its_logits_into_one_buffer(self):
+        """A captured shape used to keep ``(rows, V)`` logits of its own, which
+        was all the tensor memory it held: 0.30 MiB a row at Qwen2-Audio's
+        vocabulary, 1.5 GiB over the 197 shapes one server reached.  Now the
+        cache holds the widest group's logits once, however many shapes."""
+        from oasr.engine.decoder_graph import DecoderStepGraphCache
+
+        if not torch.cuda.is_available():
+            pytest.skip("needs CUDA")
+        lm = self._lm()
+        eager = self._interleaved(lm, self._manager(lm), None)
+        mgr = self._manager(lm)
+        # ``rows_hint`` is what the strategy passes: its decode slots.
+        graphs = DecoderStepGraphCache(lm, mgr, width_pages=2, rows_hint=2)
+        replayed = self._interleaved(lm, mgr, graphs)
+        # Two row counts under a 2-page bucket whose tables widen mid-run.
+        assert graphs.num_captured == 4
+        buffers = {c.logits.untyped_storage().data_ptr() for c in graphs._captured.values()}
+        assert len(buffers) == 1, "a captured shape kept logits of its own"
+        vocab, fp16 = 128, 2
+        assert graphs.stats()["io_bytes"] == 2 * vocab * fp16
+        for a, b in zip(eager, replayed):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+        graphs.release()
+        assert graphs.stats()["io_bytes"] == 0 and graphs.num_captured == 0
+
+    def test_a_wider_group_starts_a_new_buffer_and_the_old_shapes_keep_theirs(self):
+        """Without a hint the buffer is sized by the first shape and doubles for
+        a wider one.  A graph replays the addresses it was captured with, so the
+        narrow shape goes on writing the buffer it was captured against, kept
+        alive by its view, and both stay exact."""
+        from oasr.engine.decoder_graph import DecoderStepGraphCache
+
+        if not torch.cuda.is_available():
+            pytest.skip("needs CUDA")
+        lm = self._lm()
+        schedule = [1, 0] * 6  # the one-row state first, then the two-row one
+        eager, _ = self._scheduled(lm, self._manager(lm), None, schedule)
+        mgr = self._manager(lm)
+        graphs = DecoderStepGraphCache(lm, mgr)
+        replayed, served = self._scheduled(lm, mgr, graphs, schedule)
+        assert all(served)
+        vocab, fp16 = 128, 2
+        sizes = sorted(c.logits.untyped_storage().nbytes() for c in graphs._captured.values())
+        assert sizes == [1 * vocab * fp16, 2 * vocab * fp16]
+        assert graphs.stats()["io_bytes"] == 3 * vocab * fp16
+        for want, got in zip(eager, replayed):
+            assert torch.equal(want, got)
+
+    def test_a_shape_that_keeps_being_asked_for_takes_the_place_of_one_that_is_not(self):
+        """A full cache used to refuse every later shape for the life of the
+        process: whatever the first minutes of traffic brought stayed, and the
+        shapes in use stepped eager.  With room for one shape, the two-row state
+        is captured, then only the one-row state steps: it runs eager until it
+        has been asked for ``REPLACE_AFTER_MISSES`` times, takes the place, and
+        replays from then on.  And back again.  The same logits throughout."""
+        from oasr.engine.decoder_graph import REPLACE_AFTER_MISSES, DecoderStepGraphCache
+
+        if not torch.cuda.is_available():
+            pytest.skip("needs CUDA")
+        wait = REPLACE_AFTER_MISSES - 1
+        lm = self._lm()
+        schedule = [0] * 3 + [1] * (wait + 3) + [0] * (wait + 2)
+        eager, _ = self._scheduled(lm, self._manager(lm), None, schedule)
+        mgr = self._manager(lm)
+        graphs = DecoderStepGraphCache(lm, mgr, max_captures=1)
+        mixed, served = self._scheduled(lm, mgr, graphs, schedule)
+        assert served == [True] * 3 + [False] * wait + [True] * 3 + [False] * wait + [True] * 2
+        assert graphs.num_captured == 1 and graphs.captures == 3 and graphs.evictions == 2
+        assert graphs.hits == 8 and graphs.fallback_saturated == 2 * wait
+        for want, got in zip(eager, mixed):
+            assert torch.equal(want, got)
+        assert mgr.num_active() == 0
+
+    def _greedy_in_turns(self, lm, mgr, loops, launches=4, width=4, allow_eager=False):
+        """Greedy tokens of two groups of different widths, decoded in turns.
+
+        ``width`` steps a launch from one loop graph, or that many single steps:
+        with no cache, or for a launch the cache does not serve when
+        ``allow_eager`` says that may happen.
+        """
+        torch.manual_seed(13)
+        groups = []
+        with torch.no_grad():
+            for rows, prompt in ((2, 20), (1, 12)):
+                ids = torch.randint(0, 128, (rows, prompt), device="cuda")
+                valid = torch.ones(rows, prompt, dtype=torch.bool, device="cuda")
+                logits, state = lm.prefill(lm.embed_tokens(ids), valid, capacity=64, kv_manager=mgr)
+                groups.append({"state": state, "logits": logits, "tokens": [], "fresh": True})
+            for _ in range(launches):
+                for group in groups:
+                    rows = group["logits"].size(0)
+                    fresh = torch.full((rows,), group["fresh"], dtype=torch.bool, device="cuda")
+                    group["fresh"] = False
+                    served = None
+                    if loops is not None:
+                        served = loops.loop(group["state"], group["logits"], fresh, width)
+                        assert served is not None or allow_eager, "the loop was not captured"
+                    if served is not None:
+                        tokens, logits = served
+                        group["state"]["kv"].commit(width)
+                        # As the strategy does: the tokens leave for the host and
+                        # the logits are cloned before any other loop replays.
+                        group["tokens"].append(tokens.cpu())
+                        group["logits"] = logits.clone()
+                    else:
+                        for _ in range(width):
+                            token = group["logits"].float().argmax(dim=-1)
+                            group["tokens"].append(token[:, None].cpu())
+                            group["logits"], group["state"] = lm.step(token, group["state"])
+        out = [(torch.cat(g["tokens"], dim=1), g["logits"].float().cpu()) for g in groups]
+        for group in groups:
+            group["state"]["kv"].free()
+        return out
+
+    def test_loops_of_two_widths_read_and_write_one_logits_buffer(self):
+        """A loop graph reads the logits its first selection needs and leaves the
+        last step's behind, and each key used to keep ``(rows, V)`` for that.
+        Two groups of different widths decode in turns here, each loop starting
+        from logits the other's replay has since written over: the same tokens
+        and the same final logits as single steps, from one buffer."""
+        from oasr.engine.decoder_graph import DecoderLoopGraphCache
+
+        if not torch.cuda.is_available():
+            pytest.skip("needs CUDA")
+        lm = self._lm()
+        want = self._greedy_in_turns(lm, self._manager(lm), None)
+        mgr = self._manager(lm)
+        loops = DecoderLoopGraphCache(
+            lm, mgr, logits_filter=lambda logits, fresh: logits, rows_hint=2
+        )
+        got = self._greedy_in_turns(lm, mgr, loops)
+        for (want_tokens, want_logits), (got_tokens, got_logits) in zip(want, got):
+            assert torch.equal(got_tokens, want_tokens)
+            torch.testing.assert_close(got_logits, want_logits, atol=0, rtol=0)
+        assert loops.num_captured == 2 and loops.hits == 8
+        buffers = {c.logits.untyped_storage().data_ptr() for c in loops._loops.values()}
+        assert len(buffers) == 1, "a loop kept logits of its own"
+        vocab, fp16 = 128, 2
+        assert loops.stats()["io_bytes"] == 2 * vocab * fp16
+        assert mgr.num_active() == 0
 
     def test_a_failed_capture_is_not_retried(self):
         """Retrying a capture that already failed is the slowest outcome.
@@ -1231,6 +1437,91 @@ class TestStepGraphs:
         finally:
             lm.step = real_step
             state["kv"].free()
+
+    @staticmethod
+    def _out_of_memory_capturing(lm, rows, seen):
+        """An ``lm.step`` that runs out of memory while a graph of ``rows`` rows records.
+
+        ``seen`` gets the device memory torch held when it raised and at the
+        first step after it: what the cache did about it lies between the two.
+        """
+        real = lm.step
+
+        def step(tokens, state):
+            if tokens.size(0) == rows and torch.cuda.is_current_stream_capturing():
+                seen["held"] = torch.cuda.memory_reserved()
+                raise torch.cuda.OutOfMemoryError("simulated: the capture outgrew the card")
+            if "held" in seen and "after" not in seen:
+                seen["after"] = torch.cuda.memory_reserved()
+            return real(tokens, state)
+
+        return step, real
+
+    @pytest.mark.filterwarnings("ignore:The CUDA Graph is empty")
+    def test_a_capture_out_of_memory_turns_the_cache_off_and_frees_its_graphs(self):
+        """Running out of memory in a capture is a fact about the process, not
+        about the shape, so the cache stops capturing.  It never replays again
+        either, so the graphs it holds are memory only an eager step could use:
+        it hands them back, their pool included.  Every step from then on runs
+        eager, counted as the disabled cache's, with the logits eager returns."""
+        from oasr.engine.decoder_graph import DecoderStepGraphCache
+
+        if not torch.cuda.is_available():
+            pytest.skip("needs CUDA")
+        lm = self._lm()
+        schedule = [0, 0, 0, 1, 1, 0, 1, 0]
+        want, _ = self._scheduled(lm, self._manager(lm), None, schedule)
+        mgr = self._manager(lm)
+        graphs = DecoderStepGraphCache(lm, mgr, rows_hint=2)
+        seen = {}
+        step, real = self._out_of_memory_capturing(lm, rows=1, seen=seen)
+        lm.step = step
+        try:
+            got, served = self._scheduled(lm, mgr, graphs, schedule)
+        finally:
+            lm.step = real
+        # The two-row shape replayed until the one-row shape's capture failed.
+        assert served == [True] * 3 + [False] * 5
+        for a, b in zip(want, got):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+        assert graphs.captures == 1 and graphs.hits == 3
+        assert graphs.fallback_disabled == 5
+        assert graphs.num_captured == 0 and graphs.stats()["io_bytes"] == 0
+        assert seen["after"] < seen["held"], "the graph pool is still reserved"
+        assert mgr.num_active() == 0
+
+    @pytest.mark.filterwarnings("ignore:The CUDA Graph is empty")
+    def test_a_loop_capture_out_of_memory_turns_loops_off_and_frees_them(self):
+        """The same for the loop graphs: the launch whose capture ran out of
+        memory, and every launch after it, decodes in single steps, to the same
+        tokens, and the loop already captured goes back with its pool."""
+        from oasr.engine.decoder_graph import DecoderLoopGraphCache
+
+        if not torch.cuda.is_available():
+            pytest.skip("needs CUDA")
+        lm = self._lm()
+        want = self._greedy_in_turns(lm, self._manager(lm), None, launches=3)
+        mgr = self._manager(lm)
+        loops = DecoderLoopGraphCache(
+            lm, mgr, logits_filter=lambda logits, fresh: logits, rows_hint=2
+        )
+        seen = {}
+        step, real = self._out_of_memory_capturing(lm, rows=1, seen=seen)
+        lm.step = step
+        try:
+            got = self._greedy_in_turns(lm, mgr, loops, launches=3, allow_eager=True)
+        finally:
+            lm.step = real
+        for (want_tokens, want_logits), (got_tokens, got_logits) in zip(want, got):
+            assert torch.equal(got_tokens, want_tokens)
+            torch.testing.assert_close(got_logits, want_logits, atol=0, rtol=0)
+        # Six launches: one replayed, the next ran out of memory capturing, and
+        # that one and the four after it decoded in single steps.
+        assert loops.captures == 1 and loops.hits == 1
+        assert loops.fallback_disabled == 5
+        assert loops.num_captured == 0 and loops.stats()["io_bytes"] == 0
+        assert seen["after"] < seen["held"], "the graph pool is still reserved"
+        assert mgr.num_active() == 0
 
     def test_dense_storage_is_refused(self):
         """A capacity buffer is allocated per group and moves with every prefill,
