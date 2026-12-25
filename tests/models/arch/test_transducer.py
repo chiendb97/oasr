@@ -977,6 +977,44 @@ class TestTransducerBeamSearch:
                 assert (got is not None) is served, f"B={B}"
         assert cache.num_captured == 1 and cache.stats()["fallbacks"] == 1
 
+    def test_a_beam_capture_out_of_memory_frees_the_graphs_it_held(self, monkeypatch):
+        """As the predictor and greedy caches: off, and nothing kept."""
+        from helpers.transducer import exact_transducer, integer_frames
+
+        from oasr.engine import beam_graph as bg
+        from oasr.engine.decode.transducer_beam import init_beam_state
+
+        model = exact_transducer(torch.bfloat16)
+        cache = bg.BeamLoopGraphCache(model, unroll=16)
+
+        def run(B):
+            st = init_beam_state(model.decoder, B, 2, torch.device("cuda"))
+            enc_proj = model.joiner.encoder_proj(integer_frames(B, 5, torch.bfloat16))
+            lengths = torch.full((B,), 5, device="cuda")
+            return cache.run(enc_proj, lengths, st.context, st.scores)
+
+        resets = []
+        with torch.no_grad():
+            assert run(2) is not None and cache.num_captured == 1
+            for captured in cache._captured.values():
+                graph = captured.graph
+
+                class _Graph:
+                    def reset(self, _graph=graph):
+                        resets.append(_graph)
+                        _graph.reset()
+
+                captured.graph = _Graph()
+
+            def refuse():
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory (simulated)")
+
+            monkeypatch.setattr(bg, "capture_guard", refuse)
+            assert run(3) is None
+            assert cache.disabled and cache.stats()["fallback_disabled"] == 1
+            assert cache.num_captured == 0 and len(resets) == 1
+            assert run(2) is None
+
     # -- the fused frame selection -----------------------------------------
 
     def test_fused_selection_routes_by_scope(self):
@@ -1708,6 +1746,92 @@ class TestPredictorStepGraph:
             n = len(calls)
             assert cache.step(state, tok, emit) is None
         assert len(calls) == n, "a remembered failure must not pay for another warm-up"
+
+    # -- a capture that runs out of memory -------------------------------
+
+    @staticmethod
+    def _watch_resets(cache):
+        """Count ``graph.reset()`` on every graph ``cache`` holds now."""
+        resets = []
+
+        class _Graph:
+            def __init__(self, graph):
+                self._graph = graph
+
+            def reset(self):
+                resets.append(self._graph)
+                self._graph.reset()
+
+            def __getattr__(self, name):
+                return getattr(self._graph, name)
+
+        for captured in cache._captured.values():
+            captured.graph = _Graph(captured.graph)
+        return resets
+
+    @staticmethod
+    def _out_of_memory(monkeypatch, module):
+        """Make the next capture in ``module`` run out of memory as it opens."""
+
+        def refuse():
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory (simulated)")
+
+        monkeypatch.setattr(module, "capture_guard", refuse)
+
+    @pytest.mark.cuda
+    def test_a_predictor_capture_out_of_memory_frees_the_graphs_it_held(self, device, monkeypatch):
+        """A cache that is off never replays, so the graphs it keeps only cost
+        memory.  The decoder caches released theirs; this one, the greedy loop's
+        and the beam's kept every graph for the life of the process."""
+        from oasr.engine import predictor_graph as pg
+
+        model = self._recurrent_model().to(device)
+        cache = pg.PredictorStepGraphCache(model.decoder, model.joiner)
+
+        def step(B):
+            state = model.decoder.init_state(B, device)
+            tok = torch.zeros(B, dtype=torch.long, device=device)
+            emit = torch.ones(B, dtype=torch.bool, device=device)
+            return cache.step(state, tok, emit)
+
+        with torch.inference_mode():
+            assert step(2) is not None and cache.num_captured == 1
+            resets = self._watch_resets(cache)
+            self._out_of_memory(monkeypatch, pg)
+            assert step(3) is None
+            assert cache.disabled and cache.fallback_disabled == 1
+            assert cache.num_captured == 0 and len(resets) == 1
+            # Off for good: the shape it had captured is not replayed either.
+            assert step(2) is None
+
+    @pytest.mark.cuda
+    def test_a_greedy_loop_capture_out_of_memory_frees_the_graphs_it_held(
+        self, device, monkeypatch
+    ):
+        from oasr.engine import greedy_graph as gg
+
+        model = self._recurrent_model().to(device)
+        strat = self._strategy(model, graphs=True, loop_graphs=True)
+
+        def decode(batch):
+            enc = torch.randn(batch, 9, 16, device=device)
+            lengths = torch.full((batch,), 9, dtype=torch.long, device=device)
+            state, proj = strat._init_state(batch, device)
+            return strat._greedy_loop(enc, lengths, state, proj)[0]
+
+        with torch.inference_mode():
+            decode(2)
+            cache = strat._loop_graphs
+            assert cache is not None and cache.num_captured == 1
+            resets = self._watch_resets(cache)
+            self._out_of_memory(monkeypatch, gg)
+            hyps = decode(3)  # the capture fails; the eager loop answers
+            assert len(hyps) == 3
+            assert cache.disabled and cache.stats()["fallback_disabled"] == 1
+            assert cache.num_captured == 0 and len(resets) == 1
+            hits = cache.stats()["hits"]
+            decode(2)
+            assert cache.stats()["hits"] == hits, "a disabled cache replayed"
 
     # -- end to end through the greedy loop ------------------------------
 

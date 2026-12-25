@@ -38,8 +38,18 @@ The first release. It ships as source on GitHub, as `oasr-server` on PyPI
   session -- its nested and flat session shapes, ids on every event, any number
   of turns per connection, server-side turn detection on streaming models --
   and gRPC (`oasr.speech.v1.Speech`); MP3, M4A/AAC,
-  FLAC, Ogg Vorbis, WAV, AIFF and G.711 input at any sample rate; Prometheus
+  FLAC, Ogg Vorbis, Opus (Ogg and WebM, as a browser records it), WAV, AIFF
+  and G.711 input at any sample rate; Prometheus
   metrics, health and readiness probes; one replica per GPU with `--gpus`.
+- **Requests.** A request field is acted on or refused by name, never read and
+  dropped: an unknown form field, a `prompt` or `language` the model cannot
+  take, and speaker labels are `400`. `GET /v1/models` lists what the loaded
+  model acts on (`request_options`, `word_timings`). SRT and VTT subtitles and
+  `verbose_json` segments (`timestamp_granularities[]=segment`) are cut from
+  word timings into cues of at most 7 s and two lines.
+- **Whisper.** The language of unlabelled audio is detected and returned
+  (`verbose_json` `language`); `prompt` conditions the transcript as in
+  OpenAI's API.
 - **Access.** The server listens on the loopback unless told otherwise
   (`--http-bind`, `--grpc-bind`; the container image listens on every
   interface). `OASR_API_KEY` / `--api-key` requires a key on every route but
@@ -48,14 +58,28 @@ The first release. It ships as source on GitHub, as `oasr-server` on PyPI
   (`--log-transcripts` to change that). `--max-buffered-audio-mib` bounds the
   audio held across all requests, and an upload that does not fit is refused
   with `503` and `Retry-After` before it is read.
-- **Failure handling.** A request that fails is answered on its own. An engine
+- **Failure handling.** A request that fails is answered on its own: so is a
+  stream that cannot be opened, have a turn closed or be finalized. An offline
+  batch that runs out of memory is run again as two halves, and the batches
+  after it are formed narrower until they run clean. A graph cache that a
+  capture's out-of-memory turned off gives back the graphs it held. An engine
   whose GPU can no longer run kernels (a device-side assert, a lost device) is
   detected by a probe, its requests in flight are answered with an error, and
   the server exits with a failure status so a supervisor restarts it; an
   engine that fails every step, or hangs in one, stops reporting ready.
-- **Tools.** The `oasr` command (`transcribe`, `translate`, `models`, `serve`,
-  `convert`, `quantize`, `doctor`, and `tune` and `jit` for the kernel tuning
-  database and cache) and a Python client. `oasr doctor` checks the driver, the
+- **Documentation.** A quickstart, and install, deployment (containers, TLS
+  behind a proxy, several GPUs, Kubernetes), troubleshooting and upgrading
+  pages. The model list and the GPU table are written from the code, and
+  `GET /openapi.json` describes the HTTP routes.
+- **Model catalogue.** `oasr models --available` lists the checkpoints OASR is
+  tested with, and `oasr pull <name>` downloads one: the files the engine
+  reads, at the commit it was tested at. `--ckpt-dir` takes the same names. A
+  path that does not exist is refused instead of being sent to the Hub as a
+  repository id, and a native bundle records its source, licence and the
+  version that wrote it.
+- **Tools.** The `oasr` command (`transcribe`, `translate`, `models`, `pull`,
+  `serve`, `convert`, `quantize`, `doctor`, and `tune` and `jit` for the kernel
+  tuning database and cache) and a Python client. `oasr doctor` checks the driver, the
   CUDA toolkit, the compilers, the GPU and the compiled extensions, and prints
   the fix for whatever is missing; `oasr-server` runs the toolchain half when it
   starts.
@@ -84,7 +108,7 @@ The first release. It ships as source on GitHub, as `oasr-server` on PyPI
   choose kernels by heuristic.
 - On Turing (sm75) there is no fused attention, int8 W8A8 runs through the
   PyTorch reference path, and there is no fp8.
-- Opus, WebM, AMR and Speex input is refused (HTTP 501).
+- AMR and Speex input is refused (HTTP 501).
 - On `/v1/realtime`, a session's `language` is refused by a model that has no
   language control (the Conformer and Zipformer CTC and transducer models).
   LiveKit's and Pipecat's OpenAI clients send `language: "en"` by default: clear
@@ -92,9 +116,14 @@ The first release. It ships as source on GitHub, as `oasr-server` on PyPI
   streaming model; `threshold` and `prefix_padding_ms` are engine-level.
 - One API key for the whole server, and no TLS: per-user access and encryption
   belong to a proxy in front of it.
-- No contextual biasing (hotwords). `verbose_json` returns one segment, without
-  `avg_logprob` or `compression_ratio`. `include[]` is refused, and gRPC
-  `audio.uri` is unimplemented.
+- No contextual biasing (hotwords). `verbose_json` has no `avg_logprob` or
+  `compression_ratio`, and a model that does not time words gets one segment
+  and one subtitle cue. `include[]` is refused, and gRPC `audio.uri` is
+  unimplemented.
+- Whisper is decoded once: there is no temperature fallback for a transcript
+  that loops. A Whisper bundle converted to the native format by an earlier
+  build keeps decoding unlabelled audio as English and refuses `prompt` until
+  it is converted again.
 - `ctc_wfst` accuracy depends on the decoding graph: the search matches k2's,
   but a graph's closed vocabulary and LM weight can make it score below CTC
   prefix beam search.

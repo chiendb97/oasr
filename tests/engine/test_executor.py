@@ -1224,15 +1224,68 @@ class TestOfflineIsolation:
         assert len(runner.chunks_seen) == 1, "a batch of one has nothing to isolate"
         assert outs[0].error_stage == "offline_forward"
 
-    def test_oom_rejects_the_batch_without_retrying(self):
-        """Re-running under memory pressure is how one big request cascades."""
+    def test_an_out_of_memory_batch_is_run_again_as_two_halves_once(self):
+        """It was rejected whole.  Now the half that fits is answered, and the
+        half that still does not is rejected without being split again: halving
+        all the way down is the row-at-a-time retry that cascades."""
         runner = _Poisoned("bad", torch.cuda.OutOfMemoryError("CUDA out of memory"))
         ex = _offline_executor(runner)
-        outs = ex.run([_request("a"), _request("bad"), _request("c")])
+        outs = {o.request_id: o for o in ex.run([_request(i) for i in ("a", "bad", "c", "d")])}
 
-        assert len(runner.chunks_seen) == 1, "OOM must not trigger a retry pass"
-        assert {o.error_stage for o in outs} == {"offline_oom"}
-        assert all(o.finish_reason == "error" for o in outs)
+        assert runner.chunks_seen == [["a", "bad", "c", "d"], ["a", "bad"], ["c", "d"]]
+        assert outs["c"].text == "ok-c" and outs["d"].text == "ok-d"
+        for rid in ("a", "bad"):
+            assert outs[rid].finish_reason == "error" and outs[rid].error_stage == "offline_oom"
+
+    def test_a_request_out_of_memory_on_its_own_is_rejected(self):
+        runner = _Poisoned("bad", torch.cuda.OutOfMemoryError("CUDA out of memory"))
+        ex = _offline_executor(runner)
+        outs = ex.run([_request("bad")])
+        assert len(runner.chunks_seen) == 1, "one row has no half to retry"
+        assert outs[0].error_stage == "offline_oom"
+
+    def test_a_half_that_fails_for_another_reason_is_isolated_as_ever(self):
+        """The halves keep the ordinary contract: a bad request in one of them
+        is named and its peers answered."""
+
+        class _TooWide(_Poisoned):
+            def forward_offline(self, features, lengths):
+                ids = list(features)
+                self.chunks_seen.append(ids)
+                if len(ids) > 2:
+                    raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+                if "bad" in ids and len(ids) > 1:
+                    raise ValueError("out-of-range vocab id")
+                if ids == ["bad"]:
+                    raise ValueError("out-of-range vocab id")
+                return SimpleNamespace(ids=ids), lengths
+
+        runner = _TooWide("bad", ValueError("unused"))
+        ex = _offline_executor(runner)
+        outs = {o.request_id: o for o in ex.run([_request(i) for i in ("a", "bad", "c", "d")])}
+
+        assert outs["a"].text == "ok-a" and outs["c"].text == "ok-c" and outs["d"].text == "ok-d"
+        assert outs["bad"].error_stage == "offline_forward"
+
+    def test_out_of_memory_while_collating_halves_from_the_waveforms(self):
+        """Collation is where it ran out, so nothing was built: each half is
+        collated again, and still only once."""
+        runner = _Poisoned("nobody", ValueError("never raised"))
+        ex = _offline_executor(runner)
+        collated = []
+
+        def collate(chunk):
+            ids = [r.request_id for r in chunk]
+            collated.append(ids)
+            if len(ids) > 2:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+            return ids, torch.tensor([1] * len(ids))
+
+        ex._collate = collate
+        outs = ex.run([_request(i) for i in ("a", "b", "c", "d", "e", "f")])
+
+        assert collated == [["a", "b", "c", "d", "e", "f"], ["a", "b", "c"], ["d", "e", "f"]]
+        assert {o.error_stage for o in outs} == {"offline_oom"} and len(outs) == 6
 
     def test_a_healthy_batch_is_untouched(self):
         runner = _Poisoned("nobody", ValueError("never raised"))
@@ -1295,6 +1348,83 @@ class TestOfflineIsolation:
 # ---------------------------------------------------------------------------
 # Streaming: a failed cohort must not drain the pool
 # ---------------------------------------------------------------------------
+
+
+class TestOfflineOomBackoff:
+    """After an out-of-memory batch, the next ones are formed narrower.
+
+    Streaming has had this for its forward.  Offline formed the next batch at
+    the width that had just failed, so a server at the edge of its memory
+    rejected batch after batch.
+    """
+
+    @staticmethod
+    def _executor(max_batch_size=8):
+        ex = _offline_executor(_Poisoned("nobody", ValueError("never raised")))
+        ex._config = SimpleNamespace(max_batch_size=max_batch_size)
+        ex._max_decode_slots = None
+        return ex
+
+    def test_the_width_is_halved_and_comes_back_after_clean_batches(self):
+        from oasr.engine.executor.offline import OOM_RECOVERY_BATCHES
+
+        ex = self._executor(max_batch_size=8)
+        assert ex._admission_limit() is None
+        ex._note_width(8, torch.cuda.OutOfMemoryError("CUDA out of memory"))
+        assert ex._admission_limit() == 4
+        for _ in range(OOM_RECOVERY_BATCHES - 1):
+            ex._note_width(4, None)
+        assert ex._admission_limit() == 4
+        ex._note_width(4, None)
+        assert ex._admission_limit() is None, "back at the configured width"
+
+    def test_a_second_failure_narrows_further_and_never_widens(self):
+        ex = self._executor(max_batch_size=64)
+        ex._note_width(32, torch.cuda.OutOfMemoryError("CUDA out of memory"))
+        assert ex._admission_limit() == 16
+        # The retried half failing at 16 rows: 8, not back up to anything.
+        ex._note_width(16, torch.cuda.OutOfMemoryError("CUDA out of memory"))
+        assert ex._admission_limit() == 8
+        # A wider batch already in the pipeline failing late does not widen it.
+        ex._note_width(32, torch.cuda.OutOfMemoryError("CUDA out of memory"))
+        assert ex._admission_limit() == 8
+
+    def test_other_failures_do_not_narrow(self):
+        ex = self._executor()
+        ex._note_width(8, ValueError("out-of-range vocab id"))
+        assert ex._admission_limit() is None
+
+    def test_the_scheduler_is_asked_for_the_narrower_batch(self):
+        """The cap reaches the one place a batch is formed."""
+        ex = self._executor(max_batch_size=8)
+        asked = []
+
+        def schedule(limit=None, backlog=0):
+            asked.append(limit)
+            return []
+
+        ex._scheduler = SimpleNamespace(
+            schedule_offline=schedule, split_offline_batch=lambda batch: ([batch], None)
+        )
+        ex._op.strategy.has_pending = lambda: False
+        ex._prefetch = False
+        ex._may_admit = lambda spent: True
+        ex._batch_wide_enough = lambda: True
+        ex._admission_open = lambda: True
+        ex._offline_backlog = lambda: 0
+        ex.step()
+        ex._note_width(8, torch.cuda.OutOfMemoryError("CUDA out of memory"))
+        ex.step()
+        assert asked == [None, 4]
+
+    def test_an_incremental_family_takes_the_smaller_of_its_limits(self):
+        ex = self._executor(max_batch_size=8)
+        ex._op.strategy.incremental = True
+        ex._max_decode_slots = 6
+        ex._rows_within_kv_budget = lambda strategy: None
+        assert ex._admission_limit() == 6
+        ex._note_width(8, torch.cuda.OutOfMemoryError("CUDA out of memory"))
+        assert ex._admission_limit() == 4
 
 
 class _Recorder:
@@ -1444,7 +1574,7 @@ class TestStreamingStepDoesNotRaise:
         ex._op = SimpleNamespace(
             decode_streaming_batch=lambda reqs, m: [],
             finalize_streaming=lambda req: RequestOutput(req.request_id, "", [[]]),
-            finalize_streaming_batch=lambda reqs: [
+            finalize_streaming_each=lambda reqs: [
                 RequestOutput(r.request_id, "", [[]]) for r in reqs
             ],
             fill_nbest_texts=lambda req, out: None,
@@ -1483,6 +1613,257 @@ class TestStreamingStepDoesNotRaise:
 
         assert outs == []
         assert rec.finished == [], "no stream should be torn down on the happy path"
+
+
+class TestOneStreamFailsAlone:
+    """Opening, closing a turn of, and finalizing a stream fail that stream only.
+
+    Each of the three raised straight out of ``step()``, where the dispatcher
+    turns one exception into an INTERNAL error for every request in flight.
+    The forward and the decode cover a cohort in one call and still fail it
+    whole (``_fail_cohort`` says why); these three have a per-stream boundary.
+    """
+
+    class _Runner:
+        """Encoder caches for the pool; ``bad`` cannot be given one."""
+
+        def __init__(self, rec, bad=()):
+            self.rec, self.bad = rec, set(bad)
+            self.held: list[str] = []
+            self.batched_calls = 0
+
+        def allocate_streams(self, reqs):
+            if len(reqs) > 1:
+                self.batched_calls += 1
+            for req in reqs:
+                if req.request_id in self.bad:
+                    raise RuntimeError("BlockPool exhausted: requested 1 block but 0 are free")
+                self.held.append(req.request_id)
+
+        def free_stream(self, req):
+            if req.request_id in self.held:
+                self.held.remove(req.request_id)
+            self.rec.free_stream(req)
+
+        def forward_streaming_step(self, reqs):
+            return {r.request_id: torch.zeros(1) for r in reqs}
+
+    @classmethod
+    def _executor(cls, rec, *, admitted=(), running=(), bad=(), **op):
+        ex = StreamingExecutor.__new__(StreamingExecutor)
+        admitted, running = list(admitted), list(running)
+        for i, req in enumerate(admitted + running):
+            req.stream_id = i
+        ex._scheduler = SimpleNamespace(
+            schedule_streaming=lambda: (admitted, admitted + running),
+            finish_request=rec.finish_request,
+        )
+        ex._inp = SimpleNamespace(extract_streaming_batch=lambda reqs, cuda_stream=None: None)
+        ex._mr = cls._Runner(rec, bad)
+        ex._op = SimpleNamespace(
+            **{
+                "create_session": lambda req: None,
+                "decode_streaming_batch": lambda reqs, m: [],
+                "finalize_streaming_each": lambda reqs: [
+                    RequestOutput(r.request_id, f"text of {r.request_id}", [[1]]) for r in reqs
+                ],
+                "fill_nbest_texts": lambda req, out: None,
+                "free_session": rec.free_session,
+                **op,
+            }
+        )
+        ex._config = SimpleNamespace(decoding_window=1)
+        ex._feat_stream = None
+        ex._lookahead = False
+        return ex
+
+    @staticmethod
+    def _streaming(monkeypatch, *, ending=()):
+        """Every stream has a window to forward; the ones in ``ending`` have none
+        and their audio has ended."""
+        ending = set(ending)
+        monkeypatch.setattr(
+            Request, "has_ready_encoder_chunk", lambda self, w: self.request_id not in ending
+        )
+        monkeypatch.setattr(Request, "has_pending_audio", property(lambda self: False))
+        return ending
+
+    def test_a_stream_the_pool_cannot_hold_is_the_one_that_fails(self, monkeypatch):
+        rec = _Recorder()
+        new = [_request("n1"), _request("n2"), _request("n3")]
+        live = [_request("s1")]
+        ex = self._executor(rec, admitted=new, running=live, bad={"n2"})
+        self._streaming(monkeypatch)
+
+        outs = ex.step()  # must not raise
+
+        assert [(o.request_id, o.error_stage) for o in outs] == [("n2", "streaming_allocate")]
+        assert rec.finished == ["n2"]
+        # One call for the cohort, then each stream on its own; what the first
+        # call had given out was taken back before it was given again.
+        assert ex._mr.batched_calls == 1
+        assert sorted(ex._mr.held) == ["n1", "n3"]
+        assert new[1].state is RequestState.FINISHED
+        assert all(r.state is not RequestState.FINISHED for r in (new[0], new[2], live[0]))
+
+    def test_a_stream_whose_decoder_state_cannot_be_made_fails_alone(self, monkeypatch):
+        rec = _Recorder()
+        new = [_request("n1"), _request("n2")]
+
+        def create_session(req):
+            if req.request_id == "n1":
+                raise RuntimeError("no beam slot")
+
+        ex = self._executor(rec, admitted=new, create_session=create_session)
+        self._streaming(monkeypatch)
+
+        outs = ex.step()
+
+        assert [(o.request_id, o.error_stage) for o in outs] == [("n1", "streaming_allocate")]
+        # Its encoder caches, which it had been given, went back with it.
+        assert ex._mr.held == ["n2"] and ("stream", "n1") in rec.freed
+
+    def test_a_stream_that_cannot_be_finalized_fails_alone(self, monkeypatch):
+        rec = _Recorder()
+        live = [_request("s1"), _request("s2"), _request("s3")]
+        for req in live:
+            req.audio_final = True
+
+        def finalize_each(reqs):
+            return [
+                (
+                    RuntimeError("read-back failed")
+                    if r.request_id == "s2"
+                    else RequestOutput(r.request_id, f"text of {r.request_id}", [[1]])
+                )
+                for r in reqs
+            ]
+
+        ex = self._executor(rec, running=live, finalize_streaming_each=finalize_each)
+        self._streaming(monkeypatch, ending={"s1", "s2", "s3"})
+
+        outs = {o.request_id: o for o in ex.step()}
+
+        assert outs["s2"].finish_reason == "error"
+        assert outs["s2"].error_stage == "streaming_finalize"
+        assert outs["s1"].text == "text of s1" and outs["s3"].text == "text of s3"
+        assert sorted(rec.finished) == ["s1", "s2", "s3"], "each left the pool once"
+        assert sorted(rec.freed).count(("stream", "s2")) == 1
+
+    def test_a_final_that_cannot_be_put_together_fails_alone(self, monkeypatch):
+        rec = _Recorder()
+        live = [_request("s1"), _request("s2")]
+        for req in live:
+            req.audio_final = True
+
+        def fill(req, out):
+            if req.request_id == "s1":
+                raise ValueError("cannot detokenize")
+
+        ex = self._executor(rec, running=live, fill_nbest_texts=fill)
+        self._streaming(monkeypatch, ending={"s1", "s2"})
+
+        outs = {o.request_id: o for o in ex.step()}
+
+        assert outs["s1"].error_stage == "streaming_finalize"
+        assert outs["s2"].text == "text of s2" and outs["s2"].finish_reason != "error"
+
+    def test_a_release_that_raises_still_takes_the_stream_out_of_the_pool(self, monkeypatch):
+        """The transcript is out; a session that will not free must not keep the
+        stream in the scheduler, where it would be finalized again every tick."""
+        rec = _Recorder()
+        live = [_request("s1")]
+        live[0].audio_final = True
+
+        def angry(req):
+            raise RuntimeError("session already gone")
+
+        ex = self._executor(rec, running=live, free_session=angry)
+        self._streaming(monkeypatch, ending={"s1"})
+
+        outs = ex.step()
+
+        assert [o.text for o in outs] == ["text of s1"]
+        assert ("stream", "s1") in rec.freed and rec.finished == ["s1"]
+
+    def test_a_turn_that_cannot_be_closed_fails_its_stream_alone(self, monkeypatch):
+        """``vad.mode="segment"``: closing a turn finalizes the stream's decoder
+        and rewinds its caches, per stream, ahead of the forward."""
+        rec = _Recorder()
+        live = [_request("s1"), _request("s2")]
+        ex = self._executor(rec, running=live)
+        ex._mr.decoding_window, ex._mr.stride = 1, 1
+        ex._vad = SimpleNamespace(
+            gates_encoder=True,
+            needs_audio=False,
+            should_encode=lambda rid, start, end: True,
+            endpointed=lambda rid: None,
+            close=lambda rid: None,
+            advance_from_map=lambda ready, m: None,
+            drain_events=lambda rid: [],
+            finish=lambda rid: ([], []),
+        )
+        monkeypatch.setattr(StreamingExecutor, "_input_frame_seconds", property(lambda self: 0.01))
+
+        def close_turn(req, start_s, outputs):
+            if req.request_id == "s1":
+                raise RuntimeError("turn close failed half way")
+
+        ex._maybe_close_turn = close_turn
+        forwarded = []
+        ex._mr.forward_streaming_step = lambda reqs: forwarded.extend(
+            r.request_id for r in reqs
+        ) or {r.request_id: torch.zeros(1) for r in reqs}
+        self._streaming(monkeypatch)
+
+        outs = ex.step()
+
+        assert [(o.request_id, o.error_stage) for o in outs] == [("s1", "streaming_turn")]
+        assert forwarded == ["s2"], "the other stream's window was still encoded"
+        assert rec.finished == ["s1"]
+
+
+class TestFinalizeEach:
+    """``DecodeStrategy.finalize_each``: one result per stream, a failure in its place."""
+
+    class _Looped(OneShotStrategy):
+        """On the default ``finalize_batch``, a loop of ``finalize``."""
+
+        def __init__(self, bad=()):
+            self.bad, self.calls = set(bad), []
+
+        def finalize(self, request):
+            self.calls.append(request.request_id)
+            if request.request_id in self.bad:
+                raise RuntimeError(f"cannot finalize {request.request_id}")
+            return RequestOutput(request.request_id, "ok", [[1]])
+
+    class _Batched(_Looped):
+        """With a batched read-back of its own, which may fail as a whole."""
+
+        batch_fails = False
+
+        def finalize_batch(self, requests):
+            if self.batch_fails:
+                raise RuntimeError("the batched read-back failed")
+            return [RequestOutput(r.request_id, "batched", [[1]]) for r in requests]
+
+    def test_a_looped_family_finalizes_each_stream_once(self):
+        strategy = self._Looped(bad={"b"})
+        got = strategy.finalize_each([_request("a"), _request("b"), _request("c")])
+        assert [type(x).__name__ for x in got] == ["RequestOutput", "RuntimeError", "RequestOutput"]
+        assert strategy.calls == ["a", "b", "c"], "a stream was finalized twice"
+
+    def test_a_batched_read_back_is_one_call_when_it_works(self):
+        strategy = self._Batched()
+        got = strategy.finalize_each([_request("a"), _request("b")])
+        assert [x.text for x in got] == ["batched", "batched"] and strategy.calls == []
+
+    def test_a_batched_read_back_that_fails_is_asked_again_per_stream(self):
+        strategy = self._Batched(bad={"a"})
+        strategy.batch_fails = True
+        got = strategy.finalize_each([_request("a"), _request("b")])
+        assert isinstance(got[0], RuntimeError) and got[1].text == "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -1535,7 +1916,7 @@ def _lookahead_executor(order: _OrderRecorder, *, lookahead: bool):
     ex._op = SimpleNamespace(
         decode_streaming_batch=decode,
         finalize_streaming=lambda req: RequestOutput(req.request_id, "", [[]]),
-        finalize_streaming_batch=lambda reqs: [RequestOutput(r.request_id, "", [[]]) for r in reqs],
+        finalize_streaming_each=lambda reqs: [RequestOutput(r.request_id, "", [[]]) for r in reqs],
         fill_nbest_texts=lambda req, out: None,
         free_session=lambda r: None,
     )

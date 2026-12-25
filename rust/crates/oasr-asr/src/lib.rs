@@ -20,9 +20,11 @@
 //! so the serving front-ends run it through [`DecodePool`], off their async
 //! workers.
 //!
-//! **Opus is the one gap**, and a declared one: there is no pure-Rust decoder,
-//! and pulling in libopus would add a C dependency to every build.  An Opus
-//! track demuxes and then fails with [`AudioError::UnsupportedCodec`].
+//! **Opus is decoded by libopus** (the `opus` feature, on by default): the
+//! reference decoder, built from bundled source and linked statically, since
+//! symphonia has no Opus decoder and a browser records nothing else.  A build
+//! without the feature refuses an Opus track with
+//! [`AudioError::UnsupportedCodec`].
 
 pub mod audio;
 pub mod budget;

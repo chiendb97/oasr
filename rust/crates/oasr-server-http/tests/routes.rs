@@ -39,6 +39,7 @@ fn state(mode: ServiceMode, served: &[&str]) -> Arc<ServerState> {
         decode_pool: DecodePool::new(2),
         served_model_names: served.iter().map(|s| (*s).to_owned()).collect(),
         model_id: "/ckpt/u2pp-conformer".into(),
+        model: oasr_wire::ModelInfo::default(),
     })
 }
 
@@ -331,24 +332,139 @@ async fn any_model_name_is_accepted_by_default() {
 #[tokio::test]
 async fn word_granularity_reaches_the_engine() {
     let audio = wav(1_600);
-    for granularity in ["word", "segment"] {
+    let (status, body) = send(
+        router(ServiceMode::Offline, &[]),
+        upload(
+            "/v1/audio/transcriptions",
+            &[
+                ("response_format", "verbose_json"),
+                ("timestamp_granularities[]", "word"),
+            ],
+            Some(("a.wav", "audio/wav", &audio)),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+}
+
+/// A router whose engine says it can time words offline.
+fn timing_router() -> axum::Router {
+    let mut st = state(ServiceMode::Offline, &[]);
+    Arc::get_mut(&mut st).unwrap().model.word_timings = vec!["offline".into()];
+    build_router(st, RouterLimits::default())
+}
+
+/// Timed segments are cut from word timings.  On an engine that has none the
+/// request used to be answered with one segment spanning the file, which is
+/// not what was asked for.
+#[tokio::test]
+async fn segment_granularity_is_served_from_word_timings_or_refused() {
+    let audio = wav(1_600);
+    let request = || {
+        upload(
+            "/v1/audio/transcriptions",
+            &[
+                ("response_format", "verbose_json"),
+                ("timestamp_granularities[]", "segment"),
+            ],
+            Some(("a.wav", "audio/wav", &audio)),
+        )
+    };
+    let (status, body) = send(timing_router(), request()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+    let (status, body) = send(router(ServiceMode::Offline, &[]), request()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error = &json(&body)["error"];
+    assert_eq!(error["param"], "timestamp_granularities");
+    assert!(error["message"].as_str().unwrap().contains("word timings"));
+}
+
+/// Every field of OpenAI's transcription request, and what this server does
+/// with it: acts on it (the request reaches the engine, which this harness
+/// refuses with 503), or refuses it by name (400).  Nothing is read and dropped.
+#[tokio::test]
+async fn every_request_field_is_acted_on_or_refused() {
+    let audio = wav(1_600);
+    let file = Some(("a.wav", "audio/wav", &audio[..]));
+    const ACTED_ON: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+    const REFUSED: StatusCode = StatusCode::BAD_REQUEST;
+    /// The form fields sent, the status wanted, and the field a refusal names.
+    type Case<'a> = (&'a [(&'a str, &'a str)], StatusCode, &'a str);
+    let cases: &[Case] = &[
+        (&[], ACTED_ON, ""),
+        (&[("model", "whisper-1")], ACTED_ON, ""),
+        (&[("language", "en")], ACTED_ON, ""),
+        (&[("prompt", "Ada Lovelace")], ACTED_ON, ""),
+        (&[("temperature", "0.2")], ACTED_ON, ""),
+        (&[("response_format", "json")], ACTED_ON, ""),
+        (&[("response_format", "text")], ACTED_ON, ""),
+        (&[("response_format", "srt")], ACTED_ON, ""),
+        (&[("response_format", "vtt")], ACTED_ON, ""),
+        (&[("response_format", "verbose_json")], ACTED_ON, ""),
+        (&[("stream", "true")], ACTED_ON, ""),
+        (&[("stream", "True")], ACTED_ON, ""),
+        (&[("stream", "false")], ACTED_ON, ""),
+        (&[("include[]", "")], ACTED_ON, ""),
+        (
+            &[
+                ("response_format", "verbose_json"),
+                ("timestamp_granularities[]", "word"),
+            ],
+            ACTED_ON,
+            "",
+        ),
+        (
+            &[
+                ("response_format", "verbose_json"),
+                ("chunking_strategy", "auto"),
+            ],
+            ACTED_ON,
+            "",
+        ),
+        // ---- refused, each by its own name ----
+        (&[("stream", "maybe")], REFUSED, "stream"),
+        (&[("temperature", "warm")], REFUSED, "temperature"),
+        (
+            &[("response_format", "diarized_json")],
+            REFUSED,
+            "response_format",
+        ),
+        (&[("include[]", "logprobs")], REFUSED, "include"),
+        (
+            &[("known_speaker_names[]", "ada")],
+            REFUSED,
+            "known_speaker_names",
+        ),
+        (
+            &[("known_speaker_references[]", "data:...")],
+            REFUSED,
+            "known_speaker_references",
+        ),
+        (
+            &[("timestamp_granularities[]", "word")],
+            REFUSED,
+            "timestamp_granularities",
+        ),
+        (
+            &[("chunking_strategy", "auto")],
+            REFUSED,
+            "chunking_strategy",
+        ),
+        (&[("language", "not a tag!")], REFUSED, "language"),
+        (&[("voice", "alloy")], REFUSED, "voice"),
+        (&[("beam_size", "5")], REFUSED, "beam_size"),
+    ];
+    for (fields, want, param) in cases {
         let (status, body) = send(
             router(ServiceMode::Offline, &[]),
-            upload(
-                "/v1/audio/transcriptions",
-                &[
-                    ("response_format", "verbose_json"),
-                    ("timestamp_granularities[]", granularity),
-                ],
-                Some(("a.wav", "audio/wav", &audio)),
-            ),
+            upload("/v1/audio/transcriptions", fields, file),
         )
         .await;
-        assert_eq!(
-            status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "granularity={granularity}: {body}"
-        );
+        assert_eq!(status, *want, "{fields:?}: {body}");
+        if *want == REFUSED {
+            assert_eq!(json(&body)["error"]["param"], *param, "{fields:?}: {body}");
+        }
     }
 }
 
@@ -666,19 +782,48 @@ async fn the_google_shaped_route_accepts_the_new_encodings() {
     }
 }
 
+/// A codec no build decodes is named as unimplemented, not as a decode failure.
 #[tokio::test]
-async fn opus_reports_unimplemented_rather_than_a_decode_failure() {
+async fn a_codec_nothing_decodes_reports_unimplemented_rather_than_a_decode_failure() {
     let (status, body) = send(
         router(ServiceMode::Offline, &[]),
         Request::builder()
             .method("POST")
-            .uri("/v1/speech:recognize?encoding=OGG_OPUS")
+            .uri("/v1/speech:recognize?encoding=AMR_WB")
             .body(Body::from(vec![0u8; 64]))
             .unwrap(),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(json(&body)["error"]["status"], "UNIMPLEMENTED");
+}
+
+/// Opus was on that list: a browser's recording (WebM/Opus) was answered 501.
+/// It decodes now, declared by name or found in the container.
+#[tokio::test]
+async fn opus_decodes_and_reaches_the_engine() {
+    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../oasr-asr/tests/fixtures");
+    for (encoding, file) in [
+        ("WEBM_OPUS", "tone.webm"),
+        ("OGG_OPUS", "tone.opus"),
+        ("AUTO", "tone_48k_stereo.webm"),
+    ] {
+        let audio = std::fs::read(format!("{FIXTURES}/{file}")).unwrap();
+        let (status, text) = send(
+            router(ServiceMode::Offline, &[]),
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/speech:recognize?encoding={encoding}"))
+                .body(Body::from(audio))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{encoding} ({file}) should decode and reach the engine: {text}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -851,11 +996,111 @@ fn unread_body(len: usize) -> (Body, Arc<std::sync::atomic::AtomicBool>) {
 /// Everything that reads audio, returns a transcript or describes the
 /// deployment.  The server had no access control at all: whoever could reach
 /// the port could use the GPU and read the model's name and the host's metrics.
+/// Every route the router serves.  A route added to the router is added here,
+/// to the key test below, and to `src/openapi.json`.
+const ROUTES: [&str; 9] = [
+    "/healthz",
+    "/metrics",
+    "/openapi.json",
+    "/readyz",
+    "/v1/audio/transcriptions",
+    "/v1/audio/translations",
+    "/v1/models",
+    "/v1/realtime",
+    "/v1/speech:recognize",
+];
+
+/// `GET /openapi.json` describes the routes this server has: each of them, and
+/// no other.  A description nobody checks goes the way of the GPU table.
+#[tokio::test]
+async fn the_api_description_names_every_route_and_only_those() {
+    let (status, body) = send(
+        router(ServiceMode::Offline, &[]),
+        Request::builder()
+            .uri("/openapi.json")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let doc = json(&body);
+    assert_eq!(doc["openapi"], "3.1.0");
+    assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
+    let mut described: Vec<&str> = doc["paths"]
+        .as_object()
+        .expect("paths")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    described.sort_unstable();
+    assert_eq!(described, ROUTES);
+
+    // Each described route exists: none of them is the router's 404.
+    for path in ROUTES {
+        let method = if doc["paths"][path].get("post").is_some() {
+            "POST"
+        } else {
+            "GET"
+        };
+        let (status, _) = send(
+            router(ServiceMode::Offline, &[]),
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_ne!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        assert_ne!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
+    }
+}
+
+/// The fields the description gives the upload route are the ones the route
+/// itself says it takes, when it refuses one it does not know.
+#[tokio::test]
+async fn the_described_upload_fields_are_the_ones_the_route_takes() {
+    let audio = wav(1_600);
+    let (status, body) = send(
+        router(ServiceMode::Offline, &[]),
+        upload(
+            "/v1/audio/transcriptions",
+            &[("no_such_field", "1")],
+            Some(("a.wav", "audio/wav", &audio)),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let message = json(&body)["error"]["message"].as_str().unwrap().to_owned();
+    let listed = message
+        .split_once("this route takes ")
+        .expect("the refusal lists the fields")
+        .1
+        .replace(" and ", ", ");
+    let mut takes: Vec<&str> = listed.split(", ").map(str::trim).collect();
+    takes.sort_unstable();
+
+    let doc: serde_json::Value =
+        serde_json::from_str(oasr_server_http::router::openapi_document()).unwrap();
+    let schema = &doc["paths"]["/v1/audio/transcriptions"]["post"]["requestBody"]["content"]
+        ["multipart/form-data"]["schema"];
+    let mut described: Vec<&str> = schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    described.sort_unstable();
+    assert_eq!(described, takes);
+    assert_eq!(schema["additionalProperties"], false);
+}
+
 #[tokio::test]
 async fn every_route_but_the_probes_asks_for_the_key() {
     let audio = wav(1_600);
     let requests: Vec<(&str, Request<Body>)> = vec![
         ("/v1/models", get("/v1/models", None)),
+        ("/openapi.json", get("/openapi.json", None)),
         ("/metrics", get("/metrics", None)),
         ("/v1/realtime", get("/v1/realtime", None)),
         (

@@ -1,0 +1,4 @@
+# Who is asked to review a change, by path.  The last matching line wins.
+# One maintainer today (MAINTAINERS.md); an area gets its own line when someone
+# takes it on.
+*       @chiendb97

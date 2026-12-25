@@ -74,6 +74,10 @@ class ConvertedCheckpoint:
     #: The checkpoint's :class:`~oasr.quantization.QuantizationSpec` (native
     #: format v2 only), or ``None`` for full-precision weights.
     quantization: Any = None
+    #: Where a native bundle says it came from (its ``provenance`` section), or
+    #: ``None``: a checkpoint in another format, or a bundle written before the
+    #: section existed.
+    provenance: Optional[Dict[str, Any]] = None
 
 
 def sniff_legacy_tokenizer_spec(ckpt_dir: Path) -> Optional[TokenizerSpec]:

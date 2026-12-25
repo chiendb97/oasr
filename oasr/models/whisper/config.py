@@ -68,6 +68,19 @@ class WhisperModelConfig(BaseModelConfig):
     # existed): the per-request VAD options then fail loudly rather than
     # reporting a probability derived from some other token's logit.
     no_speech_token_id: Optional[int] = None
+    # Whether the snapshot leaves the language to the audio: its
+    # ``generation_config.json`` has no token in the language slot, which is how
+    # a multilingual Whisper says "detect it".  The slot in
+    # ``forced_decoder_ids`` then holds a default (``<|en|>``) that only applies
+    # when detection is turned off.  ``False`` on an English-only build, on a
+    # snapshot that pins a language, and on anything converted before this
+    # field existed -- which keeps decoding in its default until re-converted.
+    detect_language: bool = False
+    # ``<|startofprev|>``: the token a text prompt is introduced by, ahead of
+    # ``<|startoftranscript|>``.  ``None`` on a vocabulary without it, and on a
+    # bundle converted before this field existed: a request's ``prompt`` is
+    # then refused rather than dropped.
+    sot_prev_token_id: Optional[int] = None
 
     @property
     def head_dim(self) -> int:

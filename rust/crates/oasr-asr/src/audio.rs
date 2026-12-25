@@ -35,8 +35,9 @@ pub enum AudioError {
     /// The container demuxed but its bitstream could not be decoded.
     #[error("container decode: {0}")]
     Container(String),
-    /// The container demuxed and named a codec this build cannot decode —
-    /// Opus, in practice.  Declared rather than silently mis-decoded.
+    /// The container demuxed and named a codec this build cannot decode:
+    /// Opus in a build without the `opus` feature, or one nothing here
+    /// decodes.  Declared rather than silently mis-decoded.
     #[error("unsupported codec: {0}")]
     UnsupportedCodec(String),
     /// The decoded waveform exceeded the configured ceiling.  Reported in

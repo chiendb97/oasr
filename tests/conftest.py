@@ -14,8 +14,19 @@ run mean something (see ``tests/assets.py`` and ``docs/ci.md``):
     Fail the session if fewer than *N* tests passed.  A CUDA guard added to the
     wrong scope, or an import that quietly turns a module into skips, otherwise
     shrinks coverage without turning anything red.
+
+``--test-timeout SECONDS``
+    End the run, with every thread's stack, when one test runs longer than this
+    (an hour by default).  A test hung in a CUDA call cannot be interrupted from
+    Python; it used to hold the job until the runner's own limit.
+
+``--max-other-skips N``
+    Fail the session if more than *N* tests skipped for a reason other than a
+    missing asset or a missing GPU.  Those two are counted by their own gates;
+    the ``other skips:`` lines at the end of every run list the rest.
 """
 
+import faulthandler
 import os
 import sys
 
@@ -90,6 +101,29 @@ def pytest_addoption(parser):
         default=0,
         help="Fail the session if fewer than N tests passed (coverage floor)",
     )
+    parser.addoption(
+        "--test-timeout",
+        action="store",
+        type=float,
+        default=float(os.environ.get("OASR_TEST_TIMEOUT", "3600")),
+        metavar="SECONDS",
+        help=(
+            "End the run, with every thread's stack, when one test runs longer than "
+            "this (default 3600, or $OASR_TEST_TIMEOUT; 0 disables).  A test hung in "
+            "a CUDA call otherwise holds the job until the runner's own limit"
+        ),
+    )
+    parser.addoption(
+        "--max-other-skips",
+        action="store",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Fail the session if more than N tests skipped for a reason other than "
+            "a missing asset or a missing GPU (see the `other skips:` summary line)"
+        ),
+    )
 
 
 # CLI option -> the env var tests/assets.py reads.  Writing the option back into
@@ -123,6 +157,15 @@ def pytest_configure(config):
         allow_missing=config.getoption("--allow-missing-asset"),
     )
 
+    # The watchdog writes here: the real stderr, duplicated now, because pytest
+    # replaces fd 2 while it captures and a hang is exactly when that capture
+    # is never shown.
+    if config.getoption("--test-timeout") > 0:
+        try:
+            _WATCHDOG["out"] = os.fdopen(os.dup(sys.__stderr__.fileno()), "w")
+        except (OSError, ValueError, AttributeError):  # no real stderr (an embedder)
+            _WATCHDOG["out"] = None
+
 
 def pytest_report_header(config):
     """Say up front what the run can and cannot check."""
@@ -154,14 +197,60 @@ def pytest_runtest_setup(item):
             assets.require(*mark.args)
 
 
+#: Where the per-test watchdog writes (``--test-timeout``); set in ``pytest_configure``.
+_WATCHDOG: dict = {"out": None}
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    """Bound one test's wall time (``--test-timeout``).
+
+    A hung test is usually hung in a CUDA call, with the GIL held or a device
+    that will never answer, so nothing written in Python can interrupt it and a
+    signal is not delivered until the call returns.  ``faulthandler``'s watchdog
+    is a C thread: it dumps every thread's stack, which names the test and the
+    call it is stuck in, and ends the process.  The run fails in an hour, with
+    evidence, instead of at the runner's limit with none.
+    """
+    del nextitem
+    timeout = item.config.getoption("--test-timeout")
+    out = _WATCHDOG["out"]
+    armed = timeout > 0 and out is not None
+    if armed:
+        faulthandler.dump_traceback_later(timeout, exit=True, file=out)
+    try:
+        yield
+    finally:
+        if armed:
+            faulthandler.cancel_dump_traceback_later()
+
+
 #: Passed-test tally for the ``--min-passed`` floor.  Counted here rather than
 #: read off the terminal reporter so the floor also works under ``-p no:terminal``.
 _PASSED = {"n": 0}
+#: Skips that are neither a missing asset nor a missing GPU, by reason.  Those
+#: two are counted and reported by their own gates; what is left is every
+#: ``pytest.skip`` and ``importorskip`` nothing else accounts for, which is
+#: where a test that quietly stopped running hides.
+_OTHER_SKIPS: dict = {}
+
+
+def _skip_reason(report) -> str:
+    longrepr = report.longrepr
+    if isinstance(longrepr, tuple) and len(longrepr) == 3:
+        return str(longrepr[2]).removeprefix("Skipped: ")
+    return str(longrepr)
 
 
 def pytest_runtest_logreport(report):
     if report.when == "call" and report.passed:
         _PASSED["n"] += 1
+    if report.skipped and not hasattr(report, "wasxfail"):
+        reason = _skip_reason(report)
+        # ``assets.require`` words its skips ``<what>: ... (set $ENV)``.
+        if reason == "CUDA not available" or "(set $" in reason:
+            return
+        _OTHER_SKIPS[reason] = _OTHER_SKIPS.get(reason, 0) + 1
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
@@ -178,6 +267,21 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
             f"  -> {total} test(s) skipped for missing or incomplete assets. "
             f"A green run does not cover them; use --strict-assets to make this fatal."
         )
+
+    if _OTHER_SKIPS:
+        total = sum(_OTHER_SKIPS.values())
+        limit = config.getoption("--max-other-skips")
+        over = limit is not None and total > limit
+        write(
+            f"other skips: {total} test(s) skipped for a reason that is neither a "
+            "missing asset nor a missing GPU"
+            + (f"  <-- OVER --max-other-skips {limit}" if over else ""),
+            red=over,
+        )
+        for reason, count in sorted(_OTHER_SKIPS.items(), key=lambda kv: (-kv[1], kv[0]))[:12]:
+            write(f"  {count:4d}  {reason[:140]}")
+        if len(_OTHER_SKIPS) > 12:
+            write(f"        ... and {len(_OTHER_SKIPS) - 12} more reason(s)")
 
     floor = config.getoption("--min-passed")
     if floor:
@@ -197,6 +301,16 @@ def pytest_sessionfinish(session, exitstatus):
             f"\nERROR: only {_PASSED['n']} tests passed, below the --min-passed "
             f"floor of {floor}.  Coverage shrank — find what started skipping "
             f"rather than lowering the floor.",
+            file=sys.stderr,
+        )
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    limit = session.config.getoption("--max-other-skips")
+    skipped = sum(_OTHER_SKIPS.values())
+    if limit is not None and skipped > limit and exitstatus == pytest.ExitCode.OK:
+        print(
+            f"\nERROR: {skipped} tests skipped outside the asset and GPU gates, above "
+            f"--max-other-skips {limit}.  Read the `other skips:` lines: a test that "
+            "skips for a reason nobody counts is a test that stopped running.",
             file=sys.stderr,
         )
         session.exitstatus = pytest.ExitCode.TESTS_FAILED

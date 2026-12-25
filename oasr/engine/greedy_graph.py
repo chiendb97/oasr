@@ -54,7 +54,11 @@ import tvm_ffi
 
 from oasr.utils.capture_guard import capture_guard
 
-from .capture_recovery import capture_warmup_stream, recover_from_failed_capture
+from .capture_recovery import (
+    capture_warmup_stream,
+    recover_from_failed_capture,
+    release_after_capture_oom,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +145,8 @@ class GreedyLoopGraphCache:
         self.hits = 0
         self.fallbacks = 0
         self.captures = 0
+        #: Times a capture ran out of memory and turned the cache off (0 or 1).
+        self.fallback_disabled = 0
 
     # ------------------------------------------------------------------
     # Introspection
@@ -160,7 +166,20 @@ class GreedyLoopGraphCache:
             "captures": self.captures,
             "hits": self.hits,
             "fallbacks": self.fallbacks,
+            "fallback_disabled": self.fallback_disabled,
         }
+
+    def _disable_after_oom(self, device: torch.device) -> None:
+        """Turn the cache off after a capture ran out of memory, and free its graphs.
+
+        A cache that is off never replays, so the graphs it holds would only
+        take memory from the eager path that now serves every shape
+        (:func:`~oasr.engine.capture_recovery.release_after_capture_oom`).
+        """
+        self._disabled = True
+        self.fallback_disabled += 1
+        pool, self._pool = self._pool, None
+        release_after_capture_oom(device, pool, self.release)
 
     def release(self) -> None:
         """Return the graph pool's VRAM.  Idempotent."""
@@ -346,9 +365,7 @@ class GreedyLoopGraphCache:
             torch.cuda.synchronize()
         except torch.cuda.OutOfMemoryError:
             logger.warning("greedy loop graph capture ran out of memory; disabling capture")
-            self._disabled = True
-            recover_from_failed_capture(device, self._pool)
-            self._pool = None
+            self._disable_after_oom(device)
             return None
         except Exception as exc:
             logger.warning("greedy loop graph capture failed for B=%d T_cap=%d: %s", B, t_cap, exc)

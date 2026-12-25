@@ -47,11 +47,10 @@ install_toolchain() {
         log "CUDA $CUDA_VERSION: nvcc, and what torch's CMake targets link"
         dnf config-manager --add-repo \
             https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
-        # openssl-devel: openssl-sys is in oasr._core's graph (via the Prometheus
-        # exporter's hyper-tls); it needs the headers, and nothing ends up linked.
+        # No openssl-devel: openssl-sys left oasr._core's graph with the
+        # Prometheus exporter's unused push-gateway client.
         dnf install -y -q --setopt=install_weak_deps=False \
-            "cuda-nvcc-$v" "cuda-cudart-devel-$v" "cuda-nvrtc-devel-$v" "cuda-driver-devel-$v" \
-            openssl-devel
+            "cuda-nvcc-$v" "cuda-cudart-devel-$v" "cuda-nvrtc-devel-$v" "cuda-driver-devel-$v"
         dnf clean all -q
     fi
     if ! command -v protoc >/dev/null; then

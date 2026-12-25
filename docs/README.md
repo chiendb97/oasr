@@ -2,8 +2,8 @@
 
 OASR is an open-source inference and serving engine for speech recognition on
 NVIDIA GPUs. These pages are its stable technical documentation: architecture,
-components, algorithms, interfaces and operation. For installation and a quick
-start, see the [project README](../README.md).
+components, algorithms, interfaces and operation. **New here? Start with the
+[quickstart](quickstart.md)**: from nothing to a transcript on one page.
 
 - Contributor and coding-agent instructions live in [`AGENTS.md`](../AGENTS.md)
   (`CLAUDE.md` includes it); the contribution workflow is in
@@ -18,12 +18,16 @@ start, see the [project README](../README.md).
 
 | Document | Covers |
 |---|---|
-| [`../README.md`](../README.md) | Project overview, install, quick start, supported models |
+| [`../README.md`](../README.md) | Project overview and supported models |
+| [quickstart.md](quickstart.md) | Install, serve a model, transcribe, subtitles and word timestamps, a live stream: one page |
+| [install.md](install.md) | What you need (GPU, driver, CUDA, Python), and the three ways to install: a container, `pip`, a source checkout |
 | [faq.md](faq.md) | Short answers: supported models and GPUs, the OpenAI-compatible API, streaming, word timestamps, quantization, and when another tool fits better |
-| [checkpoints.md](checkpoints.md) | Loading a checkpoint: resolution precedence, converter contract, `oasr-convert`, the native format |
+| [checkpoints.md](checkpoints.md) | The model catalogue and `oasr pull`; loading a checkpoint: resolution precedence, converter contract, `oasr-convert`, the native format |
+| [troubleshooting.md](troubleshooting.md) | By what you see: install and start-up failures, request errors by status, engine states, performance |
+| [upgrading.md](upgrading.md) | What each release requires of a deployment that already runs OASR |
 | [benchmarks.md](benchmarks.md) | Engine, service and accuracy benchmark recipes; measurement protocol |
 | [asrbench.md](asrbench.md) | The ASR inference performance suite: datasets, workloads, latency/throughput/concurrency/streaming protocol, backends, regression gating, reports |
-| [ci.md](ci.md) | The six workflows, running the gates locally, the asset gate, the accuracy gate |
+| [ci.md](ci.md) | The workflows, running the gates locally, the asset gate, the accuracy gate |
 
 ## Architecture and design
 
@@ -53,6 +57,7 @@ start, see the [project README](../README.md).
 
 | Document | Covers |
 |---|---|
+| [deployment.md](deployment.md) | Running the server for other machines: a container, access and keys, TLS behind nginx or Caddy, several GPUs, probes, restarts and shutdown, Kubernetes |
 | [serving.md](serving.md) | `oasr-server`: the Rust workspace, HTTP + gRPC APIs, dispatcher, limits, metrics, deployment topology |
 | [releasing.md](releasing.md) | Publishing a release: what PyPI, GHCR and the GitHub Release get, how the manylinux wheels, the container image and the source tarball are built and checked, the one-time setup, the steps of a release |
 | [development_image.md](development_image.md) | The development image: what `docker/Dockerfile.dev` holds and where, mounting a checkout, running it without root, building, validating, tagging and publishing it to Docker Hub |

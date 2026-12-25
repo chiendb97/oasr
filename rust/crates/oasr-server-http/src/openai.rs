@@ -44,6 +44,7 @@ use crate::engine_call::submit_offline_and_wait;
 use crate::http_metrics::openai_offline;
 use crate::recognize::{normalize_optional_language, normalize_task};
 use crate::router::{AppState, BodyHold, RequestDeadline, ServiceMode};
+use crate::segments::{self, Cue, CueLimits};
 
 /// `POST /v1/audio/transcriptions`
 pub async fn handle_transcriptions(
@@ -186,6 +187,17 @@ impl ResponseFormat {
     }
 }
 
+/// `true` / `false` as a form field spells them: any case, and `1` / `0`.
+/// `stream=True` -- what Python prints for a boolean -- used to read as false,
+/// and the caller got one JSON body where it had asked for events.
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" | "" => Some(false),
+        _ => None,
+    }
+}
+
 /// The parsed multipart form.
 struct AudioForm {
     file: Bytes,
@@ -312,14 +324,40 @@ async fn read_form(mut form: Multipart) -> Result<AudioForm, Response> {
                             )
                         })?)
                     }
-                    "stream" => out.stream = matches!(value.trim(), "true" | "1" | "yes"),
+                    "stream" => {
+                        out.stream = parse_bool(&value).ok_or_else(|| {
+                            invalid_request(
+                                Some("stream"),
+                                format!("stream must be true or false, got {value:?}"),
+                            )
+                        })?
+                    }
                     _ => unreachable!("outer match limits the names"),
                 }
             }
-            // Everything else is read and dropped so the body is fully
-            // consumed.
-            _ => {
-                let _ = field.bytes().await;
+            // Speaker labels: asked for by name, and not something any model
+            // here produces.  A caller who sent these will look for them.
+            "known_speaker_names"
+            | "known_speaker_names[]"
+            | "known_speaker_references"
+            | "known_speaker_references[]" => {
+                return Err(invalid_request(
+                    Some(name.trim_end_matches("[]")),
+                    "speaker labels are not supported: this server does not diarize",
+                ));
+            }
+            // A field this server has never heard of.  It used to be read and
+            // dropped, which told a caller nothing about whether the setting it
+            // sent had done anything.
+            other => {
+                return Err(invalid_request(
+                    Some(other),
+                    format!(
+                        "unknown field {other:?}; this route takes file, model, language, \
+                         prompt, response_format, temperature, stream, \
+                         timestamp_granularities[] and chunking_strategy"
+                    ),
+                ));
             }
         }
     }
@@ -361,6 +399,32 @@ impl AudioForm {
             && self.granularities.iter().any(|g| g == "word")
     }
 
+    /// Whether `timestamp_granularities[]` asked for segment-level times.
+    fn wants_timed_segments(&self) -> bool {
+        matches!(self.response_format, ResponseFormat::VerboseJson)
+            && self.granularities.iter().any(|g| g == "segment")
+    }
+
+    /// Whether the response is built from word timings: asked for outright, or
+    /// needed for what was -- subtitle cues, timed segments, the text of each
+    /// detected span.
+    ///
+    /// For the ones that are only *needed*, an engine that cannot time words is
+    /// not asked: the subtitle is then one cue and a span has no text of its
+    /// own, as before.  Timed segments have no such fallback and are refused
+    /// by the caller ([`Self::refusal`]).
+    fn needs_word_timings(&self, model: &oasr_wire::ModelInfo) -> bool {
+        if self.wants_words() {
+            return true;
+        }
+        let built_from_words = matches!(
+            self.response_format,
+            ResponseFormat::Srt | ResponseFormat::Vtt
+        ) || self.wants_timed_segments()
+            || self.wants_segments();
+        built_from_words && model.times_words("offline")
+    }
+
     /// Whether this request asked for speech spans.
     ///
     /// Two ways in, because OpenAI has two: `chunking_strategy` (`"auto"`, or a
@@ -374,7 +438,11 @@ impl AudioForm {
     }
 
     /// Map the form's knobs to the engine's per-request decoding options.
-    fn decoding_params(&self, endpoint: Endpoint) -> Result<Option<DecodingParams>, String> {
+    fn decoding_params(
+        &self,
+        endpoint: Endpoint,
+        model: &oasr_wire::ModelInfo,
+    ) -> Result<Option<DecodingParams>, String> {
         DecodingParams {
             n_best: None,
             max_new_tokens: None,
@@ -386,7 +454,7 @@ impl AudioForm {
             // `/v1/audio/translations` *is* the task; there is no form field.
             task: normalize_task(endpoint.task()),
             language: normalize_optional_language(self.language.as_deref())?,
-            word_timestamps: self.wants_words().then_some(true),
+            word_timestamps: self.needs_word_timings(model).then_some(true),
             // A buffered upload has no turn to end; `chunking_strategy` asks
             // for VAD *segmentation*, which is an engine mode rather than a
             // per-request control, and it is honoured through `vad_events`.
@@ -416,30 +484,56 @@ impl AudioForm {
 /// looks authoritative and is guessed. `verbose_json` clients read the top-level
 /// `text` for the transcript and the segment array for the timing, which is what
 /// this gives them.
+#[allow(clippy::too_many_arguments)]
 fn verbose_segments(
     text: &str,
     spans: Option<&[oasr_wire::SpeechSegment]>,
+    words: Option<&[oasr_wire::WordTiming]>,
+    timed: bool,
     tokens: &[u32],
     end: f32,
     temperature: Option<f32>,
     no_speech_prob: Option<f32>,
 ) -> Vec<VerboseSegment> {
+    let words = words.unwrap_or(&[]);
     match spans {
-        Some(spans) if !spans.is_empty() => spans
-            .iter()
+        Some(spans) if !spans.is_empty() => {
+            // What was said in each span, when the engine timed the words; an
+            // engine that cannot leaves the spans their times and no text.
+            let mut texts = segments::span_texts(text, words, spans).unwrap_or_default();
+            texts.resize(spans.len(), String::new());
+            spans
+                .iter()
+                .zip(texts)
+                .enumerate()
+                .map(|(i, (s, text))| VerboseSegment {
+                    id: i as u32,
+                    seek: 0,
+                    start: s.start,
+                    end: s.end,
+                    text,
+                    tokens: Vec::new(),
+                    temperature,
+                    // Per span, this is what the detector measured there — which is
+                    // a different quantity from the decode family's whole-window
+                    // `no_speech_prob`, so only one of the two is ever attached.
+                    no_speech_prob: Some((1.0 - s.speech_prob).clamp(0.0, 1.0)),
+                })
+                .collect()
+        }
+        // `timestamp_granularities[]=segment`: the same cut a subtitle gets.
+        _ if timed && !words.is_empty() => segments::cues(text, words, &CueLimits::default())
+            .into_iter()
             .enumerate()
-            .map(|(i, s)| VerboseSegment {
+            .map(|(i, cue)| VerboseSegment {
                 id: i as u32,
                 seek: 0,
-                start: s.start,
-                end: s.end,
-                text: String::new(),
+                start: cue.start,
+                end: cue.end,
+                text: cue.text,
                 tokens: Vec::new(),
                 temperature,
-                // Per span, this is what the detector measured there — which is
-                // a different quantity from the decode family's whole-window
-                // `no_speech_prob`, so only one of the two is ever attached.
-                no_speech_prob: Some((1.0 - s.speech_prob).clamp(0.0, 1.0)),
+                no_speech_prob,
             })
             .collect(),
         _ => vec![VerboseSegment {
@@ -557,22 +651,49 @@ fn timecode(seconds: f32, millis_sep: char) -> String {
     format!("{hours:02}:{mins:02}:{secs:02}{millis_sep}{ms:03}")
 }
 
-fn srt_body(text: &str, end: f32) -> String {
-    format!(
-        "1\n{} --> {}\n{}\n\n",
-        timecode(0.0, ','),
-        timecode(end, ','),
-        text
-    )
+/// The cues of a subtitle response: cut from the word timings when the engine
+/// returned them, and otherwise the one cue there is anything to say about --
+/// the whole transcript over the whole duration.
+fn subtitle_cues(text: &str, words: Option<&[oasr_wire::WordTiming]>, end: f32) -> Vec<Cue> {
+    let cut = segments::cues(text, words.unwrap_or(&[]), &CueLimits::default());
+    if !cut.is_empty() {
+        return cut;
+    }
+    vec![Cue {
+        start: 0.0,
+        end,
+        text: text.to_string(),
+    }]
 }
 
-fn vtt_body(text: &str, end: f32) -> String {
-    format!(
-        "WEBVTT\n\n{} --> {}\n{}\n\n",
-        timecode(0.0, '.'),
-        timecode(end, '.'),
-        text
-    )
+fn srt_body(cues: &[Cue]) -> String {
+    let line = CueLimits::default().line_chars;
+    cues.iter()
+        .enumerate()
+        .map(|(i, cue)| {
+            format!(
+                "{}\n{} --> {}\n{}\n\n",
+                i + 1,
+                timecode(cue.start, ','),
+                timecode(cue.end, ','),
+                segments::wrapped(&cue.text, line)
+            )
+        })
+        .collect()
+}
+
+fn vtt_body(cues: &[Cue]) -> String {
+    let line = CueLimits::default().line_chars;
+    let mut body = String::from("WEBVTT\n\n");
+    for cue in cues {
+        body.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            timecode(cue.start, '.'),
+            timecode(cue.end, '.'),
+            segments::wrapped(&cue.text, line)
+        ));
+    }
+    body
 }
 
 fn plain_text(body: String, content_type: &'static str) -> Response {
@@ -665,6 +786,17 @@ async fn handle_audio(
                 "timestamp_granularities[] accepts \"word\" and \"segment\"",
             );
         }
+        // Timed segments are cut from word timings, and there is nothing to
+        // cut them from on an engine that has none: refused, where it used to
+        // be answered with one segment spanning the file.
+        if form.wants_timed_segments() && !s.model.times_words("offline") {
+            return invalid_request(
+                Some("timestamp_granularities"),
+                "timestamp_granularities[]=segment needs word timings, which this \
+                 model's decode family does not produce; without the parameter, \
+                 verbose_json returns one segment for the whole file",
+            );
+        }
         if form.stream && !form.response_format.streamable() {
             return invalid_request(
                 Some("stream"),
@@ -717,7 +849,12 @@ async fn handle_audio(
             }
         };
 
-        let decoding = match form.decoding_params(endpoint) {
+        // The one field the mapping can refuse on its own is the language
+        // tag; the rest is refused, by name, where it is read.
+        if let Err(msg) = normalize_optional_language(form.language.as_deref()) {
+            return invalid_request(Some("language"), msg);
+        }
+        let decoding = match form.decoding_params(endpoint, &s.model) {
             Ok(d) => d,
             Err(msg) => return invalid_request(None, msg),
         };
@@ -770,22 +907,28 @@ async fn handle_audio(
             ResponseFormat::Json => Json(json!({ "text": final_.text })).into_response(),
             ResponseFormat::Text => plain_text(final_.text, "text/plain; charset=utf-8"),
             ResponseFormat::Srt => plain_text(
-                srt_body(&final_.text, end),
+                srt_body(&subtitle_cues(&final_.text, final_.words.as_deref(), end)),
                 "application/x-subrip; charset=utf-8",
             ),
-            ResponseFormat::Vtt => {
-                plain_text(vtt_body(&final_.text, end), "text/vtt; charset=utf-8")
-            }
+            ResponseFormat::Vtt => plain_text(
+                vtt_body(&subtitle_cues(&final_.text, final_.words.as_deref(), end)),
+                "text/vtt; charset=utf-8",
+            ),
             ResponseFormat::VerboseJson => Json(VerboseResponse {
                 task: endpoint.reported_task(),
-                language: form
-                    .language
-                    .as_deref()
-                    .and_then(oasr_wire::normalize_language),
+                // What the engine decoded in -- named by the request, or
+                // detected in the audio -- and failing that, what was asked.
+                language: final_.language.clone().or_else(|| {
+                    form.language
+                        .as_deref()
+                        .and_then(oasr_wire::normalize_language)
+                }),
                 duration: duration_s,
                 segments: verbose_segments(
                     &final_.text,
                     final_.segments.as_deref(),
+                    final_.words.as_deref(),
+                    form.wants_timed_segments(),
                     final_.tokens.first().map(Vec::as_slice).unwrap_or(&[]),
                     end,
                     form.temperature,
@@ -1168,12 +1311,186 @@ mod tests {
         assert_eq!(timecode(-1.0, ','), "00:00:00,000");
     }
 
+    fn timed(word: &str, start: f32, end: f32) -> oasr_wire::WordTiming {
+        oasr_wire::WordTiming {
+            word: word.to_string(),
+            start,
+            end,
+            confidence: 1.0,
+        }
+    }
+
+    /// One cue spanning the whole file is what both formats used to return,
+    /// whatever the length: a subtitle no player can show.
     #[test]
-    fn srt_and_vtt_carry_one_cue_over_the_utterance() {
-        let srt = srt_body("hello world", 2.5);
-        assert!(srt.starts_with("1\n00:00:00,000 --> 00:00:02,500\nhello world"));
-        let vtt = vtt_body("hello world", 2.5);
-        assert!(vtt.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:02.500\nhello world"));
+    fn subtitles_are_cut_from_the_word_timings() {
+        let words = [
+            timed("hello", 0.0, 0.4),
+            timed("world.", 0.5, 0.9),
+            timed("goodbye", 3.0, 3.6),
+        ];
+        let cues = subtitle_cues("hello world. goodbye", Some(&words), 4.0);
+        assert_eq!(
+            srt_body(&cues),
+            "1\n00:00:00,000 --> 00:00:00,900\nhello world.\n\n\
+             2\n00:00:03,000 --> 00:00:03,600\ngoodbye\n\n"
+        );
+        assert_eq!(
+            vtt_body(&cues),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:00.900\nhello world.\n\n\
+             00:00:03.000 --> 00:00:03.600\ngoodbye\n\n"
+        );
+    }
+
+    /// An engine that cannot time words still answers: the one cue there is.
+    #[test]
+    fn without_word_timings_a_subtitle_is_the_whole_transcript_in_one_cue() {
+        for words in [None, Some(&[][..])] {
+            let cues = subtitle_cues("hello world", words, 2.5);
+            assert!(srt_body(&cues).starts_with("1\n00:00:00,000 --> 00:00:02,500\nhello world"));
+            assert!(
+                vtt_body(&cues).starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:02.500\nhello world")
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_cue_is_rendered_on_two_lines() {
+        let text = "the quick brown fox jumps over the lazy dog and keeps running";
+        let cues = [Cue {
+            start: 0.0,
+            end: 5.0,
+            text: text.to_string(),
+        }];
+        assert_eq!(
+            srt_body(&cues),
+            "1\n00:00:00,000 --> 00:00:05,000\n\
+             the quick brown fox jumps over\nthe lazy dog and keeps running\n\n"
+        );
+    }
+
+    /// `stream=True` is what Python prints for a boolean.  It read as false,
+    /// and the caller got one JSON body where it had asked for events.
+    #[test]
+    fn booleans_are_read_in_any_case_and_nonsense_is_not_false() {
+        for yes in ["true", "True", "TRUE", "1", " yes "] {
+            assert_eq!(parse_bool(yes), Some(true), "{yes:?}");
+        }
+        for no in ["false", "False", "0", "no", ""] {
+            assert_eq!(parse_bool(no), Some(false), "{no:?}");
+        }
+        assert_eq!(parse_bool("maybe"), None);
+    }
+
+    fn form_with(format: ResponseFormat, granularities: &[&str], chunking: bool) -> AudioForm {
+        AudioForm {
+            file: Bytes::from_static(b"x"),
+            filename: None,
+            content_type: None,
+            model: None,
+            language: None,
+            prompt: None,
+            response_format: format,
+            temperature: None,
+            granularities: granularities.iter().map(|g| g.to_string()).collect(),
+            chunking_strategy: chunking.then(|| "auto".to_string()),
+            stream: false,
+        }
+    }
+
+    /// The engine is asked for word timings when the response is built from
+    /// them -- and, where they are only a means, only if it can give them.
+    #[test]
+    fn word_timings_are_asked_for_when_the_response_is_built_from_them() {
+        let can = oasr_wire::ModelInfo {
+            word_timings: vec!["offline".into()],
+            ..Default::default()
+        };
+        let cannot = oasr_wire::ModelInfo::default();
+        let cases = [
+            (form_with(ResponseFormat::Json, &[], false), false, false),
+            (form_with(ResponseFormat::Text, &[], false), false, false),
+            (
+                form_with(ResponseFormat::VerboseJson, &[], false),
+                false,
+                false,
+            ),
+            (form_with(ResponseFormat::Srt, &[], false), true, false),
+            (form_with(ResponseFormat::Vtt, &[], false), true, false),
+            (
+                form_with(ResponseFormat::VerboseJson, &["segment"], false),
+                true,
+                false,
+            ),
+            (
+                form_with(ResponseFormat::VerboseJson, &[], true),
+                true,
+                false,
+            ),
+            // Asked for outright: the engine is asked either way, and refuses
+            // by name if it cannot.
+            (
+                form_with(ResponseFormat::VerboseJson, &["word"], false),
+                true,
+                true,
+            ),
+        ];
+        for (form, with_timings, without) in cases {
+            let label = format!("{:?} {:?}", form.response_format, form.granularities);
+            assert_eq!(form.needs_word_timings(&can), with_timings, "{label}");
+            assert_eq!(form.needs_word_timings(&cannot), without, "{label}");
+        }
+    }
+
+    #[test]
+    fn timed_segments_are_the_subtitle_cut_and_spans_get_their_words() {
+        let text = "hello world. goodbye";
+        let words = [
+            timed("hello", 0.0, 0.4),
+            timed("world.", 0.5, 0.9),
+            timed("goodbye", 3.0, 3.6),
+        ];
+        let timed_segments =
+            verbose_segments(text, None, Some(&words), true, &[1, 2], 4.0, None, None);
+        let got: Vec<(f32, f32, &str)> = timed_segments
+            .iter()
+            .map(|s| (s.start, s.end, s.text.as_str()))
+            .collect();
+        assert_eq!(got, [(0.0, 0.9, "hello world."), (3.0, 3.6, "goodbye")]);
+
+        // Not asked for: one segment, as before, with the tokens.
+        let whole = verbose_segments(text, None, Some(&words), false, &[1, 2], 4.0, None, None);
+        assert_eq!(whole.len(), 1);
+        assert_eq!((whole[0].text.as_str(), whole[0].tokens.len()), (text, 2));
+
+        // Detected spans say what was spoken in each.
+        let spans = [
+            oasr_wire::SpeechSegment {
+                start: 0.0,
+                end: 1.0,
+                speech_prob: 0.9,
+            },
+            oasr_wire::SpeechSegment {
+                start: 2.9,
+                end: 3.7,
+                speech_prob: 0.8,
+            },
+        ];
+        let by_span = verbose_segments(
+            text,
+            Some(&spans),
+            Some(&words),
+            false,
+            &[],
+            4.0,
+            None,
+            None,
+        );
+        let texts: Vec<&str> = by_span.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, ["hello world.", "goodbye"]);
+        // ... and keep their times with no text when the engine timed nothing.
+        let untimed = verbose_segments(text, Some(&spans), None, false, &[], 4.0, None, None);
+        assert!(untimed.iter().all(|s| s.text.is_empty()) && untimed.len() == 2);
     }
 
     /// The filename is the fallback container hint, and only when it names one
@@ -1222,7 +1539,7 @@ mod tests {
             stream: false,
         };
         let p = form
-            .decoding_params(Endpoint::Translations)
+            .decoding_params(Endpoint::Translations, &oasr_wire::ModelInfo::default())
             .unwrap()
             .expect("task is always set here, so params are never empty");
         assert_eq!(p.task.as_deref(), Some("translate"));
@@ -1253,7 +1570,8 @@ mod tests {
             stream: false,
         };
         assert_eq!(
-            bare.decoding_params(Endpoint::Transcriptions).unwrap(),
+            bare.decoding_params(Endpoint::Transcriptions, &oasr_wire::ModelInfo::default())
+                .unwrap(),
             None,
             "an upload with no options must carry no options"
         );
@@ -1263,7 +1581,7 @@ mod tests {
             ..bare
         };
         let p = with_lang
-            .decoding_params(Endpoint::Transcriptions)
+            .decoding_params(Endpoint::Transcriptions, &oasr_wire::ModelInfo::default())
             .unwrap()
             .unwrap();
         assert_eq!(p.task, None);
@@ -1293,7 +1611,7 @@ mod tests {
             stream: false,
         };
         let err = form
-            .decoding_params(Endpoint::Transcriptions)
+            .decoding_params(Endpoint::Transcriptions, &oasr_wire::ModelInfo::default())
             .expect_err("junk must not be silently dropped");
         assert!(err.contains("language"), "{err:?}");
     }

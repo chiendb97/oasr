@@ -1463,6 +1463,17 @@ class IncrementalArStrategy(DecodeStrategy):
         enc_lengths: torch.Tensor,
     ) -> None:
         plan = self._prefill_making_room(requests, enc_out, enc_lengths)
+        self._register(requests, enc_out, plan)
+
+    def _register(self, requests: List[Request], enc_out: torch.Tensor, plan: Prefill) -> None:
+        """Queue a prefilled micro-batch: its own group, or part of one already generating.
+
+        Apart from :meth:`begin_offline` so that a family whose rows cannot all
+        share one prefill (Whisper, when some carry a text prompt) can prefill
+        every part before any of them is queued: the caller rejects the whole
+        micro-batch when a prefill fails, and a part already generating by then
+        would answer its requests a second time.
+        """
         opts = [getattr(r, "decoding", None) for r in requests]
         if self._beam > 1:
             self._groups.append(self._make_beam_group(requests, plan, opts))
@@ -2060,6 +2071,7 @@ class IncrementalArStrategy(DecodeStrategy):
             scores=scores or None,
             finished=True,
             finish_reason=reason,
+            language=self.row_language(group.requests[index]),
         )
 
     def _beam_partials(self, advanced: List[ArBeamGroup]) -> List[RequestOutput]:
@@ -2116,6 +2128,16 @@ class IncrementalArStrategy(DecodeStrategy):
                     )
         return outputs
 
+    def row_language(self, request: Request) -> Optional[str]:
+        """The language ``request``'s transcript is in, where the family knows.
+
+        ``None`` is the default and the honest answer for a family with no
+        notion of language.  Called when a row finishes, after its tokens have
+        been read back -- which is what lets Whisper's answer be a value it
+        queued a copy of at prefill and never waited for.
+        """
+        return None
+
     def prefill_no_speech(
         self, requests: List[Request], logits: Optional[torch.Tensor]
     ) -> List[Optional[float]]:
@@ -2139,6 +2161,7 @@ class IncrementalArStrategy(DecodeStrategy):
         )
         if row < len(group.no_speech):
             out.no_speech_prob = group.no_speech[row]
+        out.language = self.row_language(group.requests[row])
         enc = group.align_enc[row] if row < len(group.align_enc) else None
         if enc is not None and tokens:
             # The row's decoder state is about to be dropped, so this is the

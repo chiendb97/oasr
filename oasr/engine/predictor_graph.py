@@ -54,7 +54,11 @@ import torch
 
 from oasr.utils.capture_guard import capture_guard
 
-from .capture_recovery import capture_warmup_stream, recover_from_failed_capture
+from .capture_recovery import (
+    capture_warmup_stream,
+    recover_from_failed_capture,
+    release_after_capture_oom,
+)
 
 logger = logging.getLogger("oasr.engine.predictor_graph")
 
@@ -106,6 +110,8 @@ class PredictorStepGraphCache:
         self._captured: Dict[Tuple[int, ...], _Captured] = {}
         self._failed: Set[Tuple[int, ...]] = set()
         self._disabled = False
+        #: Times a capture ran out of memory and turned the cache off (0 or 1).
+        self.fallback_disabled = 0
 
     # ------------------------------------------------------------------
     # Introspection
@@ -226,6 +232,18 @@ class PredictorStepGraphCache:
             shape.extend(int(d) for d in t.shape)
         return tuple(shape)
 
+    def _disable_after_oom(self, device: torch.device) -> None:
+        """Turn the cache off after a capture ran out of memory, and free its graphs.
+
+        A cache that is off never replays, so the graphs it holds would only
+        take memory from the eager path that now serves every shape
+        (:func:`~oasr.engine.capture_recovery.release_after_capture_oom`).
+        """
+        self._disabled = True
+        self.fallback_disabled += 1
+        pool, self._pool = self._pool, None
+        release_after_capture_oom(device, pool, self.release)
+
     def release(self) -> None:
         """Return the graph pool's VRAM.  Idempotent.
 
@@ -284,9 +302,7 @@ class PredictorStepGraphCache:
             # A property of the process, not of the shape.  Each further attempt
             # would burn a warm-up forward and still run eager.
             logger.warning("predictor step graph capture ran out of memory; disabling capture")
-            self._disabled = True
-            recover_from_failed_capture(tok.device, self._pool)
-            self._pool = None
+            self._disable_after_oom(tok.device)
             return None
         except Exception as exc:
             logger.warning("predictor step graph capture failed for %s: %s", key, exc)

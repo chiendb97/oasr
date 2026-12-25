@@ -91,10 +91,13 @@ streaming, from one engine built on custom CUDA/CUTLASS kernels, and serves them
 | Paraformer   | `paraformer`   | NAR / CIF (with timestamps)  | ✅ | — | FunASR |
 | Qwen2-Audio (speech-LLM) | `speech_llm` | LLM (token-streaming partials) | ✅ | — | Hugging Face |
 
-The test suite runs against released checkpoints, including `openai/whisper-tiny`,
-`nvidia/nemotron-3.5-asr-streaming-0.6b`, `Qwen/Qwen2-Audio-7B-Instruct`, `funasr/paraformer-zh`,
-the icefall LibriSpeech Zipformer CTC and transducer releases, and WeNet's LibriSpeech U2++
-Conformer. See [`docs/models.md`](docs/models.md) for the decode-family matrix, and
+The test suite runs against released checkpoints. `oasr models --available` lists them by the
+name `--ckpt-dir` and `oasr pull` take: Whisper tiny, large-v3, large-v3-turbo and
+distil-large-v3, `nvidia/nemotron-3.5-asr-streaming-0.6b`, `Qwen/Qwen2-Audio-7B-Instruct`,
+`funasr/paraformer-zh` and the icefall LibriSpeech Zipformer CTC and transducer releases, each
+pinned to the commit it was tested at ([`docs/checkpoints.md`](docs/checkpoints.md#the-catalogue)).
+WeNet's LibriSpeech U2++ Conformer is tested from a local copy. See
+[`docs/models.md`](docs/models.md) for the decode-family matrix, and
 [`docs/architecture.md`](docs/architecture.md) to register an architecture of your own.
 
 ---
@@ -105,8 +108,9 @@ Conformer. See [`docs/models.md`](docs/models.md) for the decode-family matrix, 
 # 1. Install (the CUDA kernels compile for your GPU on first use)
 pip install "oasr-server[all]"
 
-# 2. Serve a model straight from the Hugging Face Hub
-oasr-server --ckpt-dir openai/whisper-tiny
+# 2. Serve a model by name (`oasr models --available` lists the tested ones);
+#    a Hugging Face repository id or a local directory works too
+oasr-server --ckpt-dir whisper-tiny
 
 # 3. Transcribe, from another shell
 oasr transcribe meeting.mp3
@@ -118,7 +122,11 @@ curl -sS http://127.0.0.1:8080/v1/audio/transcriptions -F file=@meeting.mp3 -F m
 > **unrelated project**: `pip install oasr` does not install this engine, and it replaces the
 > `oasr` command.
 
-Questions about GPUs, models, streaming or alternatives are answered in the [FAQ](docs/faq.md).
+The [quickstart](docs/quickstart.md) goes on from here to subtitles, word timestamps and a live
+stream. [Install](docs/install.md) has the requirements in full, [deployment](docs/deployment.md)
+covers containers, TLS and several GPUs, and [troubleshooting](docs/troubleshooting.md) is
+organized by what you see. Questions about GPUs, models, streaming or alternatives are answered
+in the [FAQ](docs/faq.md).
 
 ### Requirements
 

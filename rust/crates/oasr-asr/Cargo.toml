@@ -9,8 +9,12 @@ description = "Audio decoding (WAV, raw PCM, µ-law/A-law, and compressed codecs
 # Compressed-container decoding via symphonia.  On by default: users have MP3
 # podcasts and M4A voice memos, not headerless PCM.  Turning it off leaves the
 # WAV / raw-PCM / µ-law / A-law paths, which need no extra crates.
-default = ["codecs"]
+default = ["codecs", "opus"]
 codecs = ["dep:symphonia"]
+# Opus (WebM and Ogg) through libopus, built from bundled source: the one
+# feature that needs a C compiler and CMake.  Off, an Opus track is refused by
+# name, as it was before the decoder existed.
+opus = ["codecs", "dep:symphonia-adapter-libopus"]
 
 [dependencies]
 bytemuck = { workspace = true }
@@ -18,6 +22,7 @@ bytes = { workspace = true }
 hound = { workspace = true }
 rubato = { workspace = true }
 symphonia = { workspace = true, optional = true }
+symphonia-adapter-libopus = { workspace = true, optional = true }
 thiserror = { workspace = true }
 # `DecodePool`: whole-clip decodes run on the blocking pool behind a semaphore.
 tokio = { workspace = true }

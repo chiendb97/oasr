@@ -431,6 +431,94 @@ class TestPerRequestOptionTable:
             DecodingOptions.assert_matches_wire_keys(keys)
 
 
+class TestOptionsThatChangeWhatIsDecoded:
+    """``task``, ``language`` and ``prompt``: acted on, or refused -- never dropped.
+
+    The rule had been applied to the first two.  ``prompt`` was accepted by every
+    family and read by one, so a prompt sent to steer a Whisper transcript was
+    taken without complaint and changed nothing.  Whisper now conditions on it,
+    where the checkpoint has the token that introduces one.
+    """
+
+    #: What each decode family declares.  A row here is a statement about the
+    #: family; adding an option to one means adding it to both.
+    HONOURED = {
+        "aed": {"task", "language", "prompt"},
+        "llm": {"prompt"},
+        "ctc": set(),
+        "ctc_wfst": set(),
+        "ctc_aed_rescoring": set(),
+        "transducer": set(),
+        "paraformer": set(),
+    }
+
+    @staticmethod
+    def _strategy(cls):
+        """An instance with only what ``validate_options`` reads; no model."""
+        strategy = object.__new__(cls)
+        strategy._model = None
+        strategy._config = SimpleNamespace(vad=None)
+        # AED declares ``prompt`` per checkpoint: here, one that has the token.
+        strategy._takes_prompt = True
+        return strategy
+
+    def test_the_table_covers_every_registered_family(self):
+        from oasr.engine.decode.base import _REGISTRY
+
+        registered = {cls.decode_type for cls in _REGISTRY.values()}
+        assert registered <= set(self.HONOURED), sorted(registered - set(self.HONOURED))
+
+    @pytest.mark.parametrize("option", ["task", "language", "prompt"])
+    def test_each_family_acts_on_an_option_or_refuses_it_by_name(self, option):
+        from oasr.engine.decode.base import _REGISTRY
+        from oasr.engine.request import DecodingOptions
+
+        value = {"task": "translate", "language": "fr", "prompt": "Ada Lovelace"}[option]
+        seen = set()
+        for cls in _REGISTRY.values():
+            family = cls.decode_type
+            if family in seen:
+                continue
+            seen.add(family)
+            strategy = self._strategy(cls)
+            declared = set(strategy.selective_options)
+            assert declared == self.HONOURED[family], family
+            request = DecodingOptions(**{option: value})
+            if option in declared:
+                # Past the family's own check; a model-level one may still follow.
+                try:
+                    strategy.validate_options(request)
+                except ValueError as exc:
+                    assert "cannot honour" not in str(exc), (family, exc)
+                except AttributeError:
+                    pass  # the checkpoint-level check, which needs a model
+            else:
+                with pytest.raises(ValueError, match=f"cannot honour.*{option!r}"):
+                    strategy.validate_options(request)
+
+    def test_a_checkpoint_without_the_prompt_token_refuses_a_prompt(self):
+        """A Whisper bundle converted before ``sot_prev_token_id`` existed, or a
+        vocabulary without ``<|startofprev|>``: the option is not declared, so it
+        is refused and the model listing does not offer it."""
+        from oasr.engine.decode.base import _REGISTRY
+        from oasr.engine.request import DecodingOptions
+
+        aed = next(cls for cls in _REGISTRY.values() if cls.decode_type == "aed")
+        strategy = self._strategy(aed)
+        strategy._takes_prompt = False
+        assert set(strategy.selective_options) == {"task", "language"}
+        with pytest.raises(ValueError, match="cannot honour.*'prompt'"):
+            strategy.validate_options(DecodingOptions(prompt="Ada Lovelace"))
+
+    def test_an_empty_prompt_asks_for_nothing(self):
+        from oasr.engine.decode.base import _REGISTRY
+        from oasr.engine.request import DecodingOptions
+
+        ctc = next(cls for cls in _REGISTRY.values() if cls.decode_type == "ctc")
+        self._strategy(ctc).validate_options(DecodingOptions(prompt=""))
+        self._strategy(ctc).validate_options(DecodingOptions(prompt=None))
+
+
 class TestDecodingOptionsDataclass:
     def test_defaults_are_inert(self):
         opts = DecodingOptions()

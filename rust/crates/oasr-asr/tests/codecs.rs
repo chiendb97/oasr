@@ -10,7 +10,8 @@
 //! Fixtures are one second of a 440 Hz sine at 16 kHz mono, encoded by ffmpeg
 //! (`tests/fixtures/`).  FLAC is lossless, so it is asserted sample-exact; the
 //! lossy formats are asserted on rate, duration and energy, which is what
-//! survives a 32 kbit/s encode.
+//! survives a 32 kbit/s encode.  The Opus ones (`tone.webm`, `tone.opus`, and
+//! `tone_48k_stereo.webm` from a 48 kHz stereo sine) are `-c:a libopus`.
 
 #![cfg(feature = "codecs")]
 
@@ -101,10 +102,74 @@ fn a_container_is_resampled_to_the_model_rate() {
     );
 }
 
-/// Opus is the declared gap: symphonia has no pure-Rust decoder and libopus
-/// would put a C dependency in every build.  The failure must *name* it — a
-/// browser posting `audio/webm;codecs=opus` deserves a message it can act on,
-/// not "unrecognised container".
+/// Positive-going zero crossings: one per cycle of a tone.
+fn cycles(v: &[f32]) -> usize {
+    v.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count()
+}
+
+/// The Opus fixtures: the file, the rate it decodes at, and the level of its
+/// tone.  libopus decodes at the rate the container declares for the track:
+/// 48 kHz in Ogg always, and in WebM whatever the muxer wrote (ffmpeg writes
+/// the encoder's input rate, a browser 48 kHz).  ffmpeg's sine is 1/8 full
+/// scale, 0.088 RMS, and its mono-to-stereo upmix is 3 dB down per channel.
+#[cfg(feature = "opus")]
+const OPUS_FIXTURES: [(&str, u32, f32); 3] = [
+    ("tone.webm", 16_000, 0.0884),
+    ("tone.opus", 48_000, 0.0884),
+    ("tone_48k_stereo.webm", 48_000, 0.0625),
+];
+
+/// Opus is what a browser records (`audio/webm;codecs=opus`), and symphonia has
+/// no decoder for it: the track goes to libopus.  WebM and Ogg, mono and the
+/// 48 kHz stereo a `MediaRecorder` writes, all of it the same second of 440 Hz.
+#[cfg(feature = "opus")]
+#[test]
+fn opus_decodes_in_webm_and_in_ogg() {
+    for (name, rate, level) in OPUS_FIXTURES {
+        let (got_rate, decoded) = decode_at_source_rate(name);
+        assert_eq!(got_rate, rate, "{name}");
+        // One second.  The encoder's pre-skip is trimmed; the WebM reader does
+        // not apply the last block's discard padding, so up to a frame (20 ms)
+        // of the encoder's padding stays at the end of those.
+        let second = rate as usize;
+        assert!(
+            (second..=second + second / 50).contains(&decoded.len()),
+            "{name}: {} samples",
+            decoded.len()
+        );
+        // The tone itself, away from the edges: 0.8 s of 440 Hz is 352 cycles.
+        let middle = &decoded[second / 10..second * 9 / 10];
+        let got = rms(middle);
+        assert!((got - level).abs() < 0.003, "{name}: rms {got}");
+        assert!(
+            (350..=354).contains(&cycles(middle)),
+            "{name}: {} cycles",
+            cycles(middle)
+        );
+    }
+}
+
+/// And at the model's rate, which is how every upload is decoded.
+#[cfg(feature = "opus")]
+#[test]
+fn opus_is_resampled_to_the_target_rate() {
+    for (name, _rate, level) in OPUS_FIXTURES {
+        let decoded = decode_upload(name, Some(16_000)).unwrap();
+        assert!(
+            (16_000..=16_320).contains(&decoded.len()),
+            "{name}: {} samples",
+            decoded.len()
+        );
+        let middle = &decoded[1_600..14_400];
+        let got = rms(middle);
+        assert!((got - level).abs() < 0.003, "{name}: rms {got}");
+        assert!((350..=354).contains(&cycles(middle)), "{name}");
+    }
+}
+
+/// A build without libopus says so: a browser posting `audio/webm;codecs=opus`
+/// deserves a message it can act on, not "unrecognised container".
+#[cfg(not(feature = "opus"))]
 #[test]
 fn webm_opus_fails_naming_the_codec_rather_than_guessing() {
     let err = decode_upload("tone.webm", None).unwrap_err();

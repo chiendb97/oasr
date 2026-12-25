@@ -588,6 +588,28 @@ class WhisperDecoder(BaseDecoder):
         """
         return self._forward_hidden(prompt_ids, state, is_prefill=True)
 
+    @torch.no_grad()
+    def peek_logits(self, prefix_ids: torch.Tensor, state: Dict[str, Any]) -> torch.Tensor:
+        """Logits after a prompt *prefix*, read against a prefill state it leaves untouched.
+
+        ``prefix_ids (B, P')`` → ``(B, V)`` at the prefix's last position.  The
+        cross-attention K/V are ``state``'s own -- already projected by
+        :meth:`prefill_state`, which is nearly all of a prompt forward's cost --
+        and the self-attention cache is a throwaway, so ``state`` is exactly as
+        it was and :meth:`prefill_hidden` can still run the full prompt.
+
+        What language detection needs: the distribution after
+        ``<|startoftranscript|>`` decides the token the rest of the prompt is
+        built around, so it has to be known before the prompt is run.
+        """
+        scratch: Dict[str, Any] = {
+            "kv": DecoderKv.empty(len(self.layers), prefix_ids.size(0), prefix_ids.device),
+        }
+        for key in ("cross", "cross_k", "cross_v"):
+            if key in state:
+                scratch[key] = state[key]
+        return self._forward_tokens(prefix_ids, scratch, is_prefill=True)[:, -1]
+
     def step(
         self, tokens: torch.Tensor, state: Dict[str, Any]
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:

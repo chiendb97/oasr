@@ -1851,6 +1851,46 @@ class TestForcedDecoderIds:
 # ---------------------------------------------------------------------------
 
 
+class TestWhoDecidesTheLanguage:
+    """Whether a snapshot leaves the language to the audio.
+
+    A multilingual Whisper's generation config lists the language slot with no
+    token in it: OpenAI's and HF's ``generate`` fill it by detecting.  It was
+    converted to ``<|en|>`` and every unlabelled request decoded as English.
+    """
+
+    LANGUAGES = {"en": 902, "fr": 903}
+
+    @staticmethod
+    def detects(gen, languages=LANGUAGES):
+        from oasr.models.whisper.convert import _detects_language
+
+        return _detects_language(gen, languages)
+
+    def test_an_open_language_slot_is_left_to_the_audio(self):
+        assert self.detects({"forced_decoder_ids": [[1, None], [2, 951]], "is_multilingual": True})
+
+    def test_a_legacy_pin_in_config_json_is_not_a_decision(self):
+        """whisper-tiny: ``config.json`` still carries ``<|en|>`` in the slot its
+        generation config leaves open.  Only the generation config is read."""
+        assert self.detects({"forced_decoder_ids": [[1, None], [2, 951]]})
+
+    def test_a_snapshot_that_names_a_language_keeps_it(self):
+        assert not self.detects({"forced_decoder_ids": [[1, 903], [2, 951]]})
+
+    def test_an_english_only_model_detects_nothing(self):
+        assert not self.detects({"forced_decoder_ids": [[1, 952]], "is_multilingual": False}, {})
+        assert not self.detects({"forced_decoder_ids": [[1, None]], "is_multilingual": False})
+
+    def test_no_generation_config_decides_nothing(self):
+        assert not self.detects({})
+
+    def test_a_snapshot_with_a_language_table_and_no_forced_ids(self):
+        """Newer snapshots drop ``forced_decoder_ids`` and carry ``lang_to_id``."""
+        assert self.detects({"lang_to_id": {"<|en|>": 902}})
+        assert not self.detects({"lang_to_id": {"<|en|>": 902}, "language": "<|fr|>"})
+
+
 @pytest.mark.requires_assets("WHISPER_CKPT")
 class TestConverter:
     def test_detect_and_bundle(self):
@@ -2368,3 +2408,385 @@ class TestLongFormEngine:
         finally:
             del eng
             torch.cuda.empty_cache()
+
+
+@pytest.mark.requires_assets("WHISPER_CKPT")
+class TestLanguageDetection:
+    """A request that names no language has it read off the audio.
+
+    Checked against ``transformers``' ``detect_language`` on 300 English and
+    Mandarin utterances for whisper-tiny and large-v3: every one agreed.  These
+    keep the mechanism honest on the two clips the suite carries.
+    """
+
+    @staticmethod
+    def _engine(**decode_options):
+        from oasr.engine import ASREngine, EngineConfig
+
+        return ASREngine(
+            EngineConfig(
+                ckpt_dir=WHISPER_CKPT,
+                service_mode="offline",
+                max_batch_size=4,
+                decode_options=decode_options,
+            )
+        )
+
+    @pytest.fixture(scope="class")
+    def detecting(self):
+        eng = self._engine()
+        yield eng
+        eng.shutdown()
+
+    @pytest.fixture(scope="class")
+    def pinned(self):
+        eng = self._engine(detect_language=False)
+        yield eng
+        eng.shutdown()
+
+    @staticmethod
+    def _english():
+        import soundfile as sf
+
+        wave, _ = sf.read(str(assets.require_wavs(1)[0]), dtype="float32")
+        return torch.from_numpy(wave)
+
+    @staticmethod
+    def _mandarin():
+        from pathlib import Path
+
+        import soundfile as sf
+        import soxr
+
+        path = Path(assets.require("OASR_PARAFORMER_CKPT")) / "example" / "asr_example.wav"
+        assets.require_contents(
+            "OASR_PARAFORMER_CKPT", path.exists(), "has no example/asr_example.wav"
+        )
+        wave, rate = sf.read(str(path), dtype="float32", always_2d=True)
+        return torch.from_numpy(soxr.resample(wave.mean(axis=1), rate, 16000))
+
+    @staticmethod
+    def _decode(engine, audio, **decoding):
+        rid = engine.add_request(audio, streaming=False, decoding=decoding or None)
+        return next(o for o in engine.run() if o.request_id == rid)
+
+    def test_the_checkpoint_says_it_leaves_the_language_open(self, detecting, pinned):
+        assert detecting._model.config.detect_language
+        assert detecting._output_processor.strategy._detects_language
+        assert not pinned._output_processor.strategy._detects_language
+
+    def test_english_is_detected_and_decodes_as_it_did(self, detecting, pinned):
+        """Detection must cost English audio nothing: the same tokens as naming
+        the language, and as the old default."""
+        audio = self._english()
+        detected = self._decode(detecting, audio)
+        assert detected.language == "en"
+        assert detected.tokens == self._decode(detecting, audio, language="en").tokens
+        assert detected.tokens == self._decode(pinned, audio).tokens
+
+    @pytest.mark.requires_assets("OASR_PARAFORMER_CKPT")
+    def test_mandarin_is_no_longer_decoded_as_english(self, detecting, pinned):
+        audio = self._mandarin()
+        detected = self._decode(detecting, audio)
+        assert detected.language == "zh"
+        cjk = sum("\u4e00" <= c <= "\u9fff" for c in detected.text)
+        assert cjk >= 5, detected.text
+        # What every unlabelled request used to get, and still does with
+        # detection turned off: the same audio, forced through <|en|>.
+        forced = self._decode(pinned, audio)
+        assert forced.language == "en"
+        assert sum("\u4e00" <= c <= "\u9fff" for c in forced.text) == 0, forced.text
+        # Naming the language gives what detecting it gives.
+        assert self._decode(pinned, audio, language="zh").tokens == detected.tokens
+
+    def test_a_named_language_is_not_second_guessed(self, detecting):
+        out = self._decode(detecting, self._english(), language="fr")
+        assert out.language == "fr"
+
+    @pytest.mark.requires_assets("OASR_PARAFORMER_CKPT")
+    def test_rows_of_one_batch_are_detected_each_on_its_own(self, detecting):
+        """One prefill, three rows: two languages detected and one named."""
+        english, mandarin = self._english(), self._mandarin()
+        ids = [
+            detecting.add_request(english, streaming=False),
+            detecting.add_request(mandarin, streaming=False),
+            detecting.add_request(mandarin, streaming=False, decoding={"language": "en"}),
+        ]
+        outs = {o.request_id: o for o in detecting.run()}
+        assert [outs[i].language for i in ids] == ["en", "zh", "en"]
+        assert outs[ids[0]].tokens == self._decode(detecting, english).tokens
+        assert outs[ids[1]].tokens == self._decode(detecting, mandarin).tokens
+
+    def test_the_detected_language_does_not_make_the_host_wait(self, detecting):
+        """The token goes into the prompt on the device, and the copy for the
+        response is queued: a prefill that read it back would stall the host
+        behind the encoder on every batch."""
+        strategy = detecting._output_processor.strategy
+        waited = []
+        original = torch.Tensor.tolist
+        probe_rows = []
+
+        def counting(tensor, *a, **k):
+            if tensor.is_cuda:
+                waited.append(tuple(tensor.shape))
+            return original(tensor, *a, **k)
+
+        real = strategy._prefill_detecting
+
+        def watched(*args, **kwargs):
+            before = len(waited)
+            result = real(*args, **kwargs)
+            probe_rows.append(len(waited) - before)
+            return result
+
+        strategy._prefill_detecting = watched
+        torch.Tensor.tolist = counting
+        try:
+            out = self._decode(detecting, self._english())
+        finally:
+            torch.Tensor.tolist = original
+            del strategy._prefill_detecting
+        assert out.language == "en"
+        assert probe_rows == [0], "the detecting prefill read a device tensor back"
+
+    def test_a_cpu_engine_detects_without_pinned_memory_or_a_cuda_event(self):
+        """The copy for the response is page-locked and waited on through a CUDA
+        event, neither of which exists on a machine with no GPU.  There the
+        detected token is already on the host."""
+        from oasr.engine import ASREngine, EngineConfig
+
+        engine = ASREngine(
+            EngineConfig(
+                ckpt_dir=WHISPER_CKPT,
+                service_mode="offline",
+                device="cpu",
+                dtype=torch.float32,
+                max_batch_size=2,
+                use_cuda_graphs=False,
+            )
+        )
+        strategy = engine._output_processor.strategy
+        prefilled = []
+        real = strategy._prefill_detecting
+
+        def watched(graphs, enc_out, prompt_ids, capacity, requests, *args):
+            prefilled.extend(requests)
+            return real(graphs, enc_out, prompt_ids, capacity, requests, *args)
+
+        strategy._prefill_detecting = watched
+        try:
+            rid = engine.add_request(self._english(), streaming=False)
+            out = next(o for o in engine.run() if o.request_id == rid)
+        finally:
+            engine.shutdown()
+        assert out.language == "en" and "printing" in out.text.lower()
+        [request] = prefilled
+        host, _row, landed = request.language_probe
+        assert landed is None and not host.is_cuda and not host.is_pinned()
+
+    def test_a_long_file_reports_the_language_most_of_it_is_in(self, detecting):
+        """Each window detects for itself; the file answers with the majority."""
+        audio = self._english()
+        long = torch.cat([audio] * 5)  # past the 30 s window: fanned out
+        out = self._decode(detecting, long)
+        assert out.language == "en"
+        assert out.text.lower().count("printing") >= 4
+
+
+@pytest.mark.requires_assets("WHISPER_CKPT")
+class TestTextPrompt:
+    """A request's ``prompt`` conditions the decoder, as OpenAI's API describes.
+
+    It was accepted and dropped.  It now goes ahead of the SOT sequence behind
+    ``<|startofprev|>``.  Checked against ``transformers`` on 48 prompted and
+    unprompted decodes: the teacher-forced argmax agreed at every position, and
+    the seven transcripts that differed did so at margins inside the bf16
+    logit noise (0.01-0.22 against a measured 0.2-0.5).
+    """
+
+    SHORT = "Glossary: Gutenberg, Caxton, Jenson."
+    LONG = "hello, " * 150  # past the cut
+
+    @pytest.fixture(scope="class")
+    def engine(self):
+        from oasr.engine import ASREngine, EngineConfig
+
+        eng = ASREngine(
+            EngineConfig(
+                ckpt_dir=WHISPER_CKPT,
+                service_mode="offline",
+                max_batch_size=8,
+                vad={"mode": "observe"},
+            )
+        )
+        yield eng
+        eng.shutdown()
+
+    @staticmethod
+    def _strategy(engine):
+        return engine._output_processor.strategy
+
+    @staticmethod
+    def _english():
+        return TestLanguageDetection._english()
+
+    @staticmethod
+    def _decode(engine, audio, **decoding):
+        rid = engine.add_request(audio, streaming=False, decoding=decoding or None)
+        return next(o for o in engine.run() if o.request_id == rid)
+
+    def test_the_checkpoint_declares_the_option(self, engine):
+        assert engine._model.config.sot_prev_token_id is not None
+        assert "prompt" in engine.request_options
+
+    def test_a_prompt_is_its_last_tokens_behind_startofprev(self, engine):
+        strategy = self._strategy(engine)
+        sot_prev = engine._model.config.sot_prev_token_id
+        tokenizer = strategy._detok.tokenizer
+        # OpenAI's `" " + prompt.strip()`.
+        assert strategy._encode_prompt("  Ada Lovelace ") == [
+            sot_prev,
+            *tokenizer.encode(" Ada Lovelace"),
+        ]
+        long = strategy._encode_prompt(self.LONG)
+        limit = engine._model.config.max_target_positions // 2 - 1
+        assert len(long) == 1 + limit and long[0] == sot_prev
+        assert long[1:] == tokenizer.encode(" " + self.LONG.strip())[-limit:]
+        assert strategy._encode_prompt("   ") == []
+
+    def test_a_prompt_that_spells_a_control_token_is_refused(self, engine):
+        """The text is the caller's: ``<|notimestamps|>`` typed into it would
+        otherwise reach the decoder as the token.  OpenAI and HF refuse it too."""
+        with pytest.raises(ValueError, match=r"control token \(<\|notimestamps\|>\)"):
+            engine.add_request(
+                self._english(), streaming=False, decoding={"prompt": "ok <|notimestamps|> go"}
+            )
+
+    def test_rows_are_prefilled_by_prompt_length_and_each_behind_its_own(self, engine):
+        """One micro-batch, three prompt lengths: three rectangular prefills, each
+        row behind the prompt it asked for."""
+        strategy = self._strategy(engine)
+        decoder = engine._model.decoder
+        seen = []
+        # Every prefill builds its state here, captured or eager.
+        real = decoder.prefill_state
+
+        def spy(enc_out, prompt_ids, *a, **k):
+            seen.append(prompt_ids.tolist())
+            return real(enc_out, prompt_ids, *a, **k)
+
+        decoder.prefill_state = spy
+        audio = self._english()
+        prompts = [None, self.SHORT, self.LONG, None, self.SHORT]
+        try:
+            ids = [
+                engine.add_request(
+                    audio,
+                    streaming=False,
+                    decoding={"language": "en", **({"prompt": p} if p else {})},
+                )
+                for p in prompts
+            ]
+            outs = {o.request_id: o for o in engine.run()}
+        finally:
+            del decoder.prefill_state
+        sot = strategy._prompt
+        want = sorted(
+            [[sot] * 2, [strategy._encode_prompt(self.SHORT) + sot] * 2]
+            + [[strategy._encode_prompt(self.LONG) + sot]]
+        )
+        assert sorted(seen) == want
+        texts = [outs[i].text for i in ids]
+        assert all(t.strip() for t in texts)
+        assert all(outs[i].finish_reason in ("stop", "length") for i in ids)
+        # Rows that asked for the same thing got the same thing, whichever
+        # part of the batch they were prefilled in.
+        assert outs[ids[0]].tokens == outs[ids[3]].tokens
+        assert outs[ids[1]].tokens == outs[ids[4]].tokens
+
+    def test_the_decoder_reads_the_prompt_as_transformers_does(self, engine):
+        """Teacher-forced over the whole prompt, on one encoder output: a prompt
+        at the wrong positions would differ by whole logits, not by rounding."""
+        transformers = pytest.importorskip("transformers")
+        from oasr.engine.request import DecodingOptions, Request
+
+        strategy = self._strategy(engine)
+        model = engine._model
+        audio = self._english()
+        hf = transformers.WhisperForConditionalGeneration.from_pretrained(WHISPER_CKPT)
+        hf = hf.to("cuda", torch.float32).eval()
+        feats = transformers.WhisperProcessor.from_pretrained(WHISPER_CKPT)(
+            audio.numpy(), sampling_rate=16000, return_tensors="pt"
+        ).input_features.cuda()
+        for prompt in (self.SHORT, self.LONG):
+            request = Request(
+                audio=audio,
+                streaming=False,
+                decoding=DecodingOptions(prompt=prompt, language="en"),
+            )
+            ids = strategy._prefix_for(request) + strategy._prompt_for(request)
+            prompt_ids = torch.tensor([ids], device="cuda")
+            with torch.no_grad():
+                enc = hf.model.encoder(feats).last_hidden_state
+                want = hf.proj_out(
+                    hf.model.decoder(
+                        input_ids=prompt_ids, encoder_hidden_states=enc
+                    ).last_hidden_state
+                )
+                got, _state = model.decoder.prefill(
+                    enc.to(next(model.parameters()).dtype),
+                    prompt_ids,
+                    capacity=[len(ids) + 8],
+                    all_positions=True,
+                )
+            assert (got.float() - want).abs().max() < 1.5, prompt[:20]
+            agree = (got.argmax(-1) == want.argmax(-1)).float().mean()
+            assert agree > 0.98, (prompt[:20], float(agree))
+
+    def test_a_prompt_comes_out_of_the_room_for_the_transcript(self, engine):
+        """A prompted row gets no more positions than any other: its capacity
+        stays within what the pool budgets a row, and within the decoder's
+        position table."""
+        strategy = self._strategy(engine)
+        positions = engine._model.config.max_target_positions
+        for prompt_len in (len(strategy._prompt), 1 + strategy._max_prompt_tokens + 4):
+            room = strategy._room_after(prompt_len)
+            assert room >= 1
+            assert prompt_len + room <= strategy._position_budget()
+            assert prompt_len + room <= positions - 1
+        out = self._decode(engine, self._english(), prompt=self.LONG, language="en")
+        assert out.finish_reason in ("stop", "length") and out.text.strip()
+
+    def test_no_speech_is_read_at_the_sot_wherever_the_prompt_puts_it(self, engine):
+        """``<|nospeech|>`` is predicted after ``<|startoftranscript|>``, which a
+        prompt moves off position 0: read there, silence scored as speech."""
+        clips = {"silence": torch.zeros(5 * 16000), "speech": self._english()}
+        got = {
+            name: self._decode(
+                engine, audio, prompt=self.SHORT, language="en", vad_events=True
+            ).no_speech_prob
+            for name, audio in clips.items()
+        }
+        assert got["silence"] > 0.5, got
+        assert got["speech"] < 0.05, got
+
+    @pytest.mark.requires_assets("OASR_PARAFORMER_CKPT")
+    def test_the_language_is_detected_without_the_prompt(self, engine):
+        """As OpenAI and HF detect it: from ``<|startoftranscript|>`` alone."""
+        audio = TestLanguageDetection._mandarin()
+        plain = self._decode(engine, audio)
+        prompted = self._decode(engine, audio, prompt=self.SHORT)
+        assert plain.language == prompted.language == "zh"
+
+    @pytest.mark.requires_assets("OASR_PARAFORMER_CKPT")
+    def test_words_are_timed_behind_the_prompt_as_it_was_decoded(self, engine):
+        """The alignment re-runs the decoder behind the request's prompt.  With
+        a detected language that is not the default SOT sequence: timing behind
+        ``<|en|>`` a transcript decoded behind ``<|zh|>`` aligns another decode."""
+        audio = TestLanguageDetection._mandarin()
+        detected = self._decode(engine, audio, word_timestamps=True, prompt=self.SHORT)
+        named = self._decode(engine, audio, word_timestamps=True, prompt=self.SHORT, language="zh")
+        assert detected.language == "zh" and detected.tokens == named.tokens
+        assert detected.words and len(detected.words) == len(named.words)
+        for ours, theirs in zip(detected.words, named.words):
+            assert ours == theirs

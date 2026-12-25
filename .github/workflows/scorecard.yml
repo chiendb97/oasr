@@ -1,0 +1,48 @@
+name: scorecard
+
+# OpenSSF Scorecard: an outside measure of how the repository is run (pinned
+# dependencies, token permissions, branch protection, signed releases, ...).
+# Results go to the repository's code-scanning alerts and, because
+# `publish_results` is on, to the public Scorecard API that the badge reads.
+#
+# Expect the code-review check to score low while there is one maintainer: it
+# counts human approvals, and a second reviewer is what raises it.
+
+on:
+  branch_protection_rule:
+  schedule:
+    - cron: "41 4 * * 2" # Tuesdays, 04:41 UTC
+  push:
+    branches: [main]
+
+permissions: read-all
+
+jobs:
+  analysis:
+    name: scorecard analysis
+    runs-on: ubuntu-latest
+    # The scorecard action refuses to publish from a fork or a pull request.
+    if: github.repository_owner == 'chiendb97' && github.event_name != 'pull_request'
+    permissions:
+      security-events: write # upload the results to code scanning
+      id-token: write # sign the published results
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: scorecard
+          path: results.sarif
+          retention-days: 14
+
+      - uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          sarif_file: results.sarif

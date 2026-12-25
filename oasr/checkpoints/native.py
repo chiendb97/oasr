@@ -136,12 +136,19 @@ def save_native(
     features: Optional[FeatureSpec] = None,
     decoding: Optional[DecodingDefaults] = None,
     quantization: Any = None,
+    source: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Write a weight-loaded *model* (+ metadata) as a native checkpoint dir.
 
     *quantization* is the model's :class:`~oasr.quantization.QuantizationSpec`
     when its layers are quantized; it is recorded as the ``quantization`` section
     and makes this a format-version-2 checkpoint.
+
+    *source* is where the weights came from (:func:`provenance_section`): the
+    repository, the commit and the licence its publisher states, as far as they
+    are known.  A bundle is copied, uploaded and served long after the
+    directory it was converted from is gone, and it used to carry nothing that
+    said what it was a conversion of, or which OASR wrote it.
     """
     try:
         from safetensors.torch import save_file
@@ -192,10 +199,31 @@ def save_native(
     }
     if quantization is not None:
         config["quantization"] = quantization.to_dict()
+    config["provenance"] = provenance_section(source)
     with open(dst_dir / NATIVE_CONFIG_NAME, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
     logger.info("Wrote native checkpoint to %s (%d tensors)", dst_dir, len(state))
     return dst_dir
+
+
+def provenance_section(source: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The ``provenance`` section of ``oasr_config.json``.
+
+    ``oasr_version`` is the version that wrote the bundle.  ``source`` is what
+    is known of where the weights came from: ``repo`` / ``revision`` /
+    ``license`` (and the catalogue ``name``) for a Hub repository, or the
+    source ``directory``'s name for one of the caller's own.  A bundle
+    converted from a bundle keeps the first one's source.
+
+    Additive: a reader that does not know the section ignores it, so it does
+    not change the format version.
+    """
+    from oasr import __version__
+
+    section: Dict[str, Any] = {"oasr_version": __version__}
+    if source:
+        section["source"] = dict(source)
+    return section
 
 
 def load_native(ckpt_dir: Path, map_location: Any = "cpu") -> ConvertedCheckpoint:
@@ -243,6 +271,7 @@ def load_native(ckpt_dir: Path, map_location: Any = "cpu") -> ConvertedCheckpoin
         decoding=decoding,
         source_format="native",
         quantization=quantization,
+        provenance=cfg.get("provenance"),
     )
 
 

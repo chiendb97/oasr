@@ -9,7 +9,18 @@ import enum
 import time
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Deque, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Deque,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import numpy as np
 import torch
@@ -87,10 +98,14 @@ class DecodingOptions:
         probability reaches ``top_p``.  ``1.0`` (default) disables the
         filter.  Only meaningful with ``temperature > 0``.
     prompt : str, optional
-        Per-request user prompt for the speech-LLM strategy, overriding
-        ``EngineConfig.llm_prompt`` / the checkpoint default.  Ignored by
-        every other family (Whisper's SOT sequence is checkpoint-fixed apart
-        from the ``task`` / ``language`` slots below).
+        Text the decoder is conditioned on.  For the speech-LLM strategy it
+        is the user turn, overriding ``EngineConfig.llm_prompt`` / the
+        checkpoint default.  For Whisper it is the prompt OpenAI's API
+        describes: spellings, names and style to carry into the transcript,
+        placed ahead of ``<|startoftranscript|>`` behind ``<|startofprev|>``;
+        the last 223 tokens of it are used, and what it takes comes out of the
+        room for the transcript.  Refused by every family, and by any
+        checkpoint, that cannot condition on it.
     task : str, optional
         ``"transcribe"`` or ``"translate"`` for the families whose prompt
         carries a task token (Whisper AED).  ``None`` (default) keeps the
@@ -302,9 +317,11 @@ class RequestOutput:
         Which stage failed, when ``finish_reason == "error"`` — e.g.
         ``"offline_forward"``, ``"streaming_forward"``, ``"prefill_oom"``,
         ``"decode_step"`` / ``"decode_oom"`` for an AR decode group whose step
-        failed, ``"offline_prep"`` for a waveform that ``overlap_admit``'s
-        prep thread could not prepare, or ``"vad"`` for one whose offline
-        ``vad.mode="segment"`` detector call raised.
+        failed, ``"streaming_allocate"`` / ``"streaming_turn"`` /
+        ``"streaming_finalize"`` for a stream that could not be opened, have
+        a turn closed or be finalized, ``"offline_prep"`` for a waveform that
+        ``overlap_admit``'s prep thread could not prepare, or ``"vad"`` for
+        one whose offline ``vad.mode="segment"`` detector call raised.
         Set alongside ``finish_reason`` rather than folded into it so the
         serving layer's error envelope stays a stable two-value vocabulary
         while ``oasr_requests_failed_total{stage}`` still says *where*.
@@ -357,6 +374,10 @@ class RequestOutput:
     segments: Optional[List["SpeechSegment"]] = None
     speech_events: Optional[List["VadEvent"]] = None
     no_speech_prob: Optional[float] = None
+    #: The language the transcript is in, as the decode family knows it: the
+    #: one the request named, or the one a multilingual model detected in the
+    #: audio.  ``None`` for a family that has no notion of it.
+    language: Optional[str] = None
     endpoint_reason: Optional[str] = None
     search_overflow: Optional[int] = None
 
@@ -419,6 +440,16 @@ class Request:
         # admission-time detector found, set on the VAD thread and consumed by
         # the fan-out at the next step.  ``None``: decode the audio whole.
         self.vad_spans: Optional[List[Tuple[int, int]]] = None
+
+        # The language a multilingual model detected for this request: a
+        # page-locked host tensor of language token ids, one per row of the
+        # prefill that detected it, this request's row, and the event recorded
+        # behind the copy that fills it (``None`` on a CPU engine, where the
+        # tensor is the value itself).  The prefill queued that copy without
+        # waiting for it; whoever reads the value waits on the event, which has
+        # long fired by the time a row is finalized.  ``None``: the request
+        # named its language, or nothing detects.
+        self.language_probe: Optional[Tuple[torch.Tensor, int, Any]] = None
 
         # Lifecycle state
         self.state: RequestState = RequestState.WAITING

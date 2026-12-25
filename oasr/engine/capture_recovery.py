@@ -54,7 +54,7 @@ lost), then reset the generator.
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 
@@ -65,6 +65,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "capture_warmup_stream",
     "recover_from_failed_capture",
+    "release_after_capture_oom",
     "restore_rng_after_failed_capture",
 ]
 
@@ -133,6 +134,33 @@ def recover_from_failed_capture(device: torch.device, pool: Optional[Any] = None
         return True
     freed = _release_pool(device, pool)
     return restore_rng_after_failed_capture(device) and freed
+
+
+def release_after_capture_oom(
+    device: torch.device, pool: Optional[Any], release: Callable[[], None]
+) -> None:
+    """What a capture cache owes the process once a capture ran out of memory.
+
+    Capture OOM is a fact about the process, not about the shape: the next shape
+    is no more likely to fit, and each attempt burns a warm-up forward.  So the
+    cache turns itself off (the caller's flag) -- and a cache that is off never
+    replays, which makes the graphs it already holds pure cost, taken from the
+    eager path that now serves every shape.  ``release`` is the cache's own:
+    it resets each captured graph, the only thing that frees a capture's pool.
+
+    One function, because this policy was written per cache and drifted: the
+    decoder caches released, and the greedy, beam and predictor loops kept
+    their graphs for the life of the process.
+    """
+    recover_from_failed_capture(device, pool)
+    if device.type == "cuda":
+        try:
+            torch.cuda.synchronize(device)  # a replay may still be running
+        except Exception:  # pragma: no cover - the release below is best-effort
+            logger.debug("synchronize failed after a capture OOM", exc_info=True)
+    release()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
 
 _WARMUP_STREAMS: dict = {}

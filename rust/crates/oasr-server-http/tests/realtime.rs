@@ -40,6 +40,7 @@ async fn serve(mode: ServiceMode, limits: RouterLimits) -> SocketAddr {
         decode_pool: DecodePool::new(2),
         served_model_names: Vec::new(),
         model_id: "/ckpt/test".into(),
+        model: oasr_wire::ModelInfo::default(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

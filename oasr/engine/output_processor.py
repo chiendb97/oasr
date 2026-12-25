@@ -14,7 +14,7 @@ per-request decode state.  Add a decode family by registering a new
 from __future__ import annotations
 
 import logging
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Union
 
 import torch
 
@@ -133,6 +133,16 @@ class OutputProcessor:
     def finalize_streaming_batch(self, requests: List[Request]) -> List[RequestOutput]:
         """:meth:`finalize_streaming` for every stream ending this tick, in order."""
         return self._strategy.finalize_batch(requests)
+
+    def finalize_streaming_each(
+        self, requests: List[Request]
+    ) -> List[Union[RequestOutput, Exception]]:
+        """:meth:`finalize_streaming_batch`, a failure kept to its own stream.
+
+        Per request, its final output or the exception finalizing it raised
+        (:meth:`DecodeStrategy.finalize_each`).
+        """
+        return self._strategy.finalize_each(requests)
 
     # ------------------------------------------------------------------
     # Detokenization (kept on the facade for callers/tests)

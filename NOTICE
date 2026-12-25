@@ -41,6 +41,12 @@ decoders (symphonia and symphonia-*, https://github.com/pdeljanov/Symphonia),
 used unmodified; their source code is available from that repository and from
 https://crates.io/crates/symphonia at the versions recorded in rust/Cargo.lock.
 
+It also statically links libopus (https://opus-codec.org), BSD-3-Clause, the
+Opus reference decoder, built from the source bundled by the opusic-sys crate.
+  Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin,
+  Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding,
+  Erik de Castro Lopo, Mozilla, Amazon.
+
 -------------------------------------------------------------------------------
 Source code derived from other projects
 -------------------------------------------------------------------------------

@@ -2952,6 +2952,29 @@ class ASREngine:
         return sorted(self._model.capabilities)
 
     @property
+    def request_options(self) -> List[str]:
+        """The per-request options this engine acts on, of those that change what is decoded.
+
+        ``task``, ``language`` and ``prompt``: each is honoured by the decode
+        family (or the model's encoder) that has a control for it, and refused
+        at admission by every other.  Published so that a front-end, and a
+        client reading ``/v1/models``, can know before sending.
+        """
+        strategy = self._output_processor.strategy
+        encoder = tuple(getattr(self._model, "encoder_options", ()) or ())
+        return sorted({*strategy.selective_options, *encoder})
+
+    @property
+    def word_timing_modes(self) -> List[str]:
+        """The modes (``"offline"``, ``"streaming"``) in which this engine can time words.
+
+        Empty when the decode family, as configured, cannot align.  A front-end
+        reads this to decide whether a response that needs timings -- subtitles,
+        segment timestamps -- can be built from them.
+        """
+        return sorted(self._output_processor.strategy.word_timing_modes)
+
+    @property
     def sample_rate(self) -> int:
         """The **only** waveform sample rate this engine accepts, in Hz.
 

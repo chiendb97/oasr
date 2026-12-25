@@ -147,6 +147,7 @@ pub fn build_router(state: AppState, limits: RouterLimits) -> Router {
         )
         // Models.
         .route("/v1/models", get(handle_models))
+        .route("/openapi.json", get(handle_openapi))
         .route("/metrics", get(handle_metrics));
     if let Some(key) = limits.api_key.clone() {
         // Outside the in-flight budget and the body limit, so a caller without
@@ -464,6 +465,34 @@ async fn handle_metrics(State(s): State<AppState>) -> impl IntoResponse {
 /// OpenAI client expects; `info` is the OASR extension carrying what the engine
 /// actually loaded. One process serves one model, so `data` names it plus any
 /// aliases `--served-model-name` added.
+/// The HTTP routes, described in OpenAPI 3.1 (`openapi.json`, beside this file).
+///
+/// Written by hand rather than derived from the handlers, which read their
+/// forms field by field; `tests/routes.rs` holds it to the router (every route,
+/// and no other) and to the fields the upload routes say they take.
+const OPENAPI: &str = include_str!("openapi.json");
+
+/// [`OPENAPI`] with this build's version in it.
+pub fn openapi_document() -> &'static str {
+    static DOCUMENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DOCUMENT.get_or_init(|| {
+        OPENAPI.replacen(
+            "\"version\": \"0.0.0\"",
+            concat!("\"version\": \"", env!("CARGO_PKG_VERSION"), "\""),
+            1,
+        )
+    })
+}
+
+/// `GET /openapi.json`: what a client generator, or a person, reads to learn
+/// the API without reading the documentation.
+async fn handle_openapi() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        openapi_document(),
+    )
+}
+
 async fn handle_models(State(s): State<AppState>) -> impl IntoResponse {
     // The engine's own view names the checkpoint by its path on this host;
     // every client can read this route, so it gets the public id instead.

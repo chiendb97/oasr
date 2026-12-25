@@ -4,7 +4,7 @@
 """Generate THIRD_PARTY_LICENSES.md -- or, with ``--check``, fail if it is stale.
 
 The Rust half is cargo-about over the workspace (``rust/about.toml``,
-``rust/about.hbs``); the C++ components and the derived sources are static text
+``rust/about.hbs``); the C and C++ components and the derived sources are static text
 in the template.  Needs ``cargo-about`` (``cargo install --locked cargo-about
 --features cli``), at the version CI pins in ``.github/workflows/lint.yml``: its
 output is the file.

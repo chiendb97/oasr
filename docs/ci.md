@@ -1,7 +1,9 @@
 # CI and Testing
 
-Seven workflows under `.github/workflows/`, plus a pre-commit config that mirrors
-the fast half of them locally.
+Nine workflows under `.github/workflows/`, plus a pre-commit config that mirrors
+the fast half of them locally. Every action they use is pinned to a commit, with
+its tag in a comment; `.github/dependabot.yml` proposes the next one each week,
+along with updates to the Rust lock file and the pinned Python tools.
 
 | Workflow | Runner | Trigger | Gates |
 |---|---|---|---|
@@ -12,6 +14,8 @@ the fast half of them locally.
 | `test-gpu-modal.yml` | GitHub-hosted → Modal GPU | manual only | the same per-family split, on one rented accelerator per architecture (sm_80 / 89 / 90 / 100 / 120) |
 | `docs.yml` | GitHub-hosted | PRs and pushes touching `docs/`, `mkdocs.yml` or the hook | `mkdocs build --strict` (broken links and anchors, pages missing from the nav); deploys the site to GitHub Pages from `main` |
 | `release.yml` | GitHub-hosted | a `v*` tag; manual (`testpypi` = a dev build to TestPyPI) | the sdist, manylinux_2_28 wheels for CPython 3.10–3.13 built from it, `ci/wheels/check_wheel.py` (static and in a clean install), then TestPyPI, and PyPI after a reviewer approves; the container image, built once from the cp312 wheel, pushed by commit and tagged with the version after that approval; the GitHub Release (source tarball with CUTLASS, the PyPI files, `SHA256SUMS`, notes from the CHANGELOG), drafted, then published last — see [releasing.md](releasing.md) |
+| `security.yml` | GitHub-hosted | weekly; manual; PRs touching `rust/Cargo.lock`, `rust/deny.toml` or `.gitleaksignore` | `cargo deny check advisories bans sources` and gitleaks over the whole history: the release workflow's `audit` job, on a schedule, because an advisory is published on its own date and not on a release's |
+| `scorecard.yml` | GitHub-hosted | push to `main`; weekly; a branch-protection change | OpenSSF Scorecard. Results go to code scanning and to the public Scorecard API. Not a gate |
 
 ## Running the gates locally
 
@@ -115,6 +119,38 @@ An unknown name is a usage error, not a silent no-op.
 scope, or an import that quietly turns a module into skips, otherwise shrinks
 coverage without turning anything red. Raise the floor to just under the observed
 count after a green run; never lower it to make a red run pass.
+
+### Skips nothing else counts, and tests that never end
+
+The asset gate counts the tests a missing checkpoint skipped, and the GPU gate
+is one reason (`CUDA not available`). Every other skip (an `importorskip`, a
+`pytest.skip` for a variant that is not built) used to be invisible beside
+them. The end of each run now lists them, by reason:
+
+```
+other skips: 7 test(s) skipped for a reason that is neither a missing asset nor a missing GPU
+     4  could not import 'k2': No module named 'k2'
+     3  this GPU has no kernel for the packed forward
+```
+
+`--max-other-skips N` turns that count into a failure, for a runner where the
+number is known.
+
+`--test-timeout SECONDS` (an hour by default, `$OASR_TEST_TIMEOUT`) bounds one
+test. A test hung in a CUDA call cannot be interrupted from Python, so the
+watchdog is `faulthandler`'s: it writes every thread's stack, which names the
+test and the call it is stuck in, and ends the process. The run fails with
+evidence instead of at the runner's limit with none.
+
+### Damaged audio
+
+`rust/crates/oasr-asr/tests/robustness.rs` damages every audio fixture a few
+hundred deterministic ways (cut short, bytes changed, a piece repeated or
+removed) and requires each to be refused or decoded: no panic, no fault, no
+sample that is not a number, no more audio than the cap. It runs in
+`cargo test`. `rust/fuzz/` holds coverage-guided targets for the same entry
+points (`cargo +nightly fuzz run decode_container ...`), which find what sits
+behind a checksum or a length field; they are run by hand, not in CI.
 
 ### Adding a gated input
 

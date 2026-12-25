@@ -329,7 +329,7 @@ extension cookbook for each axis.
 | `rust/crates/oasr-serve/` | Mode-agnostic serving core shared by binary and extension |
 | `rust/crates/oasr-serve/src/launcher/` | `--gpus`: one replica process per GPU behind the server's ports -- supervisor, per-request router, merged `/metrics` |
 | `rust/crates/oasr-server-http/src/{openai,realtime}.rs` | The OpenAI-compatible routes and the `/v1/realtime` WebSocket |
-| `rust/crates/oasr-asr/src/{codec,encoding}.rs` | Container decoding (symphonia) + the one `encoding=` parser both front-ends share |
+| `rust/crates/oasr-asr/src/{codec,encoding}.rs` | Container decoding (symphonia, and libopus for Opus: the one C library in the Rust build, behind the `opus` feature) + the one `encoding=` parser both front-ends share |
 | `rust/crates/oasr-asr/src/{pool,budget}.rs` | `DecodePool` (unary decodes off the async workers) and `AudioBudget`, the bound on audio held across all requests |
 | `rust/crates/oasr-wire/src/{auth,privacy}.rs` | The API key and its one comparison; what a log line may say about a transcript |
 | `rust/crates/oasr-metrics/` | Every metric's name, kind, unit, help and **buckets**, declared once; `install_recorder` is the only place the exporter is built |
@@ -739,7 +739,9 @@ directories, decoding graphs, upstream reference source trees, each with the
 marker file that proves it is really present (a dangling-LFS-symlink HF snapshot
 is not a usable checkpoint). Flags: `--strict-assets` (missing asset ⇒ failure),
 `--allow-missing-asset NAME` (documented exception), `--min-passed N` (coverage
-floor).
+floor), `--test-timeout SECONDS` (a hung test ends the run with every thread's
+stack; an hour by default) and `--max-other-skips N` (skips that are neither a
+missing asset nor a missing GPU, which the `other skips:` lines list).
 
 **Supplying them is on you, per rule 8.** `pytest` never reads `.env`; the paths
 reach it only from the environment, so `set -a; source .env; set +a` is part of
@@ -769,6 +771,8 @@ Workflows in `.github/workflows/`:
 | `test-gpu-modal.yml` | Modal: sm_120 by default, `gpus=all` for one GPU per arch (sm_80/89/90/100/120) | manual only (`pr=<n>` tests a PR and posts a commit status; `sha=` pins the reviewed commit) |
 | `docs.yml` | GitHub-hosted | PRs and pushes touching `docs/` or `mkdocs.yml`; deploys the site to GitHub Pages from `main` |
 | `release.yml` | GitHub-hosted (manylinux container) | a `v*` tag + manual — builds the sdist, the wheels, the container image and the source tarball, checks them, drafts the GitHub Release, publishes to TestPyPI, then PyPI, GHCR and the release on approval ([`docs/releasing.md`](docs/releasing.md)) |
+| `security.yml` | GitHub-hosted | weekly + manual, and PRs touching `rust/Cargo.lock` or `rust/deny.toml` — RustSec advisories and gitleaks over the history, the release's `audit` job on a schedule |
+| `scorecard.yml` | GitHub-hosted | push to `main` + weekly — OpenSSF Scorecard, published; not a gate |
 
 Both GPU backends run the same per-family split from `ci/gpu_suites.py` with
 `--strict-assets`. Modal runs it across architectures — `modal run

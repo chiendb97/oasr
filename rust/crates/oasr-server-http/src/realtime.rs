@@ -1763,6 +1763,7 @@ mod tests {
             decode_pool: oasr_asr::DecodePool::new(1),
             served_model_names: Vec::new(),
             model_id: "u2pp-conformer".into(),
+            model: oasr_wire::ModelInfo::default(),
         })
     }
 

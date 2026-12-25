@@ -61,8 +61,12 @@ pub fn parse_encoding(name: &str) -> Result<(SourceEncoding, Option<&'static str
         "CAF" => (SourceEncoding::Container, Some("caf")),
         "OGG" | "OGG_VORBIS" => (SourceEncoding::Container, Some("ogg")),
         "WEBM" | "MKV" => (SourceEncoding::Container, Some("webm")),
+        // Opus is the codec inside; the name says which container to expect.
+        "OGG_OPUS" if cfg!(feature = "opus") => (SourceEncoding::Container, Some("ogg")),
+        "WEBM_OPUS" if cfg!(feature = "opus") => (SourceEncoding::Container, Some("webm")),
 
-        // Named, understood, and genuinely not decodable here.
+        // Named, understood, and genuinely not decodable here.  Opus is on
+        // this list only in a build without the `opus` feature.
         "OGG_OPUS" | "WEBM_OPUS" | "AMR" | "AMR_WB" | "SPEEX_WITH_HEADER_BYTE" => {
             return Err(EncodingError::Unsupported(upper))
         }
@@ -118,8 +122,8 @@ mod tests {
             Err(EncodingError::Unspecified)
         );
         assert_eq!(
-            parse_encoding("OGG_OPUS"),
-            Err(EncodingError::Unsupported("OGG_OPUS".into()))
+            parse_encoding("AMR_WB"),
+            Err(EncodingError::Unsupported("AMR_WB".into()))
         );
         assert_eq!(
             parse_encoding("nonsense"),
@@ -127,15 +131,33 @@ mod tests {
         );
     }
 
-    /// Opus is the declared gap; it must be named as unsupported rather than
-    /// falling through to "unknown", which would read as a typo.
+    /// The Opus names say which container to expect; the codec is found in it.
+    #[cfg(feature = "opus")]
     #[test]
-    fn opus_is_a_declared_gap_not_a_typo() {
-        for name in ["OGG_OPUS", "WEBM_OPUS"] {
-            assert!(matches!(
+    fn opus_names_map_to_their_container() {
+        for (name, want) in [("OGG_OPUS", "ogg"), ("webm_opus", "webm")] {
+            assert_eq!(
                 parse_encoding(name),
-                Err(EncodingError::Unsupported(_))
-            ));
+                Ok((SourceEncoding::Container, Some(want))),
+                "{name}"
+            );
+        }
+    }
+
+    /// Without libopus, Opus is a declared gap: named as unsupported rather
+    /// than falling through to "unknown", which would read as a typo.  So is
+    /// every codec no build decodes.
+    #[test]
+    fn a_codec_without_a_decoder_is_a_declared_gap_not_a_typo() {
+        let mut names = vec!["AMR", "AMR_WB", "SPEEX_WITH_HEADER_BYTE"];
+        if !cfg!(feature = "opus") {
+            names.extend(["OGG_OPUS", "WEBM_OPUS"]);
+        }
+        for name in names {
+            assert!(
+                matches!(parse_encoding(name), Err(EncodingError::Unsupported(_))),
+                "{name}"
+            );
         }
     }
 }

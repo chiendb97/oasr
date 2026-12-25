@@ -247,14 +247,11 @@ image = (
         "cmake",
         "ninja-build",
         "protobuf-compiler",  # tonic's build.rs compiles rust/proto/*.proto
-        # openssl-sys is the one crate in the oasr-core tree that links a system
-        # library, and it needs both: the headers, and pkg-config to locate them
-        # ("Could not find directory of OpenSSL installation").  It arrives via
-        # oasr-serve -> metrics-exporter-prometheus -> hyper-tls -> native-tls,
-        # so nothing in this repo names it and a base image without it fails
-        # only at the very end, in the Rust half of `pip install -e .`.
+        # No OpenSSL headers: nothing in the Rust tree links it since the
+        # Prometheus exporter lost its unused push-gateway client (which had
+        # brought hyper-tls -> native-tls -> openssl-sys).  `cmake` above also
+        # builds the libopus that opusic-sys bundles.
         "pkg-config",
-        "libssl-dev",
         # torchcodec, which torchaudio.load routes through, loads FFmpeg's shared
         # libraries at run time; without them every test that reads audio fails.
         "ffmpeg",

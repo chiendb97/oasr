@@ -62,6 +62,9 @@ from .base import Executor
 
 logger = logging.getLogger(__name__)
 
+#: Clean micro-batches at a reduced width before it doubles back (``_note_width``).
+OOM_RECOVERY_BATCHES = 100
+
 #: Consecutive ticks that may skip admission because the decode budget was spent.
 #: Bounds how long a saturated decode pool can defer new prefills; past this the
 #: next tick admits regardless, so admission cannot starve indefinitely.
@@ -145,6 +148,13 @@ class OfflineExecutor(Executor):
     #: flight), keyed by identity: the batch runs as formed and their outputs
     #: are withheld (:meth:`_drop_abandoned`).  Created on first use.
     _abandoned: Optional[Dict[int, Request]] = None
+    #: Width backoff after an out-of-memory micro-batch; ``None`` until one.
+    #: The next batches are formed at most this many rows wide, and the cap
+    #: doubles back after :data:`OOM_RECOVERY_BATCHES` clean ones at it
+    #: (:meth:`_note_width`).  The streaming executor has had the same for its
+    #: forward; offline formed the next batch at the width that had just failed.
+    _oom_cap: Optional[int] = None
+    _oom_clean: int = 0
 
     def __init__(
         self,
@@ -426,15 +436,20 @@ class OfflineExecutor(Executor):
         return out
 
     def _admission_limit(self) -> Optional[int]:
-        """Decode slots free right now; ``None`` for one-shot strategies.
+        """Rows the next batch may have, or ``None`` for no limit but the scheduler's.
 
-        One-shot families finalise within the tick that admits them, so they hold
-        no slots and are bounded by ``max_batch_size`` alone.
+        The decode slots free right now, for an incremental family.  One-shot
+        families finalise within the tick that admits them, so they hold no
+        slots and are bounded by ``max_batch_size`` alone -- and, like every
+        family, by the width backoff after an out-of-memory batch.
         """
         strategy = self._op.strategy
-        if not strategy.incremental:
-            return None
         limits = []
+        if self._oom_cap is not None:
+            # Narrower after an out-of-memory batch, whatever the family.
+            limits.append(self._oom_cap)
+        if not strategy.incremental:
+            return min(limits) if limits else None
         if self._max_decode_slots is not None:
             limits.append(max(0, int(self._max_decode_slots) - len(self._pending)))
         rows_by_bytes = self._rows_within_kv_budget(strategy)
@@ -606,7 +621,10 @@ class OfflineExecutor(Executor):
 
         # Restore original arrival order (the length sort changed positions).
         # Incremental prefill produces no outputs — nothing to restore.
-        if orig_indices is None or not outputs:
+        if orig_indices is None or len(outputs) != len(orig_indices):
+            # Nothing to restore, or not one output per request: an incremental
+            # family's rows park and answer later, and only the rejected ones
+            # are here.  Each output names its request.
             return outputs
         restored: List[Optional[RequestOutput]] = [None] * len(outputs)
         for pos, orig in enumerate(orig_indices):
@@ -947,7 +965,7 @@ class OfflineExecutor(Executor):
         """
         return self._inp.collate(chunk)
 
-    def _run_micro_batch(self, chunk: List[Request]) -> List[RequestOutput]:
+    def _run_micro_batch(self, chunk: List[Request], halved: bool = False) -> List[RequestOutput]:
         """Collate + run one micro-batch, isolating a failure to its cause.
 
         Without this, any exception in feature collation, the encoder forward,
@@ -960,8 +978,10 @@ class OfflineExecutor(Executor):
         a time, so the peers that were only guilty of sharing a tick still get
         their transcripts and the bad one is named.  That costs an extra pass
         over a batch that already failed, and only over that batch.  OOM is the
-        exception: retrying under memory pressure is how a single over-large
-        request turns into a cascade, so it rejects the batch outright.
+        exception: retrying a row at a time under memory pressure is how a single
+        over-large request turns into a cascade, so an out-of-memory batch is
+        run again as two halves, once (``halved`` says this is one of them), and
+        a half that still does not fit is rejected (:meth:`_retry_narrower`).
 
         **Where** the failure happened decides how the retry runs.  ``collate``
         releases ``request.audio`` once the GPU feature tensor owns the batch, so
@@ -988,7 +1008,7 @@ class OfflineExecutor(Executor):
             self._metrics.observe_stage("offline.collate", time.perf_counter() - t0)
             return self._run_stage(chunk, features, lengths)
         except Exception as exc:  # noqa: BLE001 — one bad request must not take the tick
-            return self._isolate_failure(chunk, exc, features, lengths)
+            return self._isolate_failure(chunk, exc, features, lengths, halved=halved)
 
     def _isolate_failure(
         self,
@@ -996,6 +1016,7 @@ class OfflineExecutor(Executor):
         exc: BaseException,
         features: Optional[torch.Tensor],
         lengths: Optional[torch.Tensor],
+        halved: bool = False,
     ) -> List[RequestOutput]:
         """Turn one micro-batch's failure into per-request terminal outputs.
 
@@ -1012,13 +1033,7 @@ class OfflineExecutor(Executor):
             exc, "an offline micro-batch failed", getattr(self, "_device", None)
         )
         if isinstance(exc, torch.cuda.OutOfMemoryError):
-            logger.warning(
-                "offline micro-batch of %d ran out of memory; rejecting it "
-                "(lower max_batch_size or the padded-waste cap): %s",
-                len(chunk),
-                exc,
-            )
-            return [self._reject(req, "out of memory", stage="offline_oom") for req in chunk]
+            return self._retry_narrower(chunk, exc, features, lengths, halved)
         if len(chunk) == 1:
             logger.warning(
                 "offline request %s failed: %s: %s",
@@ -1055,6 +1070,80 @@ class OfflineExecutor(Executor):
         for i, req in enumerate(chunk):
             outputs.extend(self._run_collated_single(req, features[i : i + 1], lengths[i : i + 1]))
         return outputs
+
+    def _retry_narrower(
+        self,
+        chunk: List[Request],
+        exc: BaseException,
+        features: Optional[torch.Tensor],
+        lengths: Optional[torch.Tensor],
+        halved: bool,
+    ) -> List[RequestOutput]:
+        """An out-of-memory micro-batch: its two halves, once, and narrower batches after.
+
+        The batch used to be rejected whole and the next one formed at the same
+        width, so a server at the edge of its memory answered batch after batch
+        with "out of memory" while half of each would have fitted.  Now the
+        batch is run again as two halves, and the batches behind it are formed
+        at half its width until enough of them have run clean
+        (:meth:`_note_width`).
+
+        Once, not until it fits: a half that is itself out of memory is
+        rejected.  Halving all the way down is the row-at-a-time retry under
+        memory pressure that turns one over-large request into a cascade.
+        """
+        self._note_width(len(chunk), exc)
+        if halved or len(chunk) == 1:
+            logger.warning(
+                "offline micro-batch of %d ran out of memory%s; rejecting it "
+                "(lower max_batch_size or set max_batch_frames): %s",
+                len(chunk),
+                " again at half the width" if halved and len(chunk) > 1 else "",
+                exc,
+            )
+            return [self._reject(req, "out of memory", stage="offline_oom") for req in chunk]
+        middle = (len(chunk) + 1) // 2
+        outputs: List[RequestOutput] = []
+        for lo, hi in ((0, middle), (middle, len(chunk))):
+            half = chunk[lo:hi]
+            if features is None or lengths is None:
+                # Collation is where it ran out: the waveforms are still there.
+                outputs.extend(self._run_micro_batch(half, halved=True))
+                continue
+            try:
+                outputs.extend(self._run_stage(half, features[lo:hi], lengths[lo:hi]))
+            except Exception as again:  # noqa: BLE001 — this half's own failure
+                outputs.extend(
+                    self._isolate_failure(half, again, features[lo:hi], lengths[lo:hi], halved=True)
+                )
+        return outputs
+
+    def _note_width(self, width: int, exc: Optional[BaseException]) -> None:
+        """Move the width backoff: halve on an out-of-memory batch, double back after clean ones."""
+        if isinstance(exc, torch.cuda.OutOfMemoryError):
+            cap = max(1, width // 2)
+            self._oom_cap = cap if self._oom_cap is None else min(self._oom_cap, cap)
+            self._oom_clean = 0
+            # The failed forward's transients are garbage now; hand their blocks
+            # back so the narrower batch that follows is not short of them.
+            torch.cuda.empty_cache()
+            logger.warning(
+                "offline micro-batch ran out of memory at %d rows; forming batches of at "
+                "most %d until %d run clean",
+                width,
+                self._oom_cap,
+                OOM_RECOVERY_BATCHES,
+            )
+            return
+        if exc is not None or self._oom_cap is None:
+            return
+        self._oom_clean += 1
+        if self._oom_clean >= OOM_RECOVERY_BATCHES:
+            self._oom_clean = 0
+            self._oom_cap *= 2
+            limit = getattr(getattr(self, "_config", None), "max_batch_size", None)
+            if limit is not None and self._oom_cap >= int(limit):
+                self._oom_cap = None
 
     def _run_collated_single(
         self,
@@ -1149,6 +1238,7 @@ class OfflineExecutor(Executor):
         nvtx_pop()
         self._metrics.observe_stage("offline.encode", time.perf_counter() - t0)
         self._count_frames(chunk, features, consumes, encoded_before)
+        self._note_width(len(chunk), None)
         return enc_out, output_lengths
 
     def _count_frames(

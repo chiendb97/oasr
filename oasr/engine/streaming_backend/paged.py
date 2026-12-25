@@ -527,14 +527,27 @@ class PagedStreamingBackend(StreamingEncoderBackend):
 
         slot_id = self._slot_pool.allocate()
         request.slot_id = slot_id
-
-        self._att_mgr.allocate_stream(sid, slot_id=slot_id)
-        self._state_mgr.allocate_stream(sid, slot_id=slot_id)
-        # The request's encoder conditioning (Nemotron's language prompt) goes
-        # into its persistent slot states, where the chunk forward -- captured or
-        # not -- reads it per row.  ``reset`` keeps it across turns.
-        for name, value in self._stream_conditioning(request.decoding).items():
-            self._state_mgr.fill_slot(slot_id, name, value)
+        try:
+            self._att_mgr.allocate_stream(sid, slot_id=slot_id)
+            self._state_mgr.allocate_stream(sid, slot_id=slot_id)
+            # The request's encoder conditioning (Nemotron's language prompt) goes
+            # into its persistent slot states, where the chunk forward -- captured
+            # or not -- reads it per row.  ``reset`` keeps it across turns.
+            for name, value in self._stream_conditioning(request.decoding).items():
+                self._state_mgr.fill_slot(slot_id, name, value)
+        except Exception:
+            # All or nothing.  ``free`` releases through the stream context,
+            # which does not exist yet, so a manager that had taken the stream
+            # kept it, and the slot with it: each stream that failed to open
+            # left the pool one slot narrower for the life of the process.
+            for manager in (self._att_mgr, self._state_mgr):
+                try:
+                    manager.free_stream(sid)
+                except Exception:  # noqa: BLE001 — it may never have had it
+                    pass
+            self._slot_pool.free(slot_id)
+            request.slot_id = None
+            raise
 
         ctx = StreamContext(sid, self._att_mgr, self._state_mgr)
         request.stream_context = ctx

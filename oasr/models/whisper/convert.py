@@ -74,6 +74,25 @@ def _no_speech_token_id(tok_json: Path) -> Optional[int]:
     return None
 
 
+#: The token that introduces a text prompt (OpenAI's ``sot_prev``).
+_SOT_PREV_TOKEN = "<|startofprev|>"
+
+
+def _sot_prev_token_id(tok_json: Path, gen: Mapping[str, Any]) -> Optional[int]:
+    """The ``<|startofprev|>`` id: by name from ``tokenizer.json``, else as the
+    generation config states it (``prev_sot_token_id``), else ``None``."""
+    try:
+        added = _read_json(tok_json).get("added_tokens") or []
+    except (json.JSONDecodeError, OSError) as exc:
+        logger.warning("whisper: could not read %s for the prompt token: %s", tok_json, exc)
+        added = []
+    for entry in added:
+        if entry.get("content") == _SOT_PREV_TOKEN and isinstance(entry.get("id"), int):
+            return int(entry["id"])
+    stated = gen.get("prev_sot_token_id")
+    return int(stated) if isinstance(stated, int) else None
+
+
 def _control_token_tables(tok_json: Path) -> Tuple[Dict[str, int], Dict[str, int]]:
     """``(task_token_ids, language_token_ids)`` from an HF ``tokenizer.json``.
 
@@ -135,12 +154,9 @@ def _forced_decoder_ids(
         if tok is None:
             tok = raw_forced.get(p)
         if tok is None and p == 1 and multilingual and _DEFAULT_LANGUAGE in languages:
+            # The slot must hold *a* language for the prompt to have its length;
+            # detection replaces it per request (`_detects_language`).
             tok = languages[_DEFAULT_LANGUAGE]
-            logger.info(
-                "whisper: the snapshot leaves the language slot to detection, which "
-                "OASR does not run; decoding in <|%s|> unless a request sets `language`",
-                _DEFAULT_LANGUAGE,
-            )
         if tok is not None:
             forced.append((p, int(tok)))
         else:
@@ -152,6 +168,28 @@ def _forced_decoder_ids(
     ):
         forced.append((max((p for p, _ in forced), default=0) + 1, int(no_timestamps_id)))
     return forced
+
+
+def _detects_language(gen: Mapping[str, Any], languages: Mapping[str, int]) -> bool:
+    """Whether the snapshot leaves the language to the audio.
+
+    A multilingual Whisper's ``generation_config.json`` lists the language slot
+    (position 1) with ``null``: OpenAI's and HF's ``generate`` both fill it by
+    detecting the language when the caller names none.  ``config.json`` may
+    still carry a concrete ``<|en|>`` there -- whisper-tiny's does -- which is a
+    legacy default, not a decision to transcribe everything as English.  A
+    snapshot with no ``generation_config.json``, or one that names a token in
+    that slot, has made the choice itself.
+    """
+    if not languages or not bool(gen.get("is_multilingual", True)):
+        return False
+    forced = {int(p): t for p, t in (gen.get("forced_decoder_ids") or [])}
+    if forced:
+        return 1 in forced and forced[1] is None
+    # Newer snapshots drop `forced_decoder_ids` altogether and carry the
+    # language table instead; the language is then always the caller's or the
+    # audio's.
+    return bool(gen.get("lang_to_id")) and gen.get("language") is None
 
 
 class HFWhisperConverter(BaseCheckpointConverter):
@@ -226,6 +264,8 @@ class HFWhisperConverter(BaseCheckpointConverter):
             language_token_ids=languages,
             alignment_heads=heads,
             no_speech_token_id=no_speech,
+            detect_language=_detects_language(gen, languages),
+            sot_prev_token_id=_sot_prev_token_id(tok_json, gen),
         )
 
     def load_state_dict(

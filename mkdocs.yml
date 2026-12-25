@@ -81,8 +81,13 @@ validation:
 nav:
   - README.md
   - Getting started:
+      - quickstart.md
+      - install.md
       - faq.md
       - checkpoints.md
+      - troubleshooting.md
+      - upgrading.md
+  - Measuring and testing:
       - benchmarks.md
       - asrbench.md
       - ci.md
@@ -103,6 +108,7 @@ nav:
       - wfst_decoder_gpu.md
       - autotuning.md
   - Operations:
+      - deployment.md
       - serving.md
       - releasing.md
       - development_image.md

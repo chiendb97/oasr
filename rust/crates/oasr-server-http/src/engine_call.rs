@@ -40,6 +40,8 @@ pub struct FinalTranscript {
     pub segments: Option<Vec<SpeechSegment>>,
     /// `P(no speech)` where the decode family produces one.
     pub no_speech_prob: Option<f32>,
+    /// The language the transcript is in, where the decode family knows.
+    pub language: Option<String>,
     /// Wall time from the handler's start to the terminal event.
     pub elapsed_ms: u64,
 }
@@ -177,6 +179,7 @@ fn conclude(
             finish_reason,
             segments,
             no_speech_prob,
+            language,
             // The unary path has no turn to end: it is one buffered utterance,
             // so a speech-activity transition inside it is already described by
             // `segments`, and an endpoint reason has nothing to report against.
@@ -195,6 +198,7 @@ fn conclude(
                 finish_reason,
                 segments,
                 no_speech_prob,
+                language,
                 elapsed_ms,
             }),
             Outcome::Ok,
@@ -252,6 +256,7 @@ mod tests {
             speech_events: None,
             segments: None,
             no_speech_prob: None,
+            language: None,
             endpoint_reason: None,
         }
     }
