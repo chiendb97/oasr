@@ -19,7 +19,7 @@ from oasr.utils.capture_guard import CudaWorkLock, cuda_work
 from oasr.utils.nvtx import nvtx_pop, nvtx_push
 from oasr.vad import VadConfig
 
-from . import gc_freeze
+from . import gc_freeze, health
 from .admission_prep import AdmissionPrep
 from .config import EngineConfig
 from .decode import EncodeOutput, get_decode_strategy_class
@@ -29,6 +29,7 @@ from .executor import (
     StreamingExecutor,
 )
 from .graph_cache import cache_bucket_ladder, plan_prewarm_widths, round_up_bucket
+from .health import EngineDeadError, failed_for_an_engine_reason
 from .input_processor import InputProcessor
 from .longform import LongFormTracker
 from .memory import (
@@ -118,7 +119,8 @@ class ASREngine:
     ----------
     config : EngineConfig
         Fully configured engine settings.  ``ckpt_dir`` must be set;
-        ``service_mode`` defaults to ``"streaming"``.
+        ``service_mode`` defaults to ``"auto"``: streaming when the
+        checkpoint and the decode family can stream, offline otherwise.
 
     Examples
     --------
@@ -139,6 +141,16 @@ class ASREngine:
         wavs = [torchaudio.load(p)[0].squeeze(0) for p in ("a.wav", "b.wav")]
         texts = engine.transcribe_offline(wavs)
     """
+
+    # Device health (see `health.py`).  Class-level so an instance built
+    # without `__init__` reads as healthy.
+    #: Set once the device can no longer run a kernel; every entry point
+    #: refuses from then on.
+    _dead_reason: Optional[str] = None
+    #: An admission failed inside the engine: probe on the next step even if
+    #: that step fails nothing.
+    _device_suspect: bool = False
+    _last_step_failed_everything: bool = False
 
     #: Long-form fan-out tracker, ``None`` unless ``EngineConfig.long_form`` is
     #: set and the frontend has a fixed window.  Declared at class level, not
@@ -212,6 +224,15 @@ class ASREngine:
         self._log_quantization(model)
         config._model_config = model_config
         tokenizer = self._apply_checkpoint_specs(config, loaded)
+        if config.service_mode == "auto":
+            # Before anything below reads the mode: every component is built
+            # for one of the two.
+            config.service_mode = self._resolve_service_mode(config, model)
+            if config.enable_sequence_packing and config.service_mode != "offline":
+                raise ValueError(
+                    "enable_sequence_packing requires service_mode='offline', and "
+                    "service_mode='auto' resolved to 'streaming' for this checkpoint"
+                )
 
         self._device = torch.device(device_str)
         # An offline-only encoder has no cache spec.  An engine pinned to offline
@@ -241,6 +262,9 @@ class ASREngine:
         # module global: a process holding an ``EnginePool`` of several engines
         # must keep their series apart, which is what the ``engine`` label on
         # the exported metric is for.
+        # Now, while the device works: the probe asked after a step that
+        # failed a request must not need the allocator (see `health.py`).
+        health.watch(self._device)
         self._metrics: EngineMetrics = build_metrics(self._device)
 
         self._input_processor = InputProcessor(config, self._device, graph_pool=self._graph_pool)
@@ -429,6 +453,7 @@ class ASREngine:
                 # pre-warm failures are not captures at all, so the recovery
                 # must never turn this warning into a crash.
                 self._recover_capture_state()
+                self._raise_if_kernel_build_failed(exc)
                 logger.warning(
                     "Encoder graph pre-warm failed (will capture on first " "chunk instead): %s",
                     exc,
@@ -456,6 +481,7 @@ class ASREngine:
                     dtype=dtype,
                 )
             except Exception as exc:  # pragma: no cover
+                self._raise_if_kernel_build_failed(exc)
                 logger.warning(
                     "FMHA warmup failed (will compile on first call): %s",
                     exc,
@@ -468,6 +494,7 @@ class ASREngine:
                 self._prewarm_offline()
             except Exception as exc:  # pragma: no cover
                 self._recover_capture_state()
+                self._raise_if_kernel_build_failed(exc)
                 logger.warning("Offline prewarm failed (first request will be slow): %s", exc)
 
         # Admission-prep overlap (offline only): a daemon thread runs the
@@ -498,7 +525,10 @@ class ASREngine:
         #: two: Whisper large-v3 lost 1,000 of 13,500 words on 150 s recordings.
         self._longform_splitter: Optional[OfflineVadSegmenter] = None
         window_s = config.feature_config.fixed_window_seconds
-        if getattr(config, "long_form", False):
+        long_form = getattr(config, "long_form", None)
+        if long_form is None:
+            long_form = window_s is not None and config.service_mode == "offline"
+        if long_form:
             if window_s is None:
                 logger.warning(
                     "long_form=True but the %r frontend has no fixed window; "
@@ -1504,6 +1534,7 @@ class ASREngine:
         str
             The assigned ``request_id``.
         """
+        self._raise_if_dead()
         sr = self._resolve_sample_rate(sample_rate)
         req = Request(
             audio,
@@ -1567,6 +1598,10 @@ class ASREngine:
         Not under the engine lock -- it is asked from whichever thread decodes
         the audio -- but page-locking is CUDA work, so it holds ``cuda_work()``.
         """
+        if self._dead_reason is not None or health.dead_reason(self._health_device) is not None:
+            # Page-locked memory cannot be freed on a dead device (`health.py`),
+            # and this request is about to be refused.
+            return None
         with cuda_work():
             return self._input_processor.new_audio_buffer(int(num_samples))
 
@@ -1634,6 +1669,17 @@ class ASREngine:
         batch-wide raise would turn one client's bad ``top_p`` into an error for
         dozens of unrelated requests.
         """
+        if self._dead_reason is not None:
+            # The engine's own fault, and for every request alike.
+            dead = EngineDeadError(self._dead_reason)
+            return [
+                {
+                    "request_id": spec.get("request_id") or "",
+                    "error": f"EngineDeadError: {dead}",
+                    "kind": "internal",
+                }
+                for spec in specs
+            ]
         if self._overlap_admit:
             return self._admit_batch_overlapped(specs)
         results: List[Dict] = []
@@ -1691,7 +1737,7 @@ class ASREngine:
             if fanned is None:
                 self._executor.admit(req)
         except Exception as exc:
-            return _admission_rejection(rid, exc)
+            return self._admission_failed(rid, exc)
         return {"request_id": req.request_id}
 
     # ------------------------------------------------------------------
@@ -1734,7 +1780,7 @@ class ASREngine:
                     # Raise here, not on the prep thread, where it would only be logged.
                     self._input_processor.check_audio_duration(req.audio)
             except Exception as exc:
-                results.append(_admission_rejection(rid, exc))
+                results.append(self._admission_failed(rid, exc))
                 continue
             if fanned is None:
                 reqs.append(req)
@@ -1805,7 +1851,16 @@ class ASREngine:
         only by ``CUDAGraph.reset()`` — ``empty_cache()`` cannot reclaim it, and
         the garbage collector never will.  Measured: 3.24 GiB stranded per
         offline Nemotron engine before this released the pools.
+
+        Releases nothing once the device has died: a page-locked buffer freed
+        on a dead CUDA context ends the process inside PyTorch
+        (``oasr/engine/health.py``).  The serving front-end exits without
+        teardown in that state; a program embedding the engine should leave
+        through ``os._exit`` for the same reason.
         """
+        if self._dead_reason is not None or health.dead_reason(self._health_device) is not None:
+            logger.warning("the engine's device is dead; shutdown releases nothing")
+            return
         # The threads first, outside the guard: they may be waiting for it.
         for held in (self._vad_worker, self._prep):
             if held is not None:
@@ -2289,6 +2344,7 @@ class ASREngine:
         str
             The assigned ``request_id`` — pass it to :meth:`feed_chunk`.
         """
+        self._raise_if_dead()
         req = Request(
             audio=None,
             request_id=request_id,
@@ -2336,10 +2392,22 @@ class ASREngine:
         next :meth:`step`).  Raises if the request id is unknown or has
         already been finalised.
         """
+        self._raise_if_dead()
         with self._lock:
             # ``OfflineExecutor.feed_chunk`` raises ``NotImplementedError``,
             # so this also serves as the mode check on offline engines.
             self._executor.feed_chunk(request_id, chunk, is_last=is_last)
+
+    def _admission_failed(self, request_id: Optional[str], exc: BaseException) -> Dict:
+        """The result row for an admission that raised.
+
+        A failure that is the engine's rather than the request's may be the
+        device's: the next step probes it even if that step fails nothing.
+        """
+        row = _admission_rejection(request_id, exc)
+        if row.get("kind") == "internal":
+            self._device_suspect = True
+        return row
 
     def abort_request(self, request_id: str) -> None:
         """Remove a request from the engine, freeing cache if allocated.
@@ -2351,6 +2419,11 @@ class ASREngine:
         yet, so it is withdrawn from admission prep as well; otherwise the next
         step would admit it and decode it anyway.
         """
+        if self._dead_reason is not None or health.dead_reason(self._health_device) is not None:
+            # Nothing is decoding, and nothing may be released: freeing a
+            # request's page-locked audio on a dead device ends the process
+            # before its clients have been answered (`health.py`).
+            return
         with self._lock:
             if self._longform is not None:
                 children = self._longform.abandon(request_id)
@@ -2359,6 +2432,52 @@ class ASREngine:
                         self._abort_admitted(cid)
                     return
             self._abort_admitted(request_id)
+
+    @staticmethod
+    def _resolve_service_mode(config: EngineConfig, model: Any) -> str:
+        """What ``service_mode="auto"`` means for this checkpoint and decode family.
+
+        Streaming where it is possible, because a streaming engine is what the
+        realtime surfaces need; offline for an encoder with no chunk forward and
+        for a decode family that reads the whole utterance (attention rescoring,
+        AED, the speech-LLM).  These are the same three conditions the explicit
+        ``"streaming"`` mode is refused for just below.
+        """
+        if model.streaming_kind == "none":
+            mode, why = "offline", "the encoder has no chunk forward"
+        else:
+            mode, why = "streaming", "the encoder and the decode family can stream"
+            decode_method = config.decode_method or model.default_decode_type
+            if decode_method in model.capabilities:
+                strategy_cls = get_decode_strategy_class(decode_method, config)
+                if strategy_cls.consumes == "both" or strategy_cls.incremental:
+                    mode = "offline"
+                    why = f"decode_method={decode_method!r} reads the whole utterance"
+        logger.info("service_mode='auto' resolved to %r: %s", mode, why)
+        return mode
+
+    @staticmethod
+    def _raise_if_kernel_build_failed(exc: BaseException) -> None:
+        """Re-raise a warm-up failure that was a kernel module failing to build.
+
+        The warm-ups tolerate their failures because most cost only time: a
+        capture that ran out of memory, a shape that will be met on a request
+        anyway.  A module that did not build is different.  Nothing rebuilds it,
+        so every request that needs it fails, from an engine that constructed
+        with one warning saying the first request would be slow.
+        """
+        from oasr.jit.core import build_failure_behind
+        from oasr.jit.errors import JitBuildError
+
+        culprit = build_failure_behind(exc)
+        if culprit is None:
+            return
+        raise JitBuildError(
+            "a CUDA kernel this model needs failed to build, so the engine cannot serve it "
+            f"({culprit}). Check the CUDA toolkit (nvcc on PATH or under CUDA_HOME), the host "
+            "C++ compiler, ninja and the CUTLASS headers (`git submodule update --init` in a "
+            f"checkout). The build ended:\n{exc}"
+        ) from exc
 
     # ------------------------------------------------------------------
     # Internal — checkpoint-derived specs (features + tokenizer)
@@ -2417,18 +2536,21 @@ class ASREngine:
                     spec_table,
                 )
             return None
-        try:
-            from oasr.tokenizers import build_tokenizer
+        from oasr.tokenizers import build_tokenizer
 
+        try:
             return build_tokenizer(tok_spec)
         except Exception as exc:
-            logger.warning(
-                "Could not build tokenizer from checkpoint spec %r (%s); falling "
-                "back to the legacy sniffed detokenizer paths",
-                tok_spec.kind,
-                exc,
-            )
-            return None
+            # The checkpoint says how its ids become text.  Carrying on without
+            # that tokenizer is not a degraded mode anybody could want: nothing
+            # fails, the server reports ready, and every transcript is the ids
+            # themselves ("12 7 301").  A missing optional package (the kinds
+            # beyond `symbol_table` need the `tokenizers` extra) or a snapshot
+            # without its tokenizer file is a deployment error, so stop here,
+            # where the message can still name the fix.
+            raise RuntimeError(
+                f"cannot build the checkpoint's {tok_spec.kind!r} tokenizer: {exc}"
+            ) from exc
 
     # ------------------------------------------------------------------
     # Internal — executor construction and mode validation
@@ -2497,52 +2619,140 @@ class ASREngine:
     # Step loop
     # ------------------------------------------------------------------
 
-    def step(self) -> List[RequestOutput]:
-        """Execute one engine step — one call into the configured executor."""
+    # ------------------------------------------------------------------
+    # Device health
+    # ------------------------------------------------------------------
+
+    @property
+    def dead_reason(self) -> Optional[str]:
+        """Why the engine can never serve again, or ``None`` while it can.
+
+        Set when the device stopped running kernels (a device-side assert, an
+        illegal address, a lost GPU).  Read by the serving dispatcher after a
+        failed step: a dead engine is taken out of routing at once and the
+        server exits, rather than answering every request with an error.  A
+        device is the process's, so a death another engine worker found counts.
+        """
+        return self._dead_reason or health.dead_reason(self._health_device)
+
+    @property
+    def last_step_failed_everything(self) -> bool:
+        """Whether the last step failed every request it finished, for an engine reason.
+
+        The device answered its probe (or this would be :attr:`dead_reason`),
+        so one such step proves nothing; the serving dispatcher counts a run of
+        them, as it counts steps that raise, and stops advertising readiness.
+        See :func:`oasr.engine.health.failed_for_an_engine_reason`.
+        """
+        return self._last_step_failed_everything
+
+    def health_check(self) -> Optional[str]:
+        """Run one kernel on the engine's device; return why it cannot serve, or ``None``.
+
+        What the serving dispatcher calls while idle, when no request has
+        exercised the device for a while: a GPU lost between requests is found
+        by this call instead of by the next client.
+        """
         with self._lock:
-            rejected: List[RequestOutput] = []
-            if self._vad_worker is not None:
-                # Fan out what the detector classified since the last step.
-                # First, so under ``overlap_admit`` its windows are on their way
-                # to the prep thread before that thread's results are drained.
-                rejected = self._drain_vad()
-            if self._overlap_admit:
-                # Admit requests the prep thread finished preparing since the
-                # last step (cheap scheduler enqueue under the lock we hold).
-                rejected += self._drain_prepared()
-            nvtx_push("engine.step")
-            outputs = self._executor.step()
-            nvtx_pop()
-            if rejected:
-                outputs = rejected + outputs
-            # Counted before long-form absorption, and only on finished
-            # outputs.  Before, because the windows are what the decoder
-            # actually generated and the stitched parent would report the same
-            # work under a different total; only finished, because a streaming
-            # partial carries the transcript *so far* and adding each one would
-            # count every token once per tick it survived.
-            if self._metrics.enabled:
-                n_tokens = sum(len(o.tokens[0]) for o in outputs if o.finished and o.tokens)
-                if n_tokens:
-                    self._metrics.incr(TOKENS_GENERATED, n_tokens)
-            # A transcript the search could not keep within its limits is still
-            # returned — it is the best the decoder found — but never silently.
-            overflowed = [o for o in outputs if o.finished and o.search_overflow]
-            for o in overflowed:
-                logger.warning(
-                    "request %s: decoder search overflowed (bits %d); the transcript "
-                    "may be missing words",
-                    o.request_id,
-                    o.search_overflow,
-                )
-            if overflowed and self._metrics.enabled:
-                self._metrics.incr(SEARCH_OVERFLOW, len(overflowed))
-            if self._longform is not None and self._longform:
-                # Replace per-window child outputs with one stitched parent.
-                outputs = self._longform.absorb(outputs)
-            if self._input_processor.wants_pinned_trim:
-                self._trim_pinned_audio_when_idle()
+            if self._dead_reason is None:
+                try:
+                    self._check_device("the periodic health check")
+                except EngineDeadError:
+                    pass  # recorded; this entry point reports rather than raises
+            return self._dead_reason
+
+    @property
+    def _health_device(self) -> Optional[torch.device]:
+        """The device this engine's health is the health of."""
+        return getattr(self, "_device", None)
+
+    def _raise_if_dead(self) -> None:
+        """Refuse on a device that has died -- under this engine or another worker."""
+        if self._dead_reason is None:
+            self._dead_reason = health.dead_reason(self._health_device)
+        if self._dead_reason is not None:
+            raise EngineDeadError(self._dead_reason)
+
+    def _check_device(self, after: str, cause: Optional[BaseException] = None) -> None:
+        """Probe the device; if it cannot run a kernel, mark the engine dead and raise."""
+        self._device_suspect = False
+        try:
+            health.raise_if_device_died(cause, after, self._health_device)
+        except EngineDeadError as dead:
+            self._dead_reason = str(dead)
+            raise
+
+    def step(self) -> List[RequestOutput]:
+        """Execute one engine step — one call into the configured executor.
+
+        Raises :class:`~oasr.engine.health.EngineDeadError` once the device can
+        no longer run a kernel.  The executors answer a failure per request so
+        one bad batch does not take the tick; after any tick that failed one,
+        the device is probed, because on a dead CUDA context that isolation
+        would answer every later request with an error for ever.
+        """
+        with self._lock:
+            self._raise_if_dead()
+            self._last_step_failed_everything = False
+            try:
+                outputs = self._step_locked()
+            except EngineDeadError as dead:
+                # A handler below found the device dead before cleaning up.
+                self._dead_reason = str(dead)
+                raise
+            except Exception as exc:
+                self._check_device(f"a step raised {type(exc).__name__}", exc)
+                raise
+            if self._device_suspect or any(o.finish_reason == "error" for o in outputs):
+                self._check_device("a step that failed a request")
+            self._last_step_failed_everything = failed_for_an_engine_reason(outputs)
             return outputs
+
+    def _step_locked(self) -> List[RequestOutput]:
+        """One step, with the engine lock held."""
+        rejected: List[RequestOutput] = []
+        if self._vad_worker is not None:
+            # Fan out what the detector classified since the last step.
+            # First, so under ``overlap_admit`` its windows are on their way
+            # to the prep thread before that thread's results are drained.
+            rejected = self._drain_vad()
+        if self._overlap_admit:
+            # Admit requests the prep thread finished preparing since the
+            # last step (cheap scheduler enqueue under the lock we hold).
+            rejected += self._drain_prepared()
+        nvtx_push("engine.step")
+        outputs = self._executor.step()
+        nvtx_pop()
+        if rejected:
+            outputs = rejected + outputs
+        # Counted before long-form absorption, and only on finished
+        # outputs.  Before, because the windows are what the decoder
+        # actually generated and the stitched parent would report the same
+        # work under a different total; only finished, because a streaming
+        # partial carries the transcript *so far* and adding each one would
+        # count every token once per tick it survived.
+        if self._metrics.enabled:
+            n_tokens = sum(len(o.tokens[0]) for o in outputs if o.finished and o.tokens)
+            if n_tokens:
+                self._metrics.incr(TOKENS_GENERATED, n_tokens)
+        # A transcript the search could not keep within its limits is still
+        # returned — it is the best the decoder found — but never silently.
+        overflowed = [o for o in outputs if o.finished and o.search_overflow]
+        for o in overflowed:
+            logger.warning(
+                "request %s: decoder search overflowed (bits %d); the transcript "
+                "may be missing words",
+                o.request_id,
+                o.search_overflow,
+            )
+        if overflowed and self._metrics.enabled:
+            self._metrics.incr(SEARCH_OVERFLOW, len(overflowed))
+        if self._longform is not None and self._longform:
+            # Replace per-window child outputs with one stitched parent.
+            outputs = self._longform.absorb(outputs)
+        if self._input_processor.wants_pinned_trim:
+            self._trim_pinned_audio_when_idle()
+        return outputs
 
     def _trim_pinned_audio_when_idle(self) -> None:
         """Let the input processor return excess page-locked pages once nothing is in flight.
@@ -2716,6 +2926,8 @@ class ASREngine:
     @property
     def service_mode(self) -> str:
         """The mode this engine was built for — ``"streaming"`` or ``"offline"``.
+
+        Never ``"auto"``: that is resolved against the checkpoint at construction.
 
         The engine is the authority: several decode families are offline-only
         (AED / LLM / Paraformer / rescoring) and are rejected at construction in

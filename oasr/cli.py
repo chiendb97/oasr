@@ -78,6 +78,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="oasr",
         description="OASR — high-performance ASR inference and serving.",
     )
+    from oasr import __version__
+
+    parser.add_argument("--version", action="version", version=f"oasr-server {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("transcribe", help="transcribe audio")
@@ -119,6 +122,13 @@ def build_parser() -> argparse.ArgumentParser:
         add_help=False,
     )
     p.set_defaults(func=_cmd_quantize)
+
+    p = sub.add_parser(
+        "doctor",
+        help="check that this machine can run the engine, and say what is missing",
+        add_help=False,
+    )
+    p.set_defaults(func=_cmd_doctor)
 
     p = sub.add_parser("jit", help="manage the JIT kernel cache (see `oasr jit -h`)")
     jit = p.add_subparsers(dest="jit_command", required=True)
@@ -217,8 +227,10 @@ def _transcribe_locally(args: argparse.Namespace) -> List[Transcription]:
     ``pip install oasr-server && oasr transcribe audio.mp3 --ckpt-dir ...`` a complete
     story on a machine with a GPU and no server.
     """
+    from oasr._logging import configure_cli_logging
     from oasr.engine import ASREngine, DecodingOptions, EngineConfig
 
+    configure_cli_logging()
     cfg = EngineConfig(ckpt_dir=args.ckpt_dir, service_mode="offline", device=args.device)
     engine = ASREngine(cfg)
     try:
@@ -340,6 +352,12 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
     return quantize_main(args.rest)
 
 
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    from oasr.doctor import main as doctor_main
+
+    return doctor_main(args.rest)
+
+
 def _cmd_jit_prune(args: argparse.Namespace) -> int:
     from oasr.jit.core import prune_cache
 
@@ -363,8 +381,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     # `serve` and `convert` are pass-throughs: parse only the subcommand name
     # and hand the rest over untouched, so their own `--help` and flags work.
-    if argv and argv[0] in ("serve", "convert", "tune", "quantize"):
+    if argv and argv[0] in ("serve", "convert", "tune", "quantize", "doctor"):
         args = argparse.Namespace(rest=argv[1:])
+        if argv[0] == "doctor":
+            return _cmd_doctor(args)
         if argv[0] == "tune":
             return _cmd_tune(args)
         if argv[0] == "quantize":

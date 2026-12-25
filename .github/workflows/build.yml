@@ -1,0 +1,98 @@
+name: build
+
+# The release build, for one Python, where it can break: a change to the
+# packaging files, and once a week for what drifts underneath them (the
+# manylinux image's toolchain, torch's CMake config, a crate).  release.yml
+# builds the same way for every Python at a tag; this is its early warning, so
+# a broken build is found on the change that broke it and not on release day.
+#
+#   sdist ─► wheel (ci/wheels/build.sh, in the pinned manylinux image)
+#         ─► static checks ─► install into a clean environment
+#
+# No GPU and nothing published.  The cheap half of this -- the sdist from a
+# clean clone -- runs on every change, in lint.yml.
+
+on:
+  pull_request:
+    paths:
+      - setup.py
+      - pyproject.toml
+      - MANIFEST.in
+      - CMakeLists.txt
+      - csrc/alignment/**
+      - csrc/decoder/ctc/cpu/**
+      - csrc/packing/**
+      - csrc/pybind/**
+      - csrc/streaming/**
+      - csrc/tokenizers/**
+      - rust/**
+      - ci/wheels/**
+      - .github/workflows/build.yml
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The same image release.yml builds in; keep the two in step.
+  MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64:2026.11.21-1
+
+jobs:
+  wheel:
+    name: wheel (py3.12, from the sdist)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build the sdist
+        run: |
+          pip install "build>=1.2"
+          python -m build --sdist --outdir dist/
+
+      # The image, the CUDA packages, torch and the Rust build come to ~6 GB in
+      # the container; a hosted runner starts with ~14 GB free.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # From the sdist alone, which proves the sdist complete.
+      - name: Build in ${{ env.MANYLINUX_IMAGE }}
+        run: |
+          sdist=$(ls dist/*.tar.gz)
+          docker run --rm \
+            -v "$PWD:/src:ro" -v "$PWD/dist:/dist" \
+            -e OASR_SDIST="/dist/$(basename "$sdist")" -e PYTHONS="3.12" \
+            "$MANYLINUX_IMAGE" bash /src/ci/wheels/build.sh
+
+      - name: Static checks
+        run: |
+          pip install twine check-wheel-contents auditwheel
+          twine check --strict dist/*.tar.gz dist/*manylinux*.whl
+          check-wheel-contents dist/*manylinux*.whl
+          auditwheel show dist/*manylinux*.whl
+          python ci/wheels/check_wheel.py dist/*manylinux*.whl
+
+      # A fresh environment outside the checkout, with only what the wheel
+      # declares -- torch from PyPI included.  No GPU here: the import, the
+      # bundled sources, _C against torch, the console scripts.
+      - name: Install into a clean environment
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install dist/*manylinux*.whl
+          cp ci/wheels/check_wheel.py /tmp/
+          cd /tmp && /tmp/venv/bin/python check_wheel.py --installed

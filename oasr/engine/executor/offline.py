@@ -54,7 +54,7 @@ import torch
 from oasr.cache import DecoderKvExhausted
 from oasr.utils.nvtx import nvtx_pop, nvtx_push
 
-from .. import metrics as m
+from .. import health, metrics as m
 from ..decode.base import EncodeOutput
 from ..request import Request, RequestOutput, RequestState
 from ..scheduler import Scheduler
@@ -399,6 +399,9 @@ class OfflineExecutor(Executor):
         thread, the same exception would reach the caller; on a prep thread the
         caller already holds the id, so this output is the only way to tell them.
         """
+        health.raise_if_device_died(
+            exc, "a request's preparation failed", getattr(self, "_device", None)
+        )
         return self._reject(request, f"{type(exc).__name__}: {exc}", stage=stage)
 
     def _reject(self, request: Request, reason: str, stage: str = "unknown") -> RequestOutput:
@@ -828,6 +831,9 @@ class OfflineExecutor(Executor):
                     ready.record(stream)
                 self._collate_done = ready
         except Exception as exc:  # noqa: BLE001 — see _run_micro_batch
+            health.raise_if_device_died(
+                exc, "an offline collate failed", getattr(self, "_device", None)
+            )
             nvtx_pop()
             if self._collate_stream is not None:
                 # The retry collates again, on this stream, into the same reused
@@ -997,7 +1003,14 @@ class OfflineExecutor(Executor):
         ``None`` if collation is where it died — which is what decides whether
         the isolation pass can start from the waveforms or has to start from the
         features (see :meth:`_run_micro_batch`).
+
+        Raises :class:`~oasr.engine.health.EngineDeadError` instead when the
+        device can no longer run a kernel: before anything here is released,
+        and before a batch is re-run one row at a time against it.
         """
+        health.raise_if_device_died(
+            exc, "an offline micro-batch failed", getattr(self, "_device", None)
+        )
         if isinstance(exc, torch.cuda.OutOfMemoryError):
             logger.warning(
                 "offline micro-batch of %d ran out of memory; rejecting it "
@@ -1058,6 +1071,9 @@ class OfflineExecutor(Executor):
             )
             return [self._reject(request, "out of memory", stage="offline_oom")]
         except Exception as exc:  # noqa: BLE001 — the whole point is to name this one
+            health.raise_if_device_died(
+                exc, "an offline request failed", getattr(self, "_device", None)
+            )
             logger.warning(
                 "offline request %s failed: %s: %s",
                 request.request_id,

@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Json};
 use bytes::Bytes;
 use oasr_asr::{parse_encoding, AudioError, DecodeOptions, EncodingError, SourceEncoding};
 use oasr_engine_client::IntakeGuard;
-use oasr_wire::{normalize_language, score_posteriors, DecodingParams, WordTiming};
+use oasr_wire::{normalize_language, privacy, score_posteriors, DecodingParams, WordTiming};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, field, info, info_span, Instrument, Span};
 
@@ -307,6 +307,7 @@ pub(crate) fn normalize_optional_language(lang: Option<&str>) -> Result<Option<S
 pub async fn handle_recognize(
     State(s): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<RawParams>,
+    hold: Option<axum::extract::Extension<crate::router::BodyHold>>,
     body: axum::body::Body,
 ) -> axum::response::Response {
     // Per-request span; `rid` is recorded once the engine assigns one (after
@@ -361,7 +362,7 @@ pub async fn handle_recognize(
         // its own rate in the header, which is what the decode converts from.
         let decoded = match s
             .decode_pool
-            .decode(
+            .decode_holding(
                 bytes,
                 &DecodeOptions {
                     hint: ct_hint,
@@ -370,6 +371,7 @@ pub async fn handle_recognize(
                     target_sample_rate: Some(s.sample_rate),
                     max_samples: s.max_audio_samples,
                 },
+                hold.as_ref().and_then(|h| h.0.take()),
             )
             .await
         {
@@ -381,6 +383,21 @@ pub async fn handle_recognize(
                     "INTERNAL",
                     format!("audio decode: {e}"),
                 );
+            }
+            // The server is holding as much audio as it may: come back.
+            Err(e @ AudioError::Busy(..)) => {
+                let mut response = reject(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "UNAVAILABLE",
+                    e.to_string(),
+                );
+                response.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static(
+                        crate::router::AUDIO_BUSY_RETRY_AFTER_SECS,
+                    ),
+                );
+                return response;
             }
             Err(e) => {
                 return reject(
@@ -461,7 +478,8 @@ async fn run_offline(
         n_samples,
         n_tokens,
         elapsed_ms = final_.elapsed_ms,
-        transcript = %final_.text,
+        transcript_chars = privacy::chars(&final_.text),
+        transcript = %privacy::Transcript(&final_.text),
         "recognize ok"
     );
     Json(RecognizeResponse {

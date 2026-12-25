@@ -743,6 +743,11 @@ class TestACaptureOwnsItsWorkspace:
         split = 8
         capture_stream = torch.cuda.Stream()
         first, second = self._operands(1), self._operands(2)
+        # The operands were generated on the default stream and are read on
+        # another: without this the reads race the generators, and on a GPU
+        # someone else is using the expected value was computed from operands
+        # that were not written yet (8 of 10 runs failed there).
+        torch.cuda.synchronize()
         with torch.cuda.stream(capture_stream):
             fn(first[3], *first[:3], split)  # the stream now has a cached workspace
             fn(second[3], *second[:3], split)

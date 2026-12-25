@@ -276,11 +276,12 @@ def test_oasr_server_attach_takes_the_servers_mode_not_the_requested_one(monkeyp
     handshakes = []
 
     async def server(ws):
-        handshakes.append(json.loads(await ws.recv()))
+        # As the server does: the session on connect, before the client speaks.
         await ws.send(json.dumps({
-            "type": "transcription_session.created",
+            "type": "session.created",
             "session": {"model": "m", "mode": "offline"},
         }))  # fmt: skip
+        handshakes.append(json.loads(await ws.recv()))
         await ws.wait_closed()
 
     async def attach(mode, url):

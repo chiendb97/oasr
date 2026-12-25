@@ -1,13 +1,14 @@
 # CI and Testing
 
-Six workflows under `.github/workflows/`, plus a pre-commit config that mirrors
+Seven workflows under `.github/workflows/`, plus a pre-commit config that mirrors
 the fast half of them locally.
 
 | Workflow | Runner | Trigger | Gates |
 |---|---|---|---|
-| `lint.yml` | GitHub-hosted | push to `main`, every PR | black, isort, ruff, the mypy ratchet, the release-metadata check, `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, `cargo deny check licenses` and a current `THIRD_PARTY_LICENSES.md` |
+| `lint.yml` | GitHub-hosted | push to `main`, every PR | black, isort, ruff, the mypy ratchet, the release-metadata check, the sdist built from a clean clone, `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, `cargo deny check licenses` and a current `THIRD_PARTY_LICENSES.md` |
+| `build.yml` | GitHub-hosted (manylinux container) | PRs touching the packaging files (`setup.py`, `pyproject.toml`, `CMakeLists.txt`, `MANIFEST.in`, the `_C` sources, `rust/`, `ci/wheels/`); weekly; manual | the release build for one Python: the sdist, a cp312 wheel built from it by `ci/wheels/build.sh`, `ci/wheels/check_wheel.py` (static and in a clean install). Nothing is published |
 | `test-cpu.yml` | GitHub-hosted | push to `main`, every PR | `pytest tests/` on Python 3.10 + 3.12 with no GPU, behind a `--min-passed` coverage floor |
-| `test-gpu.yml` | self-hosted `oasr-gpu` | nightly + manual | the full suite **with `--strict-assets`**, split per family, plus the `slow` and `concurrent` markers |
+| `test-gpu.yml` | self-hosted `oasr-gpu` | manual (the nightly schedule is off while no runner is registered) | the full suite **with `--strict-assets`**, split per family, plus the `slow` and `concurrent` markers |
 | `test-gpu-modal.yml` | GitHub-hosted → Modal GPU | manual only | the same per-family split, on one rented accelerator per architecture (sm_80 / 89 / 90 / 100 / 120) |
 | `docs.yml` | GitHub-hosted | PRs and pushes touching `docs/`, `mkdocs.yml` or the hook | `mkdocs build --strict` (broken links and anchors, pages missing from the nav); deploys the site to GitHub Pages from `main` |
 | `release.yml` | GitHub-hosted | a `v*` tag; manual (`testpypi` = a dev build to TestPyPI) | the sdist, manylinux_2_28 wheels for CPython 3.10–3.13 built from it, `ci/wheels/check_wheel.py` (static and in a clean install), then TestPyPI, and PyPI after a reviewer approves; the container image, built once from the cp312 wheel, pushed by commit and tagged with the version after that approval; the GitHub Release (source tarball with CUTLASS, the PyPI files, `SHA256SUMS`, notes from the CHANGELOG), drafted, then published last — see [releasing.md](releasing.md) |
@@ -152,7 +153,15 @@ kind `build`. It is present when it imports with its `alignment`, `decoder`,
 never an `importorskip`. The two behave the same in a skip run, but only the
 declared asset is counted, and under `--strict-assets` it fails.
 
-The self-hosted nightly is where that matters. `actions/checkout` runs
+`oasr._core`, the Rust serving front-end, is declared the same way as
+`OASR_CORE`. `tests/engine/test_server_e2e.py` needs it: it starts a real
+`oasr-server` on Whisper tiny and requires the HTTP upload, the realtime
+WebSocket and gRPC `Recognize` to return the same transcript, then sends SIGTERM
+and expects exit code 0. Every other front-end test drives a fake engine or a
+stub server, so this is the one place the listeners, the dispatcher, the engine
+and a model meet.
+
+The self-hosted run is where that matters. `actions/checkout` runs
 `git clean -ffdx`, which deletes every gitignored build output, so a job with
 no build step tests a checkout with no `_C`. With `importorskip`, those tests
 skipped and `--strict-assets` stayed green. Every `test-gpu.yml` job now
@@ -246,7 +255,7 @@ import error rather than a merge).
 | GPU | the reference box — one SM | one accelerator per architecture, `ARCH_SWEEP` |
 | checkpoints | already on disk | a Volume the container fills itself |
 | cost | none | GPU-minutes per run |
-| when | nightly sweep | on demand only — per PR, or when the box is busy or wedged |
+| when | on demand; nightly once a runner is registered again | on demand only — per PR, or when the box is busy or wedged |
 
 **Use the self-hosted box as the primary.** The assets are local and it is a
 machine somebody can look at. Modal exists because that box is also the
@@ -285,7 +294,7 @@ developer box:
 
 ```bash
 modal run ci/modal_app.py::main --gpus H100,B200 --dry-run    # the plan and its worst-case bill
-modal run ci/modal_app.py::main --gpus all --max-usd 90       # one per architecture
+modal run ci/modal_app.py::main --gpus all --max-usd 100      # one per architecture (worst case ~$96)
 modal run ci/modal_app.py::main --gpus H100,B200              # a subset
 modal run ci/modal_app.py::main --gpus L40S --suites kernels  # one arch, one family
 modal run ci/modal_app.py::main --gpus B200 --no-assets \
@@ -336,8 +345,10 @@ alone is 10-23 min) costs the cores it occupies, not 24.
 **A run has a ceiling, and the plan has a price.** Each (accelerator, suite) run
 stops at `--timeout-s` (30 min). Before spawning, `main` prices the worst case,
 every stage running into its timeout at list prices (`GPU_USD_PER_S`), and
-refuses a plan above `--max-usd` (10 by default; the workflow's `max_usd`
-input). Each run reports its wall time and estimated cost as it finishes;
+refuses a plan above `--max-usd` (20 by default; the workflow's `max_usd`
+input). The default admits the default plan, one sm_120 accelerator running
+every suite, whose worst case is about $17; at measured run times that plan
+costs about $3. With 10, the default dispatch could not start. Each run reports its wall time and estimated cost as it finishes;
 `modal billing report --for today` is the authority.
 
 **Run what the change needs.** `--paths` replaces the families with test files

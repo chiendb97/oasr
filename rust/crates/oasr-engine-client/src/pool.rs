@@ -21,11 +21,19 @@ use crate::handle::{OfflineHandle, OfflineStreamHandle, StreamingHandle};
 use crate::intake::{Intake, IntakeGuard};
 use crate::EngineClientError;
 
+/// How long one engine step may run before its worker is treated as hung.
+///
+/// Generous on purpose: the first use of a kernel family on a cold cache
+/// compiles it inside a step, which takes minutes, and that engine is working.
+pub const DEFAULT_STALL_AFTER: Duration = Duration::from_secs(300);
+
 /// Owned by `oasr-server`; shared across HTTP and gRPC stacks via `Arc<_>`.
 pub struct EnginePool {
     workers: Vec<Arc<EngineClient>>,
     /// Offline requests the front-ends have accepted and not submitted yet.
     intake: Arc<Intake>,
+    /// A step in progress for longer than this is a hang.
+    stall_after: Duration,
 }
 
 impl EnginePool {
@@ -34,7 +42,17 @@ impl EnginePool {
         for w in &workers {
             w.attach_intake(Arc::clone(&intake), workers.len());
         }
-        Self { workers, intake }
+        Self {
+            workers,
+            intake,
+            stall_after: DEFAULT_STALL_AFTER,
+        }
+    }
+
+    /// Set how long one step may run before its worker counts as hung.
+    pub fn with_stall_after(mut self, stall_after: Duration) -> Self {
+        self.stall_after = stall_after;
+        self
     }
 
     /// Count an offline request in from the moment its handler starts: while
@@ -63,19 +81,17 @@ impl EnginePool {
         self.workers.is_empty()
     }
 
-    /// Pick the least-loaded healthy worker.  Returns `None` if all are down.
+    /// Pick the least-loaded worker that can serve.  Returns `None` if none can.
+    ///
+    /// A dead or wedged worker is skipped by what it *is*, not by how busy it
+    /// looks: it answers every request with an error within milliseconds, so
+    /// its load is always the lowest in the pool, and choosing by load alone
+    /// sent it most of the traffic.
     pub fn pick_least_loaded(&self) -> Option<usize> {
         let mut best: Option<(usize, u32)> = None;
         for (i, w) in self.workers.iter().enumerate() {
-            // Skip workers that haven't ponged in 10s (best-effort liveness).
-            if let Some(t) = w.last_pong_at() {
-                if t.elapsed() > Duration::from_secs(10) {
-                    continue;
-                }
-            } else {
-                // No pong yet — accept it as healthy for the first ~30s of life.
-                // Production code should require a successful ping before the
-                // worker is added to the pool.
+            if !w.is_serving(self.stall_after) {
+                continue;
             }
             let load = w.load();
             match best {
@@ -166,13 +182,42 @@ impl EnginePool {
         None
     }
 
-    /// True if any worker has produced at least one Pong recently.
-    pub fn any_ready(&self, recent: Duration) -> bool {
-        self.workers.iter().any(|w| {
-            w.last_pong_at()
-                .map(|t| t.elapsed() <= recent)
-                .unwrap_or(false)
+    /// Whether any worker can be sent a request now.
+    ///
+    /// This is readiness.  It used to be "some worker ended a tick in the last
+    /// five seconds", which a long tick failed: a cold kernel compile made a
+    /// working server report not-ready, and the launcher restarts a replica
+    /// that stays that way for a minute.
+    pub fn any_ready(&self) -> bool {
+        self.workers.iter().any(|w| w.is_serving(self.stall_after))
+    }
+
+    /// Why no worker can be sent a request, or `None` while one can.
+    pub fn not_ready_reason(&self) -> Option<String> {
+        if self.any_ready() {
+            return None;
+        }
+        let reasons: Vec<String> = self
+            .workers
+            .iter()
+            .filter_map(|w| w.not_serving_reason(self.stall_after))
+            .collect();
+        Some(if reasons.is_empty() {
+            "no engine workers".to_owned()
+        } else {
+            reasons.join("; ")
         })
+    }
+
+    /// Why this process can never serve again, or `None`.
+    ///
+    /// One dead worker is enough.  Workers of one process share its CUDA
+    /// context, and a device-side assert or an illegal address in one of them
+    /// leaves that context unusable for all of them.  A server that sees this
+    /// should drain and exit, so that whatever supervises it starts a process
+    /// with a context that works.
+    pub fn fatal(&self) -> Option<String> {
+        self.workers.iter().find_map(|w| w.dead_reason())
     }
 }
 

@@ -18,12 +18,32 @@ import torch
 from oasr.decoder.wfst.graph_image import build_image, write_image
 
 
+def load_fsa_dict(path: str) -> dict:
+    """Read a k2 ``Fsa.as_dict()`` archive (``HLG.pt``) without running what it pickles.
+
+    A decoding graph is a file someone downloaded.  It was read with
+    ``weights_only=False``, which executes whatever the pickle says, and it is
+    read at serve time whenever a ``lang_dir`` has no exported image yet: the
+    one load in the package that was not weights-only.  Tensors need nothing
+    more than the restricted unpickler; a graph whose aux labels are ragged
+    also holds one ``k2.RaggedTensor``, so that one class is allowed and
+    nothing else is.
+    """
+    import k2
+
+    with torch.serialization.safe_globals([k2.RaggedTensor]):
+        loaded = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{path} does not hold a k2 Fsa dict (found {type(loaded).__name__})")
+    return loaded
+
+
 def export_hlg(
     hlg_pt: str, out_path: str, vocab_size: int | None = None, epsilon_id: int | None = None
 ) -> dict:
     import k2
 
-    hlg = k2.Fsa.from_dict(torch.load(hlg_pt, map_location="cpu", weights_only=False))
+    hlg = k2.Fsa.from_dict(load_fsa_dict(hlg_pt))
     arcs = hlg.arcs.values()  # [A, 4] int32: src, dest, label, score-bits
     row_splits = hlg.arcs.row_splits(1).numpy().astype(np.int32)
     dest = arcs[:, 1].numpy().astype(np.int32)

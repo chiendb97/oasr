@@ -683,7 +683,13 @@ class OasrServerBackend(OpenAIHttpBackend):
             await ws.send(json.dumps({"type": "session.update", "session": session}))
             while True:
                 msg = json.loads(await asyncio.wait_for(ws.recv(), 10))
-                if msg.get("type") == "transcription_session.created":
+                # The session the server describes: on connect and after each
+                # update now, after the first message under the last name before.
+                if msg.get("type") in (
+                    "session.created",
+                    "session.updated",
+                    "transcription_session.created",
+                ):
                     mode = (msg.get("session") or {}).get("mode")
                     if mode not in SERVICE_MODES:
                         raise RuntimeError(f"realtime handshake reports no service mode: {msg}")

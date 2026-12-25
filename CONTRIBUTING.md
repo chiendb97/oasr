@@ -34,6 +34,7 @@ write the code.
 ```bash
 git clone https://github.com/chiendb97/oasr.git && cd oasr
 git submodule update --init          # provides 3rdparty/cutlass
+pip install "torch>=2.12,<2.13"      # first: the _C extension is built against it
 pip install -e ".[all]"              # CUDA kernels JIT-compile on first call
 pip install -r requirements-dev.txt  # the pinned lint/test versions CI uses
 pre-commit install                   # optional: the fast half of the lint workflow

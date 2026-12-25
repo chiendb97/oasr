@@ -15,12 +15,12 @@ Usage::
     # Unary Recognize (server must run with --service-mode offline)
     python examples/recognize/grpc_client.py \\
         --addr 127.0.0.1:50051 --rpc recognize \\
-        --wav tests/fixtures/hello.wav
+        --wav audio.wav
 
     # Bidi StreamingRecognize (server must run with --service-mode streaming)
     python examples/recognize/grpc_client.py \\
         --addr 127.0.0.1:50051 --rpc streaming_recognize \\
-        --wav tests/fixtures/hello.wav --chunk-ms 640
+        --wav audio.wav --chunk-ms 640
 """
 
 from __future__ import annotations
@@ -34,15 +34,12 @@ from pathlib import Path
 
 import numpy as np
 
-
 # ---------------------------------------------------------------------------
 # Stub generation
 # ---------------------------------------------------------------------------
 
 
-DEFAULT_PROTO = (
-    Path(__file__).resolve().parents[2] / "rust" / "proto" / "oasr_speech_v1.proto"
-)
+DEFAULT_PROTO = Path(__file__).resolve().parents[2] / "rust" / "proto" / "oasr_speech_v1.proto"
 
 
 def load_stubs(proto_path: Path):
@@ -60,14 +57,16 @@ def load_stubs(proto_path: Path):
     well_known = Path(grpc_tools.__file__).parent / "_proto"
 
     out = Path(tempfile.mkdtemp(prefix="oasr-example-grpc-"))
-    rc = protoc.main([
-        "protoc",
-        f"--proto_path={proto_path.parent}",
-        f"--proto_path={well_known}",
-        f"--python_out={out}",
-        f"--grpc_python_out={out}",
-        str(proto_path),
-    ])
+    rc = protoc.main(
+        [
+            "protoc",
+            f"--proto_path={proto_path.parent}",
+            f"--proto_path={well_known}",
+            f"--python_out={out}",
+            f"--grpc_python_out={out}",
+            str(proto_path),
+        ]
+    )
     if rc != 0:
         raise SystemExit(f"protoc failed with rc={rc}")
     sys.path.insert(0, str(out))
@@ -123,8 +122,10 @@ async def run_recognize(addr: str, wav: Path, proto_path: Path) -> int:
     print(f"request_id: {resp.request_id}")
     for i, result in enumerate(resp.results):
         for j, alt in enumerate(result.alternatives):
-            print(f"results[{i}].alternatives[{j}]: "
-                  f"transcript={alt.transcript!r} confidence={alt.confidence:.3f}")
+            print(
+                f"results[{i}].alternatives[{j}]: "
+                f"transcript={alt.transcript!r} confidence={alt.confidence:.3f}"
+            )
     return 0
 
 
@@ -161,7 +162,7 @@ async def run_streaming(addr: str, wav: Path, chunk_ms: int, proto_path: Path) -
             )
             # Subsequent messages: raw f32 PCM chunks.
             for i in range(0, len(samples), chunk_samples):
-                chunk = samples[i:i + chunk_samples]
+                chunk = samples[i : i + chunk_samples]
                 if chunk.size == 0:
                     break
                 yield pb.StreamingRecognizeRequest(
@@ -172,9 +173,7 @@ async def run_streaming(addr: str, wav: Path, chunk_ms: int, proto_path: Path) -
         async for resp in responses:
             for result in resp.results:
                 tag = "FINAL  " if result.is_final else "PARTIAL"
-                transcript = (
-                    result.alternatives[0].transcript if result.alternatives else ""
-                )
+                transcript = result.alternatives[0].transcript if result.alternatives else ""
                 print(f"[{tag}] rid={resp.request_id} text={transcript!r}")
                 if result.is_final:
                     return 0
@@ -188,19 +187,27 @@ async def run_streaming(addr: str, wav: Path, chunk_ms: int, proto_path: Path) -
 
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--addr", default="127.0.0.1:50051",
-                   help="gRPC endpoint of the oasr-server (default 127.0.0.1:50051)")
-    p.add_argument("--wav", required=True, type=Path,
-                   help="Path to the audio file to transcribe")
-    p.add_argument("--rpc", default="recognize",
-                   choices=("recognize", "streaming_recognize"),
-                   help="Which RPC to call (default: recognize). "
-                        "`recognize` requires --service-mode offline; "
-                        "`streaming_recognize` requires --service-mode streaming.")
-    p.add_argument("--chunk-ms", type=int, default=640,
-                   help="Streaming chunk size in milliseconds (default 640)")
-    p.add_argument("--proto", type=Path, default=DEFAULT_PROTO,
-                   help="Path to oasr_speech_v1.proto")
+    p.add_argument(
+        "--addr",
+        default="127.0.0.1:50051",
+        help="gRPC endpoint of the oasr-server (default 127.0.0.1:50051)",
+    )
+    p.add_argument("--wav", required=True, type=Path, help="Path to the audio file to transcribe")
+    p.add_argument(
+        "--rpc",
+        default="recognize",
+        choices=("recognize", "streaming_recognize"),
+        help="Which RPC to call (default: recognize). "
+        "`recognize` requires --service-mode offline; "
+        "`streaming_recognize` requires --service-mode streaming.",
+    )
+    p.add_argument(
+        "--chunk-ms",
+        type=int,
+        default=640,
+        help="Streaming chunk size in milliseconds (default 640)",
+    )
+    p.add_argument("--proto", type=Path, default=DEFAULT_PROTO, help="Path to oasr_speech_v1.proto")
     args = p.parse_args(argv)
 
     if not args.wav.is_file():
@@ -212,9 +219,7 @@ def main(argv: list[str]) -> int:
 
     if args.rpc == "recognize":
         return asyncio.run(run_recognize(args.addr, args.wav, args.proto))
-    return asyncio.run(
-        run_streaming(args.addr, args.wav, args.chunk_ms, args.proto)
-    )
+    return asyncio.run(run_streaming(args.addr, args.wav, args.chunk_ms, args.proto))
 
 
 if __name__ == "__main__":

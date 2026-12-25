@@ -34,7 +34,7 @@ use axum::response::{IntoResponse, Json, Response, Sse};
 use bytes::Bytes;
 use oasr_asr::{AudioError, DecodeOptions, SourceEncoding};
 use oasr_engine_client::{EventStream, IntakeGuard, OfflineStreamHandle};
-use oasr_wire::{DecodingParams, Event};
+use oasr_wire::{privacy, DecodingParams, Event};
 use serde::Serialize;
 use serde_json::json;
 use tokio_stream::{Stream, StreamExt};
@@ -43,26 +43,30 @@ use tracing::{debug, field, info, info_span, warn, Instrument, Span};
 use crate::engine_call::submit_offline_and_wait;
 use crate::http_metrics::openai_offline;
 use crate::recognize::{normalize_optional_language, normalize_task};
-use crate::router::{AppState, RequestDeadline, ServiceMode};
+use crate::router::{AppState, BodyHold, RequestDeadline, ServiceMode};
 
 /// `POST /v1/audio/transcriptions`
 pub async fn handle_transcriptions(
     state: State<AppState>,
     deadline: Option<Extension<RequestDeadline>>,
+    hold: Option<Extension<BodyHold>>,
     form: Multipart,
 ) -> Response {
     let deadline = deadline.map(|Extension(d)| d);
-    handle_audio(state, form, Endpoint::Transcriptions, deadline).await
+    let hold = hold.map(|Extension(h)| h);
+    handle_audio(state, form, Endpoint::Transcriptions, deadline, hold).await
 }
 
 /// `POST /v1/audio/translations`
 pub async fn handle_translations(
     state: State<AppState>,
     deadline: Option<Extension<RequestDeadline>>,
+    hold: Option<Extension<BodyHold>>,
     form: Multipart,
 ) -> Response {
     let deadline = deadline.map(|Extension(d)| d);
-    handle_audio(state, form, Endpoint::Translations, deadline).await
+    let hold = hold.map(|Extension(h)| h);
+    handle_audio(state, form, Endpoint::Translations, deadline, hold).await
 }
 
 /// Which of the two routes is being served.  They differ only in the task they
@@ -120,6 +124,22 @@ pub(crate) fn api_error(
         })),
     )
         .into_response()
+}
+
+/// `503` with `Retry-After`: the server holds as much audio as it is allowed
+/// to, and this request would have added to it.
+pub(crate) fn busy_with_audio(message: &str) -> Response {
+    let mut response = api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "server_error",
+        None,
+        message,
+    );
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static(crate::router::AUDIO_BUSY_RETRY_AFTER_SECS),
+    );
+    response
 }
 
 fn invalid_request(param: Option<&str>, message: impl Into<String>) -> Response {
@@ -568,6 +588,7 @@ async fn handle_audio(
     form: Multipart,
     endpoint: Endpoint,
     deadline: Option<RequestDeadline>,
+    hold: Option<BodyHold>,
 ) -> Response {
     let span = info_span!("http.openai_audio", rid = field::Empty);
     async move {
@@ -658,7 +679,7 @@ async fn handle_audio(
         let file = std::mem::take(&mut form.file);
         let decoded = match s
             .decode_pool
-            .decode(
+            .decode_holding(
                 file,
                 &DecodeOptions {
                     hint: form.hint(),
@@ -667,10 +688,12 @@ async fn handle_audio(
                     target_sample_rate: Some(s.sample_rate),
                     max_samples: s.max_audio_samples,
                 },
+                hold.as_ref().and_then(BodyHold::take),
             )
             .await
         {
             Ok(d) => d,
+            Err(e @ AudioError::Busy(..)) => return busy_with_audio(&e.to_string()),
             Err(e) => {
                 let (status, kind) = match e {
                     AudioError::TooLong(..) => {
@@ -735,7 +758,8 @@ async fn handle_audio(
             duration_s,
             elapsed_ms = final_.elapsed_ms,
             format = ?form.response_format,
-            transcript = %final_.text,
+            transcript_chars = privacy::chars(&final_.text),
+            transcript = %privacy::Transcript(&final_.text),
             "openai transcription ok"
         );
 

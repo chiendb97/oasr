@@ -63,6 +63,31 @@ def forget_failed_builds() -> None:
     _FAILED_BUILDS.clear()
 
 
+def build_failure_behind(exc: BaseException) -> Optional[str]:
+    """The library whose failed build *exc* reports, or ``None`` when it reports something else.
+
+    A caller that survives most failures of a warm-up -- an out-of-memory
+    capture, a shape it will meet later anyway -- must not survive this one: a
+    module that did not build is rebuilt by nothing, and every call that needs
+    it raises again.  A first failure is raised as whatever the build raised and
+    remembered by its text; a repeat is a :class:`JitBuildError`.  The
+    exception's causes are searched too, since a layer may have wrapped it.
+    """
+    seen: set = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, JitBuildError):
+            return str(cur).splitlines()[0]
+        tail = str(cur)[-_FAILURE_TAIL:]
+        if tail:
+            for lib_path, recorded in _FAILED_BUILDS.items():
+                if recorded == tail:
+                    return lib_path
+        cur = cur.__cause__ or cur.__context__
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Device / SM detection
 # ---------------------------------------------------------------------------
@@ -528,6 +553,14 @@ class JitSpec:
                 f"{failed}"
             )
         if not is_complete_shared_object(lib_path):
+            # A cold cache compiles each module once, for seconds to minutes,
+            # and a start-up that says nothing while it does looks hung.
+            logger.info(
+                "compiling CUDA kernel module %r (first use on this machine; cached in %s)",
+                self.name,
+                lib_path.parent.parent.parent,
+            )
+            started = time.perf_counter()
             try:
                 locked_compile(str(lib_path), self._compile)
             except JitBuildLockTimeout:
@@ -535,6 +568,9 @@ class JitSpec:
             except Exception as exc:
                 _FAILED_BUILDS[str(lib_path)] = str(exc)[-_FAILURE_TAIL:]
                 raise
+            logger.info(
+                "compiled CUDA kernel module %r in %.0f s", self.name, time.perf_counter() - started
+            )
         import tvm_ffi
 
         from .errors import register as register_errors

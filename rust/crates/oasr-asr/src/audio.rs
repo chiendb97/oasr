@@ -52,6 +52,14 @@ pub enum AudioError {
     /// return -- a decoder that panicked on this input, in practice.
     #[error("the audio decoder failed on this input: {0}")]
     DecodeTask(String),
+    /// The server is already holding as much audio as it is allowed to
+    /// ([`AudioBudget`](crate::AudioBudget)).  Not this request's fault and not
+    /// permanent: the caller should retry.
+    #[error(
+        "the server is holding too much audio to take {0} more bytes now \
+         (limit {1} bytes); retry shortly"
+    )]
+    Busy(u64, u64),
 }
 
 /// Decoded audio ready to hand to the engine.

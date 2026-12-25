@@ -1281,3 +1281,55 @@ def test_a_decoder_that_fails_to_construct_frees_what_it_allocated(toy_fst, tmp_
     status, held = proc.stdout.strip().splitlines()[-2:]
     assert status.startswith("failed"), "construction did not fail, so nothing was under test"
     assert int(held) < 64 << 20, f"{int(held) >> 20} MiB still held after the failure"
+
+
+# ---------------------------------------------------------------------------
+# Reading a graph someone downloaded
+# ---------------------------------------------------------------------------
+
+
+class _RunsOnLoad:
+    """What a hostile ``HLG.pt`` holds: an object that runs a command when unpickled."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __reduce__(self):
+        import pathlib
+
+        return (pathlib.Path.touch, (pathlib.Path(self.path),))
+
+
+class TestLoadingAGraphArchive:
+    """``HLG.pt`` was the one file the package unpickled without restriction, at serve time."""
+
+    def test_an_archive_that_runs_code_is_refused(self, tmp_path):
+        pytest.importorskip("k2")
+        from oasr.decoder.wfst.graph_export import load_fsa_dict
+
+        marker, archive = tmp_path / "ran", tmp_path / "HLG.pt"
+        torch.save(
+            {"arcs": torch.zeros(1, 4, dtype=torch.int32), "x": _RunsOnLoad(marker)}, archive
+        )
+        with pytest.raises(Exception, match="(?i)weights.only|unsupported|allowlist"):
+            load_fsa_dict(str(archive))
+        assert not marker.exists(), "loading the graph ran what it pickled"
+
+    def test_a_graph_with_ragged_aux_labels_still_loads(self, tmp_path):
+        k2 = pytest.importorskip("k2")
+        from oasr.decoder.wfst.graph_export import load_fsa_dict
+
+        archive = tmp_path / "HLG.pt"
+        ragged = k2.RaggedTensor([[1, 2], [], [3]])
+        torch.save({"arcs": torch.zeros(3, 4, dtype=torch.int32), "aux_labels": ragged}, archive)
+        loaded = load_fsa_dict(str(archive))
+        assert loaded["aux_labels"] == ragged and loaded["arcs"].shape == (3, 4)
+
+    def test_something_that_is_not_a_graph_says_so(self, tmp_path):
+        pytest.importorskip("k2")
+        from oasr.decoder.wfst.graph_export import load_fsa_dict
+
+        archive = tmp_path / "HLG.pt"
+        torch.save(torch.zeros(3), archive)
+        with pytest.raises(ValueError, match="does not hold a k2 Fsa dict"):
+            load_fsa_dict(str(archive))

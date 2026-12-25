@@ -106,7 +106,7 @@ Conformer. See [`docs/models.md`](docs/models.md) for the decode-family matrix, 
 pip install "oasr-server[all]"
 
 # 2. Serve a model straight from the Hugging Face Hub
-oasr-server --ckpt-dir openai/whisper-tiny --service-mode offline
+oasr-server --ckpt-dir openai/whisper-tiny
 
 # 3. Transcribe, from another shell
 oasr transcribe meeting.mp3
@@ -133,6 +133,9 @@ Questions about GPUs, models, streaming or alternatives are answered in the [FAQ
   (`OASR_JIT_DIR` moves it).
 - To build from source, also CMake ≥ 3.18, a Rust toolchain and `protobuf-compiler`.
 
+`oasr doctor` checks these on your machine (the driver, the toolkit, the compilers, the GPU, the
+compiled extensions) and prints the fix for anything that is missing.
+
 ### Install
 
 ```bash
@@ -148,6 +151,9 @@ GitHub's own source archives leave out):
 git clone https://github.com/chiendb97/oasr.git && cd oasr
 git submodule update --init     # provides 3rdparty/cutlass
 
+# PyTorch first: a source build compiles the _C extension against it
+pip install "torch>=2.12,<2.13"
+
 # Editable install — kernels are JIT-compiled on first use
 pip install -e .
 
@@ -158,8 +164,6 @@ CUDA_ARCHITECTURES="80;86;90" pip install -e .
 pip install -e ".[all]"         # audio + hub + tokenizers + attention + serving
 pip install -e ".[audio]"       # soundfile, soxr, librosa
 pip install -e ".[kaldifeat]"   # the opt-in kaldifeat feature backend (compiles from source)
-pip install -e ".[hub]"         # Hub download + native-checkpoint I/O
-pip install -e ".[tokenizers]"  # sentencepiece + tokenizers
 pip install -e ".[attention]"   # CuTeDSL fused attention (SDPA fallback without it)
 pip install -e ".[serving]"     # client libs for the benchmark scripts
 pip install -e ".[wfst]"        # k2 — offline WFST graph export only, never at decode time
@@ -172,8 +176,8 @@ cd rust && cargo build --release
 
 ```bash
 docker pull ghcr.io/chiendb97/oasr:0.1.0
-docker run --gpus all --rm -p 8080:8080 -p 50051:50051 -v oasr-cache:/cache \
-    ghcr.io/chiendb97/oasr:0.1.0 --ckpt-dir openai/whisper-tiny --service-mode offline
+docker run --gpus all --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:50051:50051 \
+    -v oasr-cache:/cache ghcr.io/chiendb97/oasr:0.1.0 --ckpt-dir openai/whisper-tiny
 ```
 
 The image runs `oasr-server`: arguments after the image name are its flags, and with none it
@@ -185,8 +189,11 @@ prints its help. It needs an NVIDIA driver that supports CUDA 13 (R580 or newer)
   after the first fast. The image is built on the CUDA *devel* image because of that compiler.
 - **Local checkpoints**: mount them read-only and point `--ckpt-dir` at the mount,
   `-v /path/to/models:/models:ro … --ckpt-dir /models/whisper-tiny`.
-- **Health**: the image's health check polls `/readyz` on port 8080, so it assumes the default
-  `--http-bind`. The server runs as UID 1000, not root.
+- **Health**: the image's health check polls `/readyz` on port 8080, so it assumes the image's
+  `OASR_HTTP_BIND` (`0.0.0.0:8080`). The server runs as UID 1000, not root.
+- **Access**: the container listens on every interface, so whoever can reach the published port
+  can use the server. Publish it on the loopback (`-p 127.0.0.1:8080:8080`) or set a key
+  (`-e OASR_API_KEY=...`); see [serving.md § Access](docs/serving.md#access).
 
 To build it yourself: `docker build -t oasr docker/` installs the latest release from PyPI
 (`--build-arg OASR_VERSION=0.1.0` pins one). `docker/Dockerfile.dev` is the development image:
@@ -212,7 +219,7 @@ tokenizer, feature frontend, and decoding defaults travel with the checkpoint.
 from oasr.engine import ASREngine, EngineConfig
 
 # A local directory in any supported format, or a Hugging Face Hub repo id
-engine = ASREngine(EngineConfig(ckpt_dir="openai/whisper-tiny", service_mode="offline"))
+engine = ASREngine(EngineConfig(ckpt_dir="openai/whisper-tiny"))
 ```
 
 `oasr-convert <src> <dst>` materializes any supported directory as a native bundle
@@ -243,8 +250,9 @@ any sample rate is resampled to the model's.
 
 ### From Python
 
-An engine is pinned to one mode for its lifetime by `EngineConfig.service_mode` — `"streaming"` (the
-default) or `"offline"`.
+An engine runs in one mode for its lifetime, `EngineConfig.service_mode`: `"streaming"` or
+`"offline"`. The default, `"auto"`, picks streaming when the checkpoint and the decode family can
+stream and offline otherwise (Whisper, Paraformer, a speech-LLM); `engine.service_mode` says which.
 
 ### Offline transcription
 
@@ -274,7 +282,7 @@ for w in out.words:
 ```python
 from oasr.engine import ASREngine, EngineConfig
 
-engine = ASREngine(EngineConfig(ckpt_dir="/path/to/checkpoint"))  # service_mode="streaming" by default
+engine = ASREngine(EngineConfig(ckpt_dir="/path/to/checkpoint", service_mode="streaming"))
 
 # Attached-audio streaming — chunk-by-chunk decode, paged KV cache
 texts = engine.transcribe(["a.wav", "b.wav", "c.wav"])
@@ -315,9 +323,11 @@ See [`docs/quantization.md`](docs/quantization.md) for the recipes, GPU support 
 with `--gpus 0,1` (or `all`): one replica process per GPU behind the same ports.
 
 ```bash
+# --service-mode is `auto` by default: streaming when the checkpoint can stream,
+# else offline.  Name `offline` to serve uploads from a checkpoint that can do both.
 oasr-server \
     --ckpt-dir /path/to/checkpoint \
-    --service-mode offline \              # or: streaming
+    --service-mode offline \
     --http-bind 127.0.0.1:8080 \
     --grpc-bind 127.0.0.1:50051
 ```

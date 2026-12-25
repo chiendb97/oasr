@@ -29,11 +29,14 @@ pub struct Cli {
     #[arg(long, default_value = "bfloat16")]
     pub dtype: String,
     /// Service mode — the engine runs in exactly one mode per lifecycle.
-    /// "streaming" (default) accepts chunk-by-chunk requests via the gRPC
+    /// "streaming" accepts chunk-by-chunk requests via the gRPC
     /// `StreamingRecognize` RPC; "offline" accepts full-audio requests via
     /// `POST /v1/speech:recognize` and the gRPC `Recognize` RPC.  The
     /// mismatched RPC returns `FAILED_PRECONDITION` at the service layer.
-    #[arg(long, default_value = "streaming")]
+    /// "auto" (default) lets the checkpoint decide: streaming when its encoder
+    /// and the decode family can stream, offline otherwise (Whisper, Paraformer,
+    /// a speech-LLM, attention rescoring).  The mode chosen is logged at start-up.
+    #[arg(long, default_value = "auto")]
     pub service_mode: String,
     /// Optional: max batch size override.
     #[arg(long)]
@@ -131,8 +134,12 @@ pub struct Cli {
     /// wall clock rather than N sequential decodes.  Each window is at most
     /// the frontend's window long and is cut in a pause, so no window starts
     /// or ends in the middle of a word.
-    #[arg(long, default_value_t = false)]
-    pub long_form: bool,
+    ///
+    /// On by default for a model with a fixed window (Whisper, Qwen2-Audio),
+    /// where a longer file used to be refused; `--long-form false` restores
+    /// the refusal.  `--long-form` alone means `true`.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub long_form: Option<bool>,
     /// Deprecated and ignored: long-form windows are cut in pauses and share
     /// no audio.  Still accepted, so an existing command line keeps working;
     /// the engine logs a warning when it is given.
@@ -392,10 +399,25 @@ pub struct Cli {
     pub report_bound_addrs: Option<PathBuf>,
 
     // ---- Server ----
-    #[arg(long, default_value = "0.0.0.0:8080")]
+    /// Address of the HTTP listener.  The default answers this machine only:
+    /// the server has no access control unless `--api-key` is set, so
+    /// listening on every interface is a choice (`0.0.0.0:8080`), not what a
+    /// first run does.  The container image makes that choice, through
+    /// `OASR_HTTP_BIND`, because a container's loopback reaches nobody.
+    #[arg(long, env = "OASR_HTTP_BIND", default_value = "127.0.0.1:8080")]
     pub http_bind: SocketAddr,
-    #[arg(long, default_value = "0.0.0.0:50051")]
+    /// Address of the gRPC listener; as `--http-bind`.
+    #[arg(long, env = "OASR_GRPC_BIND", default_value = "127.0.0.1:50051")]
     pub grpc_bind: SocketAddr,
+    /// Require this key on every request: `Authorization: Bearer <key>` over
+    /// HTTP and the realtime WebSocket (or the `openai-insecure-api-key.<key>`
+    /// subprotocol from a browser), `authorization` metadata over gRPC.
+    /// `/healthz`, `/readyz` and the gRPC health service stay open, for
+    /// probes.  Prefer the `OASR_API_KEY` environment variable: a flag is
+    /// visible to every user of the machine.  Unset, the server answers
+    /// anyone who can reach its address.
+    #[arg(long, env = "OASR_API_KEY", hide_env_values = true)]
+    pub api_key: Option<String>,
     /// Accept-queue depth of both listeners (the `listen(2)` backlog; the
     /// kernel caps it at `net.core.somaxconn`).  tokio's and std's `bind` use
     /// 128, and a burst of new connections past that drops SYNs, which a client
@@ -431,6 +453,19 @@ pub struct Cli {
     /// limit.
     #[arg(long, default_value_t = 4 * 3600)]
     pub max_audio_seconds: u64,
+    /// Most audio the server holds at once, in MiB, across every request:
+    /// uploads being received plus decoded waveforms waiting for the engine.
+    /// 0 disables.
+    ///
+    /// The two limits above bound one request; this bounds their sum.  Without
+    /// it the defaults admit 256 requests of 256 MiB uploaded and 0.9 GiB
+    /// decoded each.  An upload reserves its `Content-Length` before its body
+    /// is read, and a request that does not fit is answered `503` with
+    /// `Retry-After` (gRPC: `RESOURCE_EXHAUSTED`) instead of being read and
+    /// then refused.  A single request larger than the budget is still served,
+    /// alone.
+    #[arg(long, default_value_t = 4096)]
+    pub max_buffered_audio_mib: u64,
     /// Most unary requests (HTTP `speech:recognize`, the OpenAI upload routes,
     /// gRPC `Recognize`) decoding and resampling their audio at once; the rest
     /// wait for a slot.  Defaults to the number of CPUs this process may use.
@@ -491,6 +526,25 @@ pub struct Cli {
     /// The engines are stopped and joined after that.
     #[arg(long, default_value_t = 10)]
     pub shutdown_grace_secs: u64,
+    /// How long one engine step may run before the engine is treated as hung,
+    /// in seconds.  A hung engine is not ready, and is sent nothing.  Keep it
+    /// longer than the slowest step you expect: the first use of a kernel
+    /// family on a cold cache compiles it inside a step, which takes minutes.
+    #[arg(long, default_value_t = 300)]
+    pub engine_stall_secs: u64,
+    /// Exit, with a failure status, once no engine has been able to serve for
+    /// this long, in seconds: every step it took failed, or one step has hung.
+    /// Whatever supervises the server then starts a fresh process.  0 keeps a
+    /// server in that state running, answering 503.  An engine whose device
+    /// has stopped running kernels (a device-side assert, a lost GPU) never
+    /// waits for this: the server drains and exits as soon as it is found.
+    #[arg(long, default_value_t = 60)]
+    pub engine_unready_exit_secs: u64,
+    /// While no request is running, run one kernel on the engine's device
+    /// this often, in seconds, so that a GPU lost between requests is found
+    /// before the next client finds it.  0 turns the check off.
+    #[arg(long, default_value_t = 10)]
+    pub health_check_interval_secs: u64,
     /// Dispatcher admission coalescing window in milliseconds.  After the
     /// first envelope arrives in a tick, wait up to this long for siblings
     /// to land before stepping.  ``0`` disables (step ASAP).  Default 3 ms
@@ -521,6 +575,12 @@ pub struct Cli {
     /// ingestion by log aggregators).  Unknown values fall back to ``text``.
     #[arg(long, default_value = "text")]
     pub log_format: String,
+    /// Write each transcript into the log line that reports its request.
+    /// Off by default: the log then carries a transcript's length and none of
+    /// its text, so reading the logs is not reading what was said.  Turn it on
+    /// to debug a deployment whose logs are as private as its audio.
+    #[arg(long, default_value_t = false)]
+    pub log_transcripts: bool,
 }
 
 impl Cli {
@@ -546,11 +606,21 @@ impl Cli {
             .then(|| (self.max_audio_seconds as usize).saturating_mul(model_sample_rate as usize))
     }
 
-    /// The shared decode pool both front-ends run unary audio decodes in.
+    /// The shared decode pool both front-ends run unary audio decodes in,
+    /// counting what it decodes against `--max-buffered-audio-mib`.
     pub fn decode_pool(&self) -> DecodePool {
-        match self.max_concurrent_decodes {
+        let pool = match self.max_concurrent_decodes {
             Some(n) => DecodePool::new(n as usize),
             None => DecodePool::per_cpu(),
+        };
+        pool.with_budget(self.audio_budget())
+    }
+
+    /// The bound on audio the front-ends hold at once.
+    pub fn audio_budget(&self) -> oasr_asr::AudioBudget {
+        match self.max_buffered_audio_mib {
+            0 => oasr_asr::AudioBudget::unlimited(),
+            mib => oasr_asr::AudioBudget::new(mib.saturating_mul(1024 * 1024)),
         }
     }
 
@@ -579,6 +649,24 @@ impl Cli {
     pub fn request_timeout(&self) -> Option<std::time::Duration> {
         (self.request_timeout_secs > 0)
             .then(|| std::time::Duration::from_secs(self.request_timeout_secs))
+    }
+
+    /// The API key, if one is set and not empty.
+    pub fn api_key(&self) -> Option<oasr_wire::auth::ApiKey> {
+        self.api_key
+            .as_deref()
+            .and_then(oasr_wire::auth::ApiKey::new)
+    }
+
+    /// Whether either listener answers addresses other than this machine's.
+    pub fn binds_beyond_loopback(&self) -> bool {
+        !(self.http_bind.ip().is_loopback() && self.grpc_bind.ip().is_loopback())
+    }
+
+    /// How long a server with no engine able to serve keeps running, if bounded.
+    pub fn engine_unready_exit(&self) -> Option<std::time::Duration> {
+        (self.engine_unready_exit_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.engine_unready_exit_secs))
     }
 
     /// Idle bound for the streaming RPCs, if enabled.
@@ -706,8 +794,8 @@ impl Cli {
             obj.entry("recycle_streaming_history")
                 .or_insert(Value::Bool(true));
         }
-        if self.long_form {
-            obj.entry("long_form").or_insert(Value::Bool(true));
+        if let Some(on) = self.long_form {
+            obj.entry("long_form").or_insert(Value::Bool(on));
         }
         if let Some(v) = self.long_form_overlap_seconds {
             if let Some(num) = serde_json::Number::from_f64(v) {
@@ -852,7 +940,13 @@ impl Cli {
         // request waits on a capture; an in-process engine keeps capturing
         // lazily, where a one-file transcription would pay for the whole plan.
         // A config that asks for the lazy mode's pre-warm keeps the lazy mode.
-        let offline = obj.get("service_mode").and_then(Value::as_str) == Some("offline");
+        // Under "auto" the mode is not known until the engine has loaded the
+        // checkpoint, so ask for the start-up capture there too: an engine that
+        // resolves to streaming builds no offline executor and never reads it.
+        let offline = matches!(
+            obj.get("service_mode").and_then(Value::as_str),
+            Some("offline" | "auto")
+        );
         let lazy_prewarm = obj
             .get("offline_graph_prewarm_batches")
             .is_some_and(|v| !v.is_null());

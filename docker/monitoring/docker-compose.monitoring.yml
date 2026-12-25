@@ -3,7 +3,7 @@
 # Attaches monitoring to an existing server; it does not start one.
 #
 #   cd deploy && docker compose -f docker-compose.monitoring.yml up -d
-#   open http://localhost:3000   (anonymous admin — see the warning below)
+#   open http://localhost:3000   (anonymous admin, on the loopback only)
 #
 # Image versions are pinned, not `latest`: the dashboard is `schemaVersion: 39`,
 # and Grafana's dashboard schema drifts across majors.
@@ -61,7 +61,7 @@ services:
       # Local-only convenience. This is why both ports are bound to 127.0.0.1
       # rather than 0.0.0.0 — anonymous admin on a reachable port is a way to
       # hand someone your dashboards. Remove these three lines and set
-      # GF_SECURITY_ADMIN_PASSWORD before exposing this anywhere.
+      # GF_SECURITY_ADMIN_PASSWORD before setting GRAFANA_BIND to anything else.
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
       GF_AUTH_BASIC_ENABLED: "false"
@@ -71,9 +71,10 @@ services:
       - ./grafana/oasr-overview.json:/var/lib/grafana/dashboards/oasr-overview.json:ro
       - grafana-data:/var/lib/grafana
     ports:
-      # GRAFANA_PORT changes only the published host port. The public default bind
-      # is safe only after disabling anonymous admin or setting a password.
-      - "${GRAFANA_BIND:-0.0.0.0}:${GRAFANA_PORT:-3000}:3000"
+      # GRAFANA_PORT changes only the published host port. Loopback by default,
+      # as Prometheus is: the environment above makes every visitor an admin,
+      # and it used to be published on every interface.
+      - "${GRAFANA_BIND:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
 
 volumes:
   prometheus-data:

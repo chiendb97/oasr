@@ -330,7 +330,7 @@ prepare_offline                    prepare_streaming
 | `dtype` | `torch.bfloat16` | Model + cache precision. |
 | `quantization` | `None` | Online quantization of the model's GEMM layers: a scheme name (`"int8_w8a8"`) or `{"scheme": ..., "ignore": "glob,...", "module_types": "linear,pointwise_conv", "kv_cache": ...}` (`QuantizationConfig`; `module_types` picks the layer kinds, and a convolution kind needs `oasr quantize`). `None` follows the checkpoint — one written by `oasr quantize` is served quantized with no flag; naming one of its schemes is a no-op, and another scheme, `ignore` or `module_types` raises (they select layers for *online* quantization, so they also need a `scheme`). `kv_cache="fp8_e4m3"` stores an AR decoder's KV cache in fp8 with per-(token, head) scales, independently of `scheme` ([cache_manager.md §10.6](cache_manager.md#106-fp8-kv-for-the-ar-decoders)). See [quantization.md](quantization.md). |
 | `audio_scale` | `32768.0` | Multiplied into the float waveform. **Per framework** — adopted from `FeatureSpec.audio_scale` unless set explicitly. See [features.md](features.md). |
-| `service_mode` | `"streaming"` | Pins the engine to `"streaming"` or `"offline"` for its whole lifecycle; mismatched requests are rejected at admission. `"offline"` builds no streaming backend and no paged pool. |
+| `service_mode` | `"auto"` | Pins the engine to `"streaming"` or `"offline"` for its whole lifecycle; mismatched requests are rejected at admission. `"offline"` builds no streaming backend and no paged pool. `"auto"` chooses when the checkpoint is loaded: `"streaming"` when its encoder and the decode family can stream, `"offline"` otherwise (Whisper, Paraformer, a speech-LLM, attention rescoring). `engine.config.service_mode` reads back the mode it chose. |
 | `use_cuda_graphs` | `True` | Capture the steady-state streaming encoder forward (`GraphedEncoderForward`, one graph per shape key). Also the master gate for the offline capture below. |
 | `streaming_graph_cache_growth` | `1.5` | Growth ratio of the streaming `cache_t1` graph-key ladder above 512 frames. `1.0` restores the legacy flat 64-frame rounding, which makes that axis **unbounded** under `num_left_chunks=-1`. See [§9.7](#9-performance-considerations). |
 | `streaming_graph_batch_ladder` | `None` | Batch widths streaming encoder graphs are captured and pre-warmed at. `None` = powers of two up to `max_batch_size` with the padding lane on, **every** width `1..max_batch_size` with it off. |
@@ -351,7 +351,7 @@ prepare_offline                    prepare_streaming
 | `cuda_expandable_segments` | `True` | Set the caching allocator to expandable segments before the weights load, unless `PYTORCH_CUDA_ALLOC_CONF` already says. Measured peak reserved vs allocated fell from 30.4 to 20.5 GiB on Zipformer under mixed traffic, and capture refusals from 535 to 3. |
 | `torch_num_threads` | `None` | Intra-op CPU threads. `None` caps torch's default (one per core) at 8 unless `OMP_NUM_THREADS` is set: host-bound engines ran ~14× slower under host load with 64. |
 | `precompile_attention` | `True` | Compile, at construction, every CuTeDSL attention variant the tuning table can route the model's attention signatures to (and warm one decode for an incremental family), within `precompile_attention_budget_s` (120 s). A variant compiles in ~1.3 s on first use, which otherwise lands on a live request: Whisper-tiny's first request took 2.58 s instead of 17 ms. |
-| `long_form` | `False` | Fan a request longer than a fixed-window frontend's window out into consecutive windows, decode them through the normal batched path **in parallel**, and stitch one output. The caller sees one request id, so HTTP/gRPC need no change. Each window is at most the frontend's window long and is **cut in a pause**: the longest one the `energy` detector hears in the second half of the window (it has no weights, so nothing else needs configuring), or its quietest frame when it hears none. A pause longer than twice the `segment` preset's `speech_pad_ms` keeps that padding on each side and its middle is left out; nothing else is dropped, unlike `vad.mode="segment"`, which also leaves out what it reads as non-speech and supersedes this splitter when both are set. Cutting every 30 s wherever that fell started and ended windows in the middle of words, and Whisper answers such a window with a word or two: on 150 s recordings, Whisper large-v3 scored 9.4 % WER that way, against 1.8 % cut in pauses. `long_form_overlap_seconds` is deprecated and ignored, because the windows share no audio. |
+| `long_form` | `None` (on for a fixed-window frontend) | Fan a request longer than a fixed-window frontend's window out into consecutive windows, decode them through the normal batched path **in parallel**, and stitch one output. The caller sees one request id, so HTTP/gRPC need no change. Each window is at most the frontend's window long and is **cut in a pause**: the longest one the `energy` detector hears in the second half of the window (it has no weights, so nothing else needs configuring), or its quietest frame when it hears none. A pause longer than twice the `segment` preset's `speech_pad_ms` keeps that padding on each side and its middle is left out; nothing else is dropped, unlike `vad.mode="segment"`, which also leaves out what it reads as non-speech and supersedes this splitter when both are set. Cutting every 30 s wherever that fell started and ended windows in the middle of words, and Whisper answers such a window with a word or two: on 150 s recordings, Whisper large-v3 scored 9.4 % WER that way, against 1.8 % cut in pauses. `long_form_overlap_seconds` is deprecated and ignored, because the windows share no audio. `None`, the default, turns this on for an offline engine whose frontend has a fixed window (Whisper, Qwen2-Audio), so a file longer than the window is transcribed rather than refused; `False` refuses it at admission. |
 | `recycle_streaming_history` | `False` | At the streaming cache ceiling, recycle the oldest KV block instead of finalising the request with `finish_reason="length"`. |
 | `overlap_admit` | `False` | Offline only (`oasr-server --overlap-admit`): run each request's admission prep (waveform canonicalisation, frame-count stamp) on a daemon thread, so it overlaps `step()`. The caller gets its id back before the prep runs, so a prep failure comes back as an output with `error_stage="offline_prep"`, and `abort_request` also withdraws requests still being prepared. GIL-bound: it helps only with a deep admission backlog, and can cost a little at low concurrency. |
 | `offline_decode_overlap` | `True` | Collect a micro-batch's queued decode read-back on the next tick, behind that tick's forward ([§9.4b](#9-performance-considerations)). Needs `offline_collate_prefetch`; families without `decode_offline_async` are unaffected. |
@@ -706,6 +706,46 @@ has the request id, so the failure is answered as an output. `vad` is the same
 for offline `vad.mode="segment"`, whose detector runs batched, off the
 admitting thread unless the engine is idle ([vad.md](vad.md)); a request it
 holds counts as waiting and can be aborted.
+
+#### A device that has died
+
+Isolation assumes the next request can succeed. After a sticky CUDA error -- a
+device-side assert, an illegal address, a lost GPU -- none can: the context is
+unusable for the life of the process, and isolating each failure would answer
+every later request with an error from an engine that keeps ticking.
+
+So the engine asks the device (`oasr/engine/health.py`). After any step that
+failed a request, and as the first statement of each handler in the table
+above, it runs one kernel on a tensor it owns and waits for it. A live device
+answers in tens of microseconds and the handler carries on. A dead one makes
+`step()` raise `EngineDeadError`, and from then on every entry point refuses:
+`step`, the admissions, `feed_chunk`. `ASREngine.dead_reason` says why, and
+`ASREngine.health_check()` runs the same probe on demand (the serving
+dispatcher calls it while idle). The error's text only names what happened;
+whether the engine is dead is the probe's answer. Out of memory is not death:
+the probe allocates nothing, so a full device still answers.
+
+Two engines in one process share the device's context, so the death one finds
+stops both.
+
+The check comes *first* in each handler for a reason that is PyTorch's:
+freeing a page-locked host tensor on a dead context throws inside a destructor
+and ends the process (`std::terminate`). The engine frees such tensors
+constantly -- a request's audio, a collate's lengths. Raising before the
+clean-up, and keeping the failing exception and its frames alive, is what lets
+the server answer the requests in flight before it exits. `abort_request` and
+`shutdown` release nothing on a dead device, and `new_audio_buffer` offers no
+page-locked memory. A program that embeds the engine should leave with
+`os._exit` after `EngineDeadError`, for the same reason. None of this is a
+guarantee: a buffer released on the ordinary path between the fault and the
+first call that reports it still ends the process the hard way. That is an
+exit with a failure status too.
+
+`ASREngine.last_step_failed_everything` is the softer signal: the step
+finished at least one request and failed all of them for an engine reason (not
+`*_oom`, and not `offline_prep` or `vad`, which are the request's). One such
+step proves nothing. The serving dispatcher counts a run of them
+([serving.md § When the engine fails](serving.md#when-the-engine-fails)).
 
 ## 9. Performance Considerations
 

@@ -295,6 +295,14 @@ image = (
         "tokenizers",
         "transformers",
         "soundfile",
+        # The client's libraries and gRPC: tests/engine/test_server_e2e.py starts
+        # a real oasr-server and talks to it over HTTP, the WebSocket and gRPC,
+        # and tests/engine/test_client.py's WebSocket half needs them too.
+        # Without them those tests are importorskips nobody counts.
+        "httpx>=0.27.0",
+        "websockets>=12.0",
+        "grpcio",
+        "grpcio-tools",
         # CuteDSL FMHA; without it oasr.jit.attention falls back to SDPA and the
         # cute-backend tests stop covering the kernel that ships.  Pinned, and
         # kept in step with the 3rdparty/cutlass submodule tag: the two halves
@@ -751,7 +759,7 @@ def main(
     run_on_compile_failure: bool = False,
     compile_only: bool = False,
     timeout_s: int = GPU_TIMEOUT_S,
-    max_usd: float = 10.0,
+    max_usd: float = 20.0,
     dry_run: bool = False,
 ):
     """Run the families on one or more accelerators: compile on CPU, then test on GPU.

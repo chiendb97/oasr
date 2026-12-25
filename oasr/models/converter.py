@@ -35,6 +35,10 @@ class BaseCheckpointConverter:
     expected_unused_prefixes: ClassVar[Tuple[str, ...]] = ()
     #: Key prefix → the capability lost when those weights are dropped.
     capability_drop_hints: ClassVar[Mapping[str, str]] = {}
+    #: Key prefix → why the model computes something else without those weights.
+    #: A capability can be lost and the rest still be right; these cannot, so a
+    #: checkpoint tensor dropped under one fails the load instead of being logged.
+    required_prefixes: ClassVar[Mapping[str, str]] = {}
 
     # ------------------------------------------------------------------
     # Required hooks

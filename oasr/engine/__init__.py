@@ -8,12 +8,14 @@ boundary.
 
 from .config import EngineConfig, TuningConfig
 from .engine import ASREngine
+from .health import EngineDeadError
 from .request import DecodingOptions, Request, RequestOutput, RequestState
 
 __all__ = [
     "EngineConfig",
     "TuningConfig",
     "ASREngine",
+    "EngineDeadError",
     "DecodingOptions",
     "Request",
     "RequestOutput",

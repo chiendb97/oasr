@@ -25,6 +25,7 @@
 //! track demuxes and then fails with [`AudioError::UnsupportedCodec`].
 
 pub mod audio;
+pub mod budget;
 pub mod codec;
 pub mod encoding;
 pub mod pool;
@@ -34,6 +35,7 @@ pub use audio::{
     decode_audio, decode_raw_pcm, decode_wav, AudioError, DecodeOptions, DecodedAudio, PcmEncoding,
     PcmStream, SourceEncoding,
 };
+pub use budget::{AudioBudget, AudioReservation};
 pub use codec::{container_from_hint, sniff, Container};
 pub use encoding::{parse_encoding, EncodingError};
 pub use pool::DecodePool;

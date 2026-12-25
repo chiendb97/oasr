@@ -18,9 +18,10 @@ empty: [`docs/serving.md`](../../docs/serving.md) § Metrics.
 The compose file starts both and provisions the datasource and the dashboard.
 
 ```bash
-# 1. Start OASR (any mode). The default bind is 0.0.0.0:8080, which is what
-#    lets a container reach it.
-oasr-server --ckpt-dir /path/to/ckpt --service-mode offline
+# 1. Start OASR (any mode), listening where a container can reach it: the
+#    default bind is the loopback, which Prometheus' container is not on.
+#    With a key, because that address is then open to the network too.
+OASR_API_KEY=change-me oasr-server --ckpt-dir /path/to/ckpt --http-bind 0.0.0.0:8080
 
 # 2. Start the monitoring stack.
 cd docker/monitoring
@@ -34,7 +35,7 @@ xdg-open http://localhost:3000
 
 | Variable | Default | Publishes |
 |---|---|---|
-| `GRAFANA_PORT` / `GRAFANA_BIND` | `3000` / `0.0.0.0` | Grafana's UI |
+| `GRAFANA_PORT` / `GRAFANA_BIND` | `3000` / `127.0.0.1` | Grafana's UI |
 | `PROMETHEUS_PORT` / `PROMETHEUS_BIND` | `9090` / `127.0.0.1` | Prometheus' UI and query API |
 
 ```bash
@@ -82,18 +83,28 @@ config.
 
 ### Before exposing it anywhere
 
-**Grafana ships bound to `0.0.0.0` with anonymous admin**, so out of the box
-anyone who can route to this host gets Grafana's admin UI. That combination is
-fine on a workstation behind a firewall and nowhere else. Pick one before the
-box is reachable: drop the three `GF_AUTH_ANONYMOUS_*`/`GF_AUTH_BASIC_*` lines
-and set `GF_SECURITY_ADMIN_PASSWORD`, or keep it closed with
-`GRAFANA_BIND=127.0.0.1` and reach it over an SSH tunnel
-(`ssh -L 3000:localhost:3000 host`).
+**Grafana runs with anonymous admin**, so it is published on the loopback only
+(`GRAFANA_BIND=127.0.0.1`): reach it from another machine over an SSH tunnel
+(`ssh -L 3000:localhost:3000 host`). Before setting `GRAFANA_BIND` to anything
+else, drop the three `GF_AUTH_ANONYMOUS_*`/`GF_AUTH_BASIC_*` lines and set
+`GF_SECURITY_ADMIN_PASSWORD`; otherwise anyone who can route to the host gets
+Grafana's admin UI.
 
-Prometheus is on the loopback by default and needs no such decision.
-`/metrics` on `oasr-server` is itself unauthenticated — OASR has no auth on any
-route yet — so on its default `0.0.0.0` bind, anyone who can reach the server can
-read its metrics.
+Prometheus is on the loopback by default as well.
+
+`/metrics` on `oasr-server` asks for the server's API key when one is set
+(`OASR_API_KEY`), like every route but the two probes. Give Prometheus the same
+key in its scrape job:
+
+```yaml
+scrape_configs:
+  - job_name: oasr
+    authorization:
+      credentials_file: /etc/prometheus/oasr-api-key   # a file holding the key
+```
+
+Without a key the server answers `/metrics` to anyone who can reach its
+address, which is why its own default bind is the loopback.
 
 ## Path B — you already run Prometheus and Grafana
 

@@ -161,6 +161,11 @@ PyPI with a short-lived OIDC token, and no API token is stored anywhere.
    - `pypi`: *Required reviewers* (the maintainers), and *Deployment branches and
      tags* restricted to the tag pattern `v*`. This is the approval gate: the
      `pypi` job waits for it, and the image's version tags follow it.
+
+   Create both before the first tag. GitHub creates an environment that a job
+   names but that does not exist, with no protection, so the first release
+   would have published unreviewed. A tag build therefore starts by checking
+   that both exist and that `pypi` has a required reviewer, and stops if not.
 4. **GHCR** — nothing before the first push: the workflow authenticates with its
    own `GITHUB_TOKEN`. The first push creates the package `oasr` as **private**;
    make it public once, under the package's *Package settings → Change visibility*.
@@ -185,6 +190,9 @@ PyPI with a short-lived OIDC token, and no API token is stored anywhere.
    from it and checks that TestPyPI serves byte-identical files, then waits on
    the `pypi` environment. Approve it to publish to PyPI; the image's `X.Y.Z`,
    `X.Y` and `latest` tags follow, and the GitHub Release is published last.
+   A pre-release version (`X.Y.ZaN`, `bN`, `rcN`, `.devN`) gets its own image
+   tag only and is published as a GitHub pre-release: `latest` and `X.Y` stay
+   on the last final release.
 
 PyPI never accepts a filename twice, even after a deletion, so a broken release
 is fixed forward with a new version, and the bad one is *yanked*, not deleted.

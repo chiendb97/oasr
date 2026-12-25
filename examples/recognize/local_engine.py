@@ -14,14 +14,14 @@ to call you, or when you want many clients sharing one GPU.
 
 Dependencies::
 
-    pip install -e ".[audio]"       # soundfile, for reading the audio files
+    pip install -e ".[audio]"       # soundfile reads the files, soxr resamples them
 
-Usage::
+Usage (soundfile reads WAV, FLAC, OGG and MP3; send M4A through the server)::
 
     python examples/recognize/local_engine.py --ckpt-dir /path/to/ckpt audio.mp3
     python examples/recognize/local_engine.py --ckpt-dir /path/to/ckpt --words audio.mp3
     python examples/recognize/local_engine.py --ckpt-dir /path/to/whisper \\
-        --task translate --language fr entretien.m4a
+        --task translate --language fr entretien.flac
 
 Equivalent one-liner once installed: ``oasr transcribe --ckpt-dir DIR audio.mp3``.
 """
@@ -49,12 +49,14 @@ def load_audio(path: Path, sample_rate: int):
     import torch
 
     data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-    wav = torch.from_numpy(np.ascontiguousarray(data.mean(axis=1)))
+    mono = np.ascontiguousarray(data.mean(axis=1), dtype=np.float32)
     if sr != sample_rate:
-        import torchaudio
+        # soxr is in the `audio` extra; torchaudio, which this used to call, is
+        # not, and its last release does not load beside torch 2.12.
+        import soxr
 
-        wav = torchaudio.functional.resample(wav, sr, sample_rate)
-    return wav
+        mono = soxr.resample(mono, sr, sample_rate, quality="HQ")
+    return torch.from_numpy(mono)
 
 
 def main(argv: List[str]) -> int:

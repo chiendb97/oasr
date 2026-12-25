@@ -13,7 +13,7 @@ use oasr_asr::{
 };
 use oasr_engine_client::EnginePool;
 use oasr_wire::{
-    normalize_language, score_posteriors, DecodingParams, ErrorCode, Event, WordTiming,
+    normalize_language, privacy, score_posteriors, DecodingParams, ErrorCode, Event, WordTiming,
 };
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
@@ -334,9 +334,10 @@ fn streaming_pcm_encoding(enc: i32) -> Result<oasr_asr::PcmEncoding, Status> {
 /// RPC's status.
 ///
 /// The engine answers a request it failed with a terminal output rather than
-/// an error event (`docs/engine.md` § Failure isolation).  On a stream that is
-/// in-band, and the final result carries the reason.  A unary caller checks the
-/// status, and an `OK` with an empty transcript reads as a silent recording.
+/// an error event (`docs/engine.md` § Failure isolation).  Every RPC turns
+/// that into a status: an `OK` with an empty transcript reads as a silent
+/// recording, on a stream as much as on a unary call -- and after a device
+/// fault it is what every stream returned.
 fn failed_final(request_id: &str, finish_reason: Option<&str>) -> Option<Status> {
     (finish_reason == Some("error")).then(|| {
         Status::internal(format!(
@@ -748,6 +749,12 @@ impl SpeechService {
                             finish_reason,
                             ..
                         } => {
+                            if let Some(st) = failed_final(&rid, finish_reason.as_deref()) {
+                                warn!(elapsed_ms = start.elapsed().as_millis() as u64, "stream failed in the engine");
+                                let _ = out_tx.send(Err(st)).await;
+                                handle.finish();
+                                break;
+                            }
                             let transcript = text.clone();
                             let _ = out_tx
                                 .send(Ok(final_response(
@@ -767,7 +774,8 @@ impl SpeechService {
                                 n_partials,
                                 n_samples,
                                 elapsed_ms = start.elapsed().as_millis() as u64,
-                                transcript = %transcript,
+                                transcript_chars = privacy::chars(&transcript),
+                                transcript = %privacy::Transcript(&transcript),
                                 "stream final"
                             );
                             break;
@@ -873,6 +881,8 @@ impl pb::speech_server::Speech for SpeechService {
                     log_reject(match e {
                         // The decoder crashed: ours to fix, whatever the input was.
                         AudioError::DecodeTask(_) => Status::internal(message),
+                        // Holding as much audio as the server may: retriable.
+                        AudioError::Busy(..) => Status::resource_exhausted(message),
                         _ => Status::invalid_argument(message),
                     })
                 })?;
@@ -929,7 +939,8 @@ impl pb::speech_server::Speech for SpeechService {
                         n_samples,
                         n_tokens,
                         elapsed_ms,
-                        transcript = %text,
+                        transcript_chars = privacy::chars(&text),
+                        transcript = %privacy::Transcript(&text),
                         "recognize ok"
                     );
                     Ok(Response::new(pb::RecognizeResponse {
@@ -1158,6 +1169,15 @@ impl pb::speech_server::Speech for SpeechService {
                                 text, tokens, scores, nbest_texts, end_time_s, words,
                                 finish_reason, speech_events, endpoint_reason, ..
                             }) => {
+                                if let Some(st) = failed_final(&rid, finish_reason.as_deref()) {
+                                    warn!(
+                                        elapsed_ms = start.elapsed().as_millis() as u64,
+                                        "stream failed in the engine"
+                                    );
+                                    let _ = out_tx.send(Err(st)).await;
+                                    handle.finish();
+                                    break;
+                                }
                                 let transcript = text.clone();
                                 let ended_at = end_time_s.unwrap_or(0.0);
                                 if want_events {
@@ -1188,7 +1208,8 @@ impl pb::speech_server::Speech for SpeechService {
                                 info!(
                                     n_partials,
                                     elapsed_ms = start.elapsed().as_millis() as u64,
-                                    transcript = %transcript,
+                                    transcript_chars = privacy::chars(&transcript),
+                                    transcript = %privacy::Transcript(&transcript),
                                     "stream final"
                                 );
                                 break;

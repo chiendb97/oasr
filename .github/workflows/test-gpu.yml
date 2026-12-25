@@ -1,6 +1,9 @@
 name: test-gpu
 
-# Nightly self-hosted suite with strict checkpoint coverage.
+# Self-hosted suite with strict checkpoint coverage.  Manual only: it used to
+# run nightly, and with no runner registered every run sat queued for a day and
+# was cancelled, which teaches people to ignore CI.  Put the schedule back
+# (`cron: "30 2 * * *"`) when a runner is online again.
 # The runner needs the CUDA toolchain, a Rust toolchain with protoc on PATH,
 # torch, and the assets declared in tests/assets.py; every job builds the
 # extensions itself (see "Build the extensions"). Missing assets must be
@@ -8,9 +11,6 @@ name: test-gpu
 # SECURITY: never add a pull_request trigger; fork code must not reach this host.
 
 on:
-  schedule:
-    # 02:30 UTC nightly.
-    - cron: "30 2 * * *"
   workflow_dispatch:
     inputs:
       pytest_args:

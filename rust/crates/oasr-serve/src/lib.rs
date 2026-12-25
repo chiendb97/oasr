@@ -35,7 +35,6 @@ use oasr_server_grpc::pb::speech_server::SpeechServer;
 use oasr_server_grpc::{ServiceMode as GrpcServiceMode, SpeechService, SPEECH_SERVICE_NAME};
 use oasr_server_http::{
     build_router, RouterLimits, ServerState, ServiceMode as HttpServiceMode, SessionTracker,
-    READY_STALE_AFTER,
 };
 use tokio::signal;
 use tokio::sync::Semaphore;
@@ -45,6 +44,13 @@ use tracing_subscriber::EnvFilter;
 
 /// How often the health watcher re-evaluates engine readiness.
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often the server looks for an engine that can no longer serve.
+const FAILURE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The process's exit status when its engine failed and a dispatcher thread
+/// could not be stopped: the same status an error return gives.
+const EXIT_ENGINE_FAILED: i32 = 1;
 
 /// After the drain deadline, how long a cut realtime session gets to tell its
 /// client why, and how long the listeners get to send the `SHUTDOWN` errors the
@@ -100,6 +106,7 @@ impl SelfCommand {
 /// synchronous entry point (`fn main` or an extension-module function).
 pub fn run(cli: Cli, argv: Vec<OsString>, relaunch: SelfCommand) -> Result<()> {
     init_tracing(&cli.log_level, &cli.log_format);
+    oasr_wire::privacy::set_log_transcripts(cli.log_transcripts);
     warn_if_debug_build();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -180,10 +187,12 @@ async fn serve(cli: Cli) -> Result<()> {
 
     // Validate the flag early (a typo should fail before we load a model), but
     // the *authoritative* mode comes from the engine once it is built — see below.
-    let _: GrpcServiceMode = cli
-        .service_mode
-        .parse()
-        .map_err(|e: String| anyhow::anyhow!("invalid --service-mode: {e}"))?;
+    if cli.service_mode != "auto" {
+        let _: GrpcServiceMode = cli
+            .service_mode
+            .parse()
+            .map_err(|e: String| anyhow::anyhow!("invalid --service-mode: {e} or 'auto'"))?;
+    }
 
     info!(
         label = %cli.engine_label,
@@ -193,6 +202,31 @@ async fn serve(cli: Cli) -> Result<()> {
         grpc_bind = %cli.grpc_bind,
         "starting oasr-server"
     );
+
+    let api_key = cli.api_key();
+    warn_if_open_to_the_network(&cli);
+
+    // ---- Bind first ----
+    //
+    // Before the engine, which takes from seconds to minutes to load: a port
+    // already in use used to be reported only after that wait, and until the
+    // listeners existed no probe could tell a loading server from a dead one.
+    let http_bind = cli.http_bind;
+    let http_listener = bind_listener(http_bind, cli.listen_backlog)
+        .with_context(|| format!("bind http {http_bind}"))?;
+    // Bound here rather than in the gRPC task, so that a port in use fails the
+    // start as the HTTP one does (it used to leave an HTTP-only server running
+    // behind an error line), and so both addresses are known below.  gRPC
+    // connections made while the engine loads wait in the listen backlog.
+    let grpc_bind = cli.grpc_bind;
+    let grpc_listener = bind_listener(grpc_bind, cli.listen_backlog)
+        .with_context(|| format!("bind grpc {grpc_bind}"))?;
+    let http_addr = http_listener.local_addr().context("http local address")?;
+    let grpc_addr = grpc_listener.local_addr().context("grpc local address")?;
+    // The probes answer while the engine loads: alive, and not ready.
+    let (http_listener, loading) =
+        LoadingResponder::start(http_listener).context("start the loading responder")?;
+    info!("HTTP listening on http://{http_addr} (probes only until the engine has loaded)");
 
     // ---- Build the in-process engine ----
     let engine_cfg_json = cli
@@ -238,7 +272,9 @@ async fn serve(cli: Cli) -> Result<()> {
     // frontends must follow the engine's authoritative value.
     let effective_mode = match model.service_mode.as_deref() {
         Some(m) => {
-            if m != cli.service_mode {
+            if cli.service_mode == "auto" {
+                info!(label = %cli.engine_label, service_mode = %m, "--service-mode auto resolved");
+            } else if m != cli.service_mode {
                 warn!(
                     label = %cli.engine_label,
                     flag = %cli.service_mode,
@@ -279,6 +315,7 @@ async fn serve(cli: Cli) -> Result<()> {
         admit_gap: Duration::from_micros(cli.admit_gap_us),
         admit_threshold: cli.admit_threshold,
         trace_dispatch: cli.trace_dispatch,
+        health_check_interval: Duration::from_secs(cli.health_check_interval_secs),
         ..DispatcherConfig::default()
     };
     // The command channel buffers whole audio payloads, so its depth has to
@@ -341,14 +378,17 @@ async fn serve(cli: Cli) -> Result<()> {
         }
     }
 
-    let pool = Arc::new(EnginePool::new(workers));
+    let pool = Arc::new(
+        EnginePool::new(workers).with_stall_after(Duration::from_secs(cli.engine_stall_secs)),
+    );
 
-    // The id the OpenAI surface reports and echoes.  The checkpoint path is the
-    // only stable name a single-model process has; `--served-model-name` is how
-    // an operator gives it the one their clients already send.
+    // The id the OpenAI surface reports and echoes: the checkpoint's public
+    // name, never its path on this host.  `--served-model-name` is how an
+    // operator gives it the one their clients already send.
     let model_id = model
         .ckpt_dir
-        .clone()
+        .as_deref()
+        .map(public_model_name)
         .unwrap_or_else(|| cli.engine_label.clone());
     let max_audio_samples = cli.max_audio_samples(engine_sample_rate);
     // One in-flight budget for the process, drawn on by both listeners.
@@ -380,20 +420,13 @@ async fn serve(cli: Cli) -> Result<()> {
             sessions: sessions.clone(),
             stream_idle_timeout: cli.stream_idle_timeout(),
             cors_allow_origins: cli.cors_allow_origin.clone(),
+            api_key: api_key.clone(),
         },
     );
-    let http_bind = cli.http_bind;
-    let http_listener = bind_listener(http_bind, cli.listen_backlog)
-        .with_context(|| format!("bind http {http_bind}"))?;
-    // Bound here rather than in the gRPC task, so that a port in use fails the
-    // start as the HTTP one does (it used to leave an HTTP-only server running
-    // behind an error line), and so both addresses are known below.
-    let grpc_bind = cli.grpc_bind;
-    let grpc_listener = bind_listener(grpc_bind, cli.listen_backlog)
-        .with_context(|| format!("bind grpc {grpc_bind}"))?;
-    let http_addr = http_listener.local_addr().context("http local address")?;
-    let grpc_addr = grpc_listener.local_addr().context("grpc local address")?;
-    info!("HTTP listening on http://{http_addr}");
+    // The engine is loaded: hand the port from the loading responder to the
+    // real routes.  Both hold the same socket, so it never closes in between.
+    loading.stop().await;
+    info!("HTTP serving on http://{http_addr}");
     if let Some(path) = &cli.report_bound_addrs {
         // A replica binds port 0; the launcher learns the ports from this file.
         write_bound_addrs(path, http_addr, grpc_addr)
@@ -441,7 +474,7 @@ async fn serve(cli: Cli) -> Result<()> {
         loop {
             // Same signal `/readyz` reads, on the same staleness bound, so the
             // two probes cannot disagree about this process.
-            let ready = health_pool.any_ready(READY_STALE_AFTER);
+            let ready = health_pool.any_ready();
             if serving != Some(ready) {
                 let status = if ready {
                     ServingStatus::Serving
@@ -488,6 +521,14 @@ async fn serve(cli: Cli) -> Result<()> {
         let speech = SpeechServer::new(svc)
             .max_decoding_message_size(grpc_max_message)
             .max_encoding_message_size(grpc_max_message);
+        // The key is asked for on the Speech service only: the health service
+        // answers the probes that decide whether this process is restarted.
+        // `tonic::Status` is the error type an interceptor has to return.
+        #[allow(clippy::result_large_err)]
+        let speech = tonic::service::interceptor::InterceptedService::new(
+            speech,
+            move |request: tonic::Request<()>| require_api_key(&api_key, request),
+        );
         // The in-flight budget is applied in the Speech handlers, from the
         // semaphore the HTTP listener shares, not as tonic's
         // `concurrency_limit_per_connection`: that gives each connection its own
@@ -516,13 +557,26 @@ async fn serve(cli: Cli) -> Result<()> {
         debug!("gRPC listener drained");
     });
 
-    // ---- Wait for shutdown ----
-    wait_for_signal().await;
+    // ---- Wait for shutdown: a signal, or an engine that can no longer serve ----
+    //
+    // It used to be the signal alone.  A server whose engine was gone stayed
+    // up, answering every request with an error, until someone noticed.
+    let failure = tokio::select! {
+        _ = wait_for_signal() => None,
+        reason = engine_failure(Arc::clone(&pool), cli.engine_unready_exit()) => Some(reason),
+    };
     let grace = Duration::from_secs(cli.shutdown_grace_secs);
-    info!(
-        grace_secs = cli.shutdown_grace_secs,
-        "shutdown signal received; draining"
-    );
+    match &failure {
+        None => info!(
+            grace_secs = cli.shutdown_grace_secs,
+            "shutdown signal received; draining"
+        ),
+        Some(reason) => error!(
+            grace_secs = cli.shutdown_grace_secs,
+            "the engine can no longer serve; draining and exiting with a failure status \
+             so a supervisor can start a fresh process: {reason}"
+        ),
+    }
 
     // Tell every listener to stop accepting.  Both then finish their in-flight
     // requests; the health watcher flips to NOT_SERVING on the same signal, so
@@ -557,12 +611,23 @@ async fn serve(cli: Cli) -> Result<()> {
         let _ = tokio::time::timeout(CUT_GRACE, sessions.wait()).await;
     }
 
+    if let (Some(reason), true) = (&failure, pool.fatal().is_some()) {
+        // A device that has died cannot be torn down.  Stopping the engines
+        // releases their page-locked buffers, and so does the interpreter's
+        // own exit; PyTorch ends the process, inside a destructor, at the
+        // first one freed on a dead CUDA context.  What was in flight has been
+        // answered, so leave now, and leave everything as it is.
+        error!("exiting without teardown: {reason}");
+        hard_exit(EXIT_ENGINE_FAILED);
+    }
+
     // Stop the engines last: everything above needs them running.  Each
     // dispatcher fails what it still holds with SHUTDOWN, aborts it, releases
     // its engine and exits, and is joined here -- before the runtime it waits
     // on is dropped.  Neither happened before: the threads were never joined,
     // and `ASREngine.shutdown()` was never called by the server.
-    if pool.shutdown(ENGINE_STOP_TIMEOUT).await {
+    let engines_stopped = pool.shutdown(ENGINE_STOP_TIMEOUT).await;
+    if engines_stopped {
         info!("engine dispatchers stopped");
     } else {
         warn!(
@@ -578,12 +643,200 @@ async fn serve(cli: Cli) -> Result<()> {
         let _ = tokio::time::timeout(CUT_GRACE, &mut listeners).await;
     }
 
-    info!("bye");
-    Ok(())
+    let Some(reason) = failure else {
+        info!("bye");
+        return Ok(());
+    };
+    if !engines_stopped {
+        // A dispatcher is still inside the engine -- hung in a kernel that will
+        // not return -- and may hold the interpreter's lock.  Returning would
+        // wait for that lock, and an ordinary exit would run the CUDA
+        // libraries' own teardown against the call that is stuck: neither ends.
+        error!("exiting without teardown: an engine step is still running ({reason})");
+        hard_exit(EXIT_ENGINE_FAILED);
+    }
+    Err(anyhow::anyhow!("the engine can no longer serve: {reason}"))
+}
+
+/// Let a Speech RPC through only if its `authorization` metadata carries the
+/// server's API key, when one is set.
+// `tonic::Status` is the error type an interceptor has to return.
+#[allow(clippy::result_large_err)]
+fn require_api_key(
+    key: &Option<oasr_wire::auth::ApiKey>,
+    request: tonic::Request<()>,
+) -> Result<tonic::Request<()>, tonic::Status> {
+    let Some(key) = key else { return Ok(request) };
+    let presented = request
+        .metadata()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok());
+    if key.permits_authorization(presented) {
+        Ok(request)
+    } else {
+        Err(tonic::Status::unauthenticated(
+            "missing or incorrect API key: send it as 'authorization: Bearer <key>' metadata",
+        ))
+    }
+}
+
+/// Say so when the server answers the network with no key.
+///
+/// It has no other access control, and the routes it exposes read audio,
+/// return transcripts and spend the GPU.  Not an error: behind a proxy that
+/// authenticates, or on a private network, it is how the server is meant to
+/// run.  But it should be a decision, and the default bind is loopback so that
+/// it is one.
+pub(crate) fn warn_if_open_to_the_network(cli: &Cli) {
+    if cli.api_key().is_none() && cli.binds_beyond_loopback() {
+        warn!(
+            http_bind = %cli.http_bind,
+            grpc_bind = %cli.grpc_bind,
+            "listening beyond this machine with no API key: anyone who can reach these \
+             addresses can use the server.  Set OASR_API_KEY (or --api-key), or keep it \
+             behind a proxy or network policy that authenticates"
+        );
+    }
+}
+
+/// Resolves, with the reason, once the server should give up on its engines:
+/// one of them can never serve again, or none has been able to for `give_up`.
+///
+/// The first is a fact about the process -- a CUDA context does not come
+/// back -- so it is acted on at once.  The second is a judgement: a wedged or
+/// hung engine *might* recover, and `give_up` is how long it is given
+/// (`--engine-unready-exit-secs`; `None` waits for ever).
+async fn engine_failure(pool: Arc<EnginePool>, give_up: Option<Duration>) -> String {
+    let mut unready_since: Option<Instant> = None;
+    loop {
+        if let Some(reason) = pool.fatal() {
+            return reason;
+        }
+        match pool.not_ready_reason() {
+            None => unready_since = None,
+            Some(reason) => {
+                let since = *unready_since.get_or_insert_with(Instant::now);
+                if give_up.is_some_and(|limit| since.elapsed() >= limit) {
+                    return format!(
+                        "no engine has been able to serve for {} s ({reason})",
+                        since.elapsed().as_secs()
+                    );
+                }
+            }
+        }
+        tokio::time::sleep(FAILURE_POLL_INTERVAL).await;
+    }
+}
+
+/// End the process now, with `code`, running no exit handlers.
+fn hard_exit(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: `_exit` has no preconditions; it does not return.
+    unsafe { libc::_exit(code) }
+}
+
+/// What answers on the HTTP port while the engine loads.
+///
+/// `/healthz` says the process is alive and `/readyz` that it is not ready;
+/// every other route is told to come back.  It serves a second handle of the
+/// socket the real server will use, so the port is never closed between the
+/// two, and a connection that arrives during the hand-over waits in the
+/// backlog for the real routes.
+struct LoadingResponder {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LoadingResponder {
+    /// Start answering on `listener`; returns the handle the real server takes.
+    fn start(
+        listener: tokio::net::TcpListener,
+    ) -> std::io::Result<(tokio::net::TcpListener, Self)> {
+        use axum::http::{header::RETRY_AFTER, StatusCode};
+        use axum::routing::get;
+
+        let kept = listener.into_std()?;
+        let lent = tokio::net::TcpListener::from_std(kept.try_clone()?)?;
+        let kept = tokio::net::TcpListener::from_std(kept)?;
+        let router = axum::Router::new()
+            .route("/healthz", get(|| async { (StatusCode::OK, "ok") }))
+            .route(
+                "/readyz",
+                get(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "not ready: the engine is loading\n",
+                    )
+                }),
+            )
+            .fallback(|| async {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(RETRY_AFTER, "5")],
+                    axum::Json(serde_json::json!({
+                        "error": {
+                            "message": "the engine is still loading; try again shortly",
+                            "type": "server_error",
+                            "code": "loading",
+                        }
+                    })),
+                )
+            });
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let serve = axum::serve(lent, router).with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            });
+            if let Err(e) = serve.await {
+                warn!("loading responder: {e}");
+            }
+        });
+        Ok((kept, Self { stop, task }))
+    }
+
+    /// Stop answering and release the borrowed handle.  A client that holds
+    /// its connection open past the grace is cut rather than waited for.
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        let mut task = self.task;
+        if tokio::time::timeout(CUT_GRACE, &mut task).await.is_err() {
+            task.abort();
+        }
+    }
 }
 
 /// Write this process's bound addresses for the launcher, atomically: a
 /// launcher polling `path` reads either nothing or the whole file.
+/// The name a checkpoint is published under: what `/v1/models` and the realtime
+/// handshake show to every client.
+///
+/// A Hub repository id (`openai/whisper-tiny`) is already a public name.  A
+/// directory is not: its absolute path tells a client the host's layout and
+/// often an account name, so it is reduced to its last component -- or, for a
+/// Hub snapshot directory (`.../models--openai--whisper-tiny/snapshots/<rev>`),
+/// to the repository id the snapshot is of.
+fn public_model_name(ckpt_dir: &str) -> String {
+    let trimmed = ckpt_dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return ckpt_dir.to_string();
+    }
+    let path = Path::new(trimmed);
+    let looks_like_a_path =
+        path.is_absolute() || trimmed.starts_with('.') || trimmed.starts_with('~') || path.exists();
+    if !looks_like_a_path {
+        return trimmed.to_string();
+    }
+    let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if let [.., repo, "snapshots", _rev] = parts.as_slice() {
+        if let Some(id) = repo.strip_prefix("models--") {
+            return id.replacen("--", "/", 1);
+        }
+    }
+    parts.last().copied().unwrap_or(trimmed).to_string()
+}
+
 fn write_bound_addrs(path: &Path, http: SocketAddr, grpc: SocketAddr) -> Result<()> {
     let report = launcher::BoundAddrs {
         pid: std::process::id(),
@@ -682,5 +935,26 @@ mod tests {
             })
             .collect();
         assert_eq!(streams.len(), 300);
+    }
+
+    /// `/v1/models` used to answer with the checkpoint's absolute path.
+    #[test]
+    fn a_checkpoint_is_published_by_name_not_by_path() {
+        assert_eq!(
+            public_model_name("openai/whisper-tiny"),
+            "openai/whisper-tiny"
+        );
+        assert_eq!(
+            public_model_name("/srv/models/u2pp_conformer/"),
+            "u2pp_conformer"
+        );
+        assert_eq!(public_model_name("./models/zipformer"), "zipformer");
+        assert_eq!(
+            public_model_name(
+                "/cache/huggingface/hub/models--openai--whisper-tiny/snapshots/169d4a4341b33bc18d8881c4b69c2e104e1cc0af"
+            ),
+            "openai/whisper-tiny"
+        );
+        assert_eq!(public_model_name("/"), "/");
     }
 }

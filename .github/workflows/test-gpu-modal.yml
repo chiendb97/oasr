@@ -3,13 +3,16 @@ name: test-gpu-modal
 # Rented-runner counterpart to test-gpu.yml, and the only place OASR runs on an
 # architecture nobody here owns.  It runs only when somebody presses "Run
 # workflow" -- there is no schedule and no `pull_request` trigger, because every
-# run is rented GPU-minutes.  `gpus=all` sweeps one accelerator per distinct SM
-# (see `ARCH_SWEEP` in ci/modal_app.py); a dispatch can name any subset.  Set
-# the Modal token secrets once.
+# run is rented GPU-minutes.  The default is one accelerator (sm_120, every
+# suite), which is what a PR needs; `gpus=all` sweeps one per distinct SM (see
+# `ARCH_SWEEP` in ci/modal_app.py) and needs `max_usd` raised to match, and a
+# dispatch can name any subset.  Set the Modal token secrets once.
 #
 # To test a PR, dispatch with `pr=<number>`: the job checks out that PR's head
 # commit (pinned when the run starts, so a later push is not what gets tested)
 # and reports the result back to the PR as the `test-gpu-modal` commit status.
+# Give `sha` as well to test exactly the commit you reviewed: the run refuses if
+# the PR's head has moved past it.
 # A PR from a fork is refused unless `allow_fork` is ticked: the runner holds
 # the Modal token while it imports the checked-out ci/modal_app.py, so read a
 # fork's diff before letting it run.
@@ -32,15 +35,19 @@ on:
         description: "PR number to test (empty = the branch selected above)"
         required: false
         default: ""
+      sha:
+        description: "With pr: the commit you reviewed. The run refuses if the PR head is a different one"
+        required: false
+        default: ""
       allow_fork:
         description: "Allow a PR from a fork (its code runs next to the Modal token: review it first)"
         type: boolean
         required: false
         default: false
       gpus:
-        description: "Comma-separated Modal accelerators, or 'all' for one per architecture"
+        description: "Comma-separated Modal accelerators, or 'all' for one per architecture (raise max_usd: about 100)"
         required: false
-        default: "all"
+        default: "RTX-PRO-6000"
       suites:
         description: "Comma-separated suite names (empty = all). See ci/gpu_suites.py --list"
         required: false
@@ -58,7 +65,7 @@ on:
       max_usd:
         description: "Refuse the run if its worst case (every run at its timeout) costs more, USD"
         required: false
-        default: "10"
+        default: "20"
 
 # Keyed on the PR when one is named: two PRs dispatched from the same branch
 # would otherwise share `github.ref` and cancel each other.
@@ -73,7 +80,7 @@ permissions:
 
 jobs:
   gpu:
-    name: modal (${{ inputs.gpus || 'all' }})
+    name: modal (${{ inputs.gpus || 'RTX-PRO-6000' }})
     runs-on: ubuntu-latest
     # A full sweep is 5 architectures x 6 suites, all concurrent, plus an image
     # build on a cold cache.
@@ -91,10 +98,15 @@ jobs:
         if: ${{ inputs.pr != '' }}
         env:
           ALLOW_FORK: ${{ inputs.allow_fork }}
+          REVIEWED_SHA: ${{ inputs.sha }}
         run: |
           case "$PR" in
             ''|*[!0-9]*) echo "::error::pr must be a PR number, got '$PR'"; exit 1 ;;
           esac
+          if [ -n "$REVIEWED_SHA" ] && ! [[ "$REVIEWED_SHA" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            echo "::error::sha must be 7 to 40 hex digits of a commit id, got '$REVIEWED_SHA'"; exit 1
+          fi
+          REVIEWED_SHA=${REVIEWED_SHA,,}
           read -r state cross sha < <(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" \
             --json state,isCrossRepository,headRefOid \
             --jq '"\(.state) \(.isCrossRepository) \(.headRefOid)"')
@@ -103,6 +115,12 @@ jobs:
           fi
           if [ "$cross" = "true" ] && [ "$ALLOW_FORK" != "true" ]; then
             echo "::error::PR #$PR is from a fork; review it, then re-run with allow_fork"
+            exit 1
+          fi
+          # A prefix of the head is enough to name it; anything else means the
+          # PR moved after it was read, and what would run is not what was reviewed.
+          if [ -n "$REVIEWED_SHA" ] && [ "${sha#"$REVIEWED_SHA"}" = "$sha" ]; then
+            echo "::error::PR #$PR is now at $sha, not the reviewed $REVIEWED_SHA: read the new commits, then dispatch again"
             exit 1
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
@@ -166,9 +184,9 @@ jobs:
           # and `modal run` on a file with more than one refuses to guess
           # ("Specify a Modal Function or local entrypoint to run").
           modal run ci/modal_app.py::main \
-            --gpus "${{ inputs.gpus || 'all' }}" \
+            --gpus "${{ inputs.gpus || 'RTX-PRO-6000' }}" \
             --suites "${{ inputs.suites }}" \
-            --max-usd "${{ inputs.max_usd || '10' }}" \
+            --max-usd "${{ inputs.max_usd || '20' }}" \
             $strict_flag $assets_flag
 
       # `always()` so a failed or cancelled run does not leave the PR pending.

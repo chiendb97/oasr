@@ -519,9 +519,13 @@ class TestFixedWindowRefusal:
             self._proc().check_audio_duration(torch.zeros(self.WINDOW + 1))
 
     def test_the_refusal_names_the_ways_to_decode_it(self):
+        """Long-form decoding is on by default for a fixed-window frontend, so
+        this refusal is only reached with it turned off -- which is the first
+        thing the message says, in the library's spelling and the server's."""
         with pytest.raises(ValueError) as err:
             self._proc().check_audio_duration(torch.zeros(self.WINDOW + 1))
-        assert "long_form=True" in str(err.value)
+        assert "long_form=False" in str(err.value) and "--long-form false" in str(err.value)
+        assert "turn it back on" in str(err.value)
         assert "'segment'" in str(err.value)
 
 

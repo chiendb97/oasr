@@ -29,7 +29,7 @@ pub mod recognize;
 pub mod router;
 
 pub use realtime::SessionTracker;
-pub use router::{build_router, AppState, RouterLimits, ServiceMode, READY_STALE_AFTER};
+pub use router::{build_router, AppState, RouterLimits, ServiceMode};
 
 use std::sync::Arc;
 

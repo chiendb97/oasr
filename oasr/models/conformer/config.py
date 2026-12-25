@@ -36,6 +36,12 @@ class ConformerEncoderConfig:
     use_cnn_module: bool = True
     cnn_module_kernel: int = 15
     causal: bool = False
+    # Whether the weights were trained to be decoded chunk by chunk (WeNet's
+    # ``use_dynamic_chunk``).  A model trained on whole utterances only still
+    # *runs* chunk by chunk, and transcribes badly without saying why, so the
+    # encoder declares ``streaming_kind == "none"`` for one.  True by default: a
+    # config or a native bundle written before this field existed keeps streaming.
+    chunk_trained: bool = True
     cnn_module_norm: str = "batch_norm"
     conv_bias: bool = True
     conv_norm_eps: float = 1e-5

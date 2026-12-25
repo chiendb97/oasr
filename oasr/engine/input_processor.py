@@ -368,10 +368,11 @@ class InputProcessor:
                 f"audio is {got_s:.2f}s ({num_samples} samples at {sample_rate} Hz), "
                 f"longer than the {window_s:g}s window ({limit} samples) this "
                 f"checkpoint's frontend ({self._feature_config.feature_type}) is "
-                "fixed to; it would be silently truncated. Enable long-form "
-                "decoding (EngineConfig(long_form=True), oasr-server --long-form) "
-                "or VAD segmentation (vad mode 'segment' with the silero or energy "
-                "detector), or split the audio before submitting it."
+                "fixed to; it would be silently truncated. Long-form decoding is "
+                "off for this engine (EngineConfig(long_form=False), oasr-server "
+                "--long-form false): turn it back on, use VAD segmentation (vad "
+                "mode 'segment' with the silero or energy detector), or split the "
+                "audio before submitting it."
             )
 
     def prepare_offline(self, request: Request) -> None:

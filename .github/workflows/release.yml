@@ -63,9 +63,33 @@ jobs:
   sdist:
     name: sdist
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # the environments, for the check below
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      # The `pypi` job's reviewer gate is an environment protection rule, and
+      # GitHub creates an environment a job names but that does not exist --
+      # with no protection at all.  A first release would then publish to PyPI
+      # with nobody asked.  Stop before anything is built instead.
+      - name: The publishing environments exist, and `pypi` is protected
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for env in testpypi pypi; do
+            gh api "repos/${{ github.repository }}/environments/$env" > "/tmp/$env.json" || {
+              echo "::error::the '$env' environment does not exist: see 'One-time setup' in docs/releasing.md"
+              exit 1
+            }
+          done
+          reviewers=$(jq '[.protection_rules[]? | select(.type == "required_reviewers")] | length' /tmp/pypi.json)
+          if [ "$reviewers" -eq 0 ]; then
+            echo "::error::the 'pypi' environment has no required reviewer, so nothing would gate the upload"
+            exit 1
+          fi
+
       # The sdist carries CUTLASS's include roots (MANIFEST.in), so it needs the
       # submodule; depth 1 keeps that to the tree at the pinned commit.
       - uses: actions/checkout@v4
@@ -433,13 +457,17 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # The digest `image` built and tested gets the release's tags: X.Y.Z, X.Y
-      # and latest.  Nothing is rebuilt.
+      # and latest.  Nothing is rebuilt.  A pre-release (PEP 440: aN, bN, rcN,
+      # .devN) gets its own tag only: `latest` and the X.Y series tag are what
+      # people run without reading, so they stay on the last final release.
       - name: Tag the tested image
         run: |
           v=${{ needs.sdist.outputs.version }}
-          docker buildx imagetools create \
-            -t "$IMAGE:$v" -t "$IMAGE:${v%.*}" -t "$IMAGE:latest" \
-            "$IMAGE@${{ needs.image.outputs.digest }}"
+          tags=(-t "$IMAGE:$v")
+          if ! [[ "$v" =~ (a|b|rc|\.dev)[0-9]+$ ]]; then
+            tags+=(-t "$IMAGE:${v%.*}" -t "$IMAGE:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE@${{ needs.image.outputs.digest }}"
           docker buildx imagetools inspect "$IMAGE:$v"
 
   source:
@@ -544,8 +572,12 @@ jobs:
       contents: write
     steps:
       # Last: the release page points at a PyPI version and an image tag, so it
-      # is published once both exist.
+      # is published once both exist.  A pre-release is marked as one and does
+      # not become the repository's "latest".
       - name: Publish the draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${{ github.ref_name }}" --draft=false --latest --repo "${{ github.repository }}"
+        run: |
+          tag="${{ github.ref_name }}"
+          if [[ "$tag" =~ (a|b|rc|\.dev)[0-9]+$ ]]; then mark=--prerelease; else mark=--latest; fi
+          gh release edit "$tag" --draft=false "$mark" --repo "${{ github.repository }}"
