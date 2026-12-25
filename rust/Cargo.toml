@@ -134,7 +134,7 @@ libc = "0.2"
 clap = { version = "4", features = ["derive", "env"] }
 
 # Metrics
-metrics = "0.22"
+metrics = "0.25"
 # Without its default features: the recorder is rendered by this server's own
 # `/metrics` route, so neither the exporter's HTTP listener nor its push-gateway
 # client is used -- and the latter is what pulled hyper-tls, native-tls and
