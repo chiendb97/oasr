@@ -11,11 +11,11 @@
 #
 #     pip install -r requirements-dev.txt
 
-black==26.3.1
-isort==8.0.1
-ruff==0.14.2
-mypy==2.3.0
-types-PyYAML==6.0.12.20260724
+black==26.10.1
+isort==9.0.2
+ruff==0.17.8
+mypy==2.5.0
+types-PyYAML==6.0.12.20261220
 
-pytest==8.1.1
+pytest==9.2.0
 pytest-cov==7.1.0
