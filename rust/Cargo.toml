@@ -122,7 +122,7 @@ symphonia-adapter-libopus = { version = "0.3", default-features = false, feature
 # `default-features = false` drops the optional FFT resampler (and with it the
 # realfft / num-complex / rustfft tree) — the async sinc resampler is the only
 # one we use.
-rubato = { version = "0.16", default-features = false }
+rubato = { version = "5.1", default-features = false }
 # Views a `Vec<f32>` as its bytes without `unsafe`.  Already in the build:
 # symphonia depends on it.
 bytemuck = "1"
