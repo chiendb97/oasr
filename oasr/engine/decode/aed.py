@@ -431,8 +431,9 @@ class AedDecodeStrategy(IncrementalArStrategy):
                 # no language rather than whatever the pages held.
                 host = torch.full((prompt_ids.size(0),), -1, dtype=torch.long).pin_memory()
                 host.copy_(chosen, non_blocking=True)
-                landed: Optional[torch.cuda.Event] = torch.cuda.Event()
-                landed.record()
+                copied = torch.cuda.Event()
+                copied.record()
+                landed: Optional[torch.cuda.Event] = copied
             else:
                 # A CPU engine: the value is already on the host.
                 host, landed = chosen, None

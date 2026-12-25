@@ -22,7 +22,9 @@ fuzz_target!(|body: &[u8]| {
         assert!(audio.samples.len() <= CAP * 4);
         assert!(audio
             .samples
-            .chunks_exact(4)
-            .all(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_finite()));
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&c| f32::from_le_bytes(c).is_finite()));
     }
 });
