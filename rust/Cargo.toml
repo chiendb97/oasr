@@ -65,7 +65,7 @@ numpy = "0.22"
 # Concurrent containers / ids
 dashmap = "6"
 uuid = { version = "1", features = ["v4"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # HTTP / gRPC
 # `multipart` backs `POST /v1/audio/transcriptions`; `ws` backs the realtime
