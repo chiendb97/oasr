@@ -79,12 +79,18 @@ process serves one model. Translation needs a model that can translate, such
 as Whisper. There is also a realtime WebSocket at `/v1/realtime`. See
 [serving.md](serving.md).
 
+The upload routes need an offline engine. A checkpoint that cannot stream
+(Whisper, Paraformer, Qwen2-Audio) starts in that mode by itself. One that can
+do both (Conformer, Zipformer, Nemotron) starts streaming unless told
+otherwise, so serve its uploads with `--service-mode offline`.
+
 ## Does OASR support real-time streaming recognition?
 
 Yes. Conformer, Zipformer, the Zipformer transducer and Nemotron stream
 chunk by chunk, using a paged or fixed-slot cache, and concurrent streams are
 batched dynamically. An engine runs in one mode for its lifetime
-(`service_mode="streaming"` or `"offline"`). Clients connect over the
+(`service_mode="streaming"` or `"offline"`; the default, `"auto"`, streams
+whenever the checkpoint and its decode family can). Clients connect over the
 `/v1/realtime` WebSocket, server-sent events, or gRPC bidirectional streaming
 (`oasr.speech.v1.Speech/StreamingRecognize`). From Python, use
 `ASREngine.add_streaming_request`, `feed_chunk` and `step`. See
@@ -103,7 +109,7 @@ kernel differs by generation:
 | Turing: T4, RTX 20 | 75 | no, PyTorch SDPA | PyTorch reference | no | no |
 | Ampere: A100, A10, RTX 30 | 80, 86 | yes | CUTLASS | no fp8 tensor cores | no |
 | Ada: L4, L40S, RTX 40 | 89 | yes | CUTLASS | CUTLASS | no |
-| Hopper: H100, H200 | 90 | no, PyTorch SDPA | native Hopper kernel | native Hopper kernel | no |
+| Hopper: H100, H200 | 90 | yes, a native Hopper kernel | native Hopper kernel | native Hopper kernel | yes |
 | Blackwell: B200, GB200, B300 | 100, 103 | no, PyTorch SDPA | CUTLASS (native on B200) | native Blackwell kernel | no |
 | Blackwell: RTX 50, RTX PRO 6000 | 120 | yes | CUTLASS | CUTLASS | yes |
 
@@ -131,13 +137,15 @@ This installs PyTorch 2.12 as a dependency. The CUDA kernels are compiled for
 your GPU the first time each one is used, so the machine also needs a CUDA 13
 toolkit (`nvcc`) and a C++ compiler. The first request to each kernel family
 takes from seconds to a few minutes; later ones load it from
-`~/.cache/oasr/jit`.
+`~/.cache/oasr/jit`. `oasr doctor` checks the machine and says what is
+missing.
 
 For development, install from source with the `cutlass` submodule:
 
 ```bash
 git clone https://github.com/chiendb97/oasr.git && cd oasr
 git submodule update --init
+pip install "torch>=2.12,<2.13"   # first: the _C extension is built against it
 pip install -e ".[all]"
 ```
 
@@ -162,7 +170,7 @@ decoding defaults are read from the checkpoint:
 ```python
 from oasr.engine import ASREngine, EngineConfig
 
-engine = ASREngine(EngineConfig(ckpt_dir="openai/whisper-tiny", service_mode="offline"))
+engine = ASREngine(EngineConfig(ckpt_dir="openai/whisper-tiny"))
 print(engine.transcribe_offline("audio.wav"))
 ```
 

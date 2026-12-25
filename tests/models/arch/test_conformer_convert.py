@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from oasr.layers.norm import BatchNormActivation, LayerNorm, LayerNormActivation
-from oasr.models.conformer import ConformerEncoder
+from oasr.models.conformer import ConformerEncoder, ConformerModel
 from oasr.models.conformer.config import ConformerEncoderConfig
 from oasr.models.conformer.convert import build_config_from_wenet
 
@@ -406,3 +406,22 @@ class TestSosEosFollowTheSpecialTokens:
         (tmp_path / "train.yaml").write_text(yaml.safe_dump(raw))
         d = WenetConverter().build_decoding_defaults(None, tmp_path)
         assert (d.sos_id, d.eos_id) == (2, 2)
+
+
+class TestStreamingIsDeclaredFromTheTraining:
+    """The encoder used to claim streaming from a class constant, so a checkpoint
+    trained on whole utterances streamed anyway -- badly, and without an error."""
+
+    def test_a_model_trained_with_dynamic_chunks_streams(self):
+        cfg = _config({"use_dynamic_chunk": True})
+        assert cfg.encoder.chunk_trained is True
+        assert ConformerModel.from_config(cfg).streaming_kind == "paged"
+
+    def test_a_model_trained_on_whole_utterances_is_offline_only(self):
+        cfg = _config()
+        assert cfg.encoder.chunk_trained is False
+        assert ConformerModel.from_config(cfg).streaming_kind == "none"
+
+    def test_a_config_from_before_the_field_keeps_streaming(self):
+        """A native bundle written earlier has no such key, and must not change."""
+        assert ConformerEncoderConfig().chunk_trained is True

@@ -46,6 +46,7 @@ from oasr.cache import DecoderKvExhausted, PagedDecoderKv, SwappedRow
 from oasr.models.base import first_compute_parameter
 from oasr.utils.staging import to_device
 
+from .. import health
 from ..generation import select_next_tokens
 from ..request import DecodingOptions, Request, RequestOutput
 from .alignment import TokenAlignment, wants_word_timings
@@ -1665,7 +1666,12 @@ class IncrementalArStrategy(DecodeStrategy):
         ``finish_reason="error"``.  ``error_stage`` is ``decode_oom`` for an
         allocation that failed (device memory, or the decoder-KV pool) and
         ``decode_step`` otherwise.
+
+        Raises :class:`~oasr.engine.health.EngineDeadError` instead when the
+        device can no longer run a kernel, before the group's state is released.
         """
+        logits = getattr(group, "last_logits", None)
+        health.raise_if_device_died(exc, "a decode group failed", getattr(logits, "device", None))
         done = {out.request_id for out in emitted if out.finished}
         failed = [req for req in group.requests if req.request_id not in done]
         oom = isinstance(exc, (torch.cuda.OutOfMemoryError, DecoderKvExhausted))

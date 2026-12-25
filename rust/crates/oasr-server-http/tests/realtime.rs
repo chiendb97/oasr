@@ -48,25 +48,39 @@ async fn serve(mode: ServiceMode, limits: RouterLimits) -> SocketAddr {
     addr
 }
 
-/// Boxed: tungstenite's error is 136 bytes, past clippy's `result_large_err`.
+/// Connect, and read the `session.created` the server sends before the client
+/// has said anything.  Boxed: tungstenite's error is 136 bytes, past clippy's
+/// `result_large_err`.
 async fn connect(addr: SocketAddr) -> Result<Client, Box<tungstenite::Error>> {
-    tokio_tungstenite::connect_async(format!("ws://{addr}/v1/realtime"))
-        .await
-        .map(|(ws, _)| ws)
-        .map_err(Box::new)
+    connect_to(addr, "/v1/realtime").await.map(|(ws, _)| ws)
 }
 
-/// Open a session and complete the handshake.
+/// [`connect`] to `path`, returning the session the server described.
+async fn connect_to(
+    addr: SocketAddr,
+    path: &str,
+) -> Result<(Client, Value), Box<tungstenite::Error>> {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}{path}"))
+        .await
+        .map_err(Box::new)?;
+    let created = next_event(&mut ws)
+        .await
+        .expect("nothing was sent on connect");
+    assert_eq!(created["type"], "session.created", "{created}");
+    assert!(created["event_id"].is_string(), "{created}");
+    Ok((ws, created["session"].clone()))
+}
+
+/// Open a session and configure it.
 async fn configured(addr: SocketAddr) -> Client {
     let mut ws = connect(addr).await.expect("the upgrade was refused");
     ws.send(Message::text(r#"{"type":"session.update","session":{}}"#))
         .await
         .unwrap();
-    let created = next_event(&mut ws).await.expect("no handshake reply");
-    assert_eq!(
-        created["type"], "transcription_session.created",
-        "{created}"
-    );
+    let updated = next_event(&mut ws)
+        .await
+        .expect("no reply to session.update");
+    assert_eq!(updated["type"], "session.updated", "{updated}");
     ws
 }
 
@@ -235,7 +249,17 @@ async fn a_drain_waits_for_an_open_session_and_refuses_new_ones() {
     ws.send(Message::text(r#"{"type":"input_audio_buffer.commit"}"#))
         .await
         .unwrap();
-    let err = next_event(&mut ws).await.expect("no reply to the commit");
+    // The commit is acknowledged as the turn's, with the item it became ...
+    let committed = next_event(&mut ws).await.expect("no reply to the commit");
+    assert_eq!(
+        committed["type"], "input_audio_buffer.committed",
+        "{committed}"
+    );
+    assert!(committed["item_id"].is_string(), "{committed}");
+    // ... and then refused by the pool.
+    let err = next_event(&mut ws)
+        .await
+        .expect("the refusal was not reported");
     assert!(
         err["error"]["message"]
             .as_str()
@@ -300,16 +324,9 @@ async fn assert_rejected(mode: ServiceMode, handshake: bool, msg: Message, needl
     };
     let case = format!("{mode:?}, handshake {handshake}, {needle}");
     ws.send(msg).await.unwrap();
-    let mut err = next_event(&mut ws)
+    let err = next_event(&mut ws)
         .await
         .unwrap_or_else(|| panic!("{case}: the session ended without saying why"));
-    // Audio as the first message configures the session with the defaults
-    // before it is decoded, so the handshake reply comes first.
-    if err["type"] == "transcription_session.created" {
-        err = next_event(&mut ws)
-            .await
-            .unwrap_or_else(|| panic!("{case}: the session ended without saying why"));
-    }
     assert_eq!(err["type"], "error", "{case}: {err}");
     assert_eq!(
         err["error"]["type"], "invalid_request_error",
@@ -338,7 +355,7 @@ async fn an_unusable_client_message_is_reported_before_the_session_ends() {
         ),
         (
             Message::text(r#"{"type":"session.update","session":{"sample_rate":"fast"}}"#),
-            "malformed session.update",
+            "sample_rate must be an integer",
         ),
     ];
     for mode in [ServiceMode::Streaming, ServiceMode::Offline] {
@@ -365,5 +382,272 @@ async fn audio_that_is_not_whole_samples_is_reported() {
             "pcm decode",
         )
         .await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The session, as OpenAI's clients drive it
+// ---------------------------------------------------------------------------
+
+async fn send(ws: &mut Client, event: Value) {
+    ws.send(Message::text(event.to_string())).await.unwrap();
+}
+
+/// What LiveKit's OpenAI speech-to-text client sends on connect.
+fn livekit_session_update() -> Value {
+    serde_json::json!({
+        "type": "session.update",
+        "session": {
+            "type": "transcription",
+            "audio": {"input": {
+                "format": {"type": "audio/pcm", "rate": 24000},
+                "transcription": {"model": "gpt-4o-mini-transcribe", "language": "en"},
+                "turn_detection": {
+                    "type": "server_vad", "threshold": 0.5,
+                    "prefix_padding_ms": 600, "silence_duration_ms": 350,
+                },
+            }},
+        },
+    })
+}
+
+/// Nothing was sent until the client's first message, and then under a name of
+/// this server's own.  OpenAI's clients are told what the session is on connect.
+#[tokio::test]
+async fn the_session_is_described_on_connect() {
+    let addr = serve(ServiceMode::Streaming, RouterLimits::default()).await;
+    let (_ws, session) = connect_to(addr, "/v1/realtime").await.unwrap();
+    assert_eq!(session["type"], "transcription");
+    assert_eq!(session["model"], "/ckpt/test");
+    // No word from the client: this server's own default, the model's rate.
+    assert_eq!(session["audio"]["input"]["format"]["rate"], 16_000);
+    assert_eq!(session["mode"], "streaming");
+    assert!(session["id"].as_str().unwrap().starts_with("sess_"));
+}
+
+/// A client that connects as OpenAI's do may send audio before it configures
+/// anything, at OpenAI's default rate.  Read at 16 kHz, that audio still
+/// decodes: to the wrong words.
+#[tokio::test]
+async fn an_openai_client_starts_at_openais_rate() {
+    let addr = serve(ServiceMode::Streaming, RouterLimits::default()).await;
+    for path in [
+        "/v1/realtime?intent=transcription",
+        "/v1/realtime?intent=transcription&model=m",
+    ] {
+        let (_ws, session) = connect_to(addr, path).await.unwrap();
+        assert_eq!(
+            session["audio"]["input"]["format"]["rate"], 24_000,
+            "{path}"
+        );
+        assert_eq!(session["input_audio_format"], "pcm16", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn livekits_session_update_is_applied_and_echoed() {
+    let addr = serve(ServiceMode::Streaming, RouterLimits::default()).await;
+    let (mut ws, _) = connect_to(addr, "/v1/realtime?intent=transcription")
+        .await
+        .unwrap();
+    send(&mut ws, livekit_session_update()).await;
+    let updated = next_event(&mut ws)
+        .await
+        .expect("no reply to session.update");
+    assert_eq!(updated["type"], "session.updated", "{updated}");
+    let input = &updated["session"]["audio"]["input"];
+    assert_eq!(
+        input["format"],
+        serde_json::json!({"type": "audio/pcm", "rate": 24000})
+    );
+    assert_eq!(input["transcription"]["language"], "en");
+    assert_eq!(input["turn_detection"]["silence_duration_ms"], 350);
+}
+
+/// The beta API's names, for a client that says it speaks the beta.
+#[tokio::test]
+async fn a_beta_client_gets_the_beta_event_names() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let addr = serve(ServiceMode::Streaming, RouterLimits::default()).await;
+    let mut request = format!("ws://{addr}/v1/realtime?intent=transcription")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("OpenAI-Beta", "realtime=v1".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let created = next_event(&mut ws).await.unwrap();
+    assert_eq!(
+        created["type"], "transcription_session.created",
+        "{created}"
+    );
+
+    send(
+        &mut ws,
+        serde_json::json!({
+            "type": "transcription_session.update",
+            "session": {
+                "input_audio_format": "g711_ulaw",
+                "input_audio_transcription": {"model": "whisper-1"},
+                "turn_detection": null,
+            },
+        }),
+    )
+    .await;
+    let updated = next_event(&mut ws).await.unwrap();
+    assert_eq!(
+        updated["type"], "transcription_session.updated",
+        "{updated}"
+    );
+    assert_eq!(updated["session"]["input_audio_format"], "g711_ulaw");
+    assert_eq!(updated["session"]["sample_rate"], 8_000);
+}
+
+/// A setting that is dropped silently reads as one that was applied.
+#[tokio::test]
+async fn an_unknown_session_key_ends_the_session_naming_it() {
+    let addr = serve(ServiceMode::Streaming, RouterLimits::default()).await;
+    let mut ws = connect(addr).await.unwrap();
+    send(
+        &mut ws,
+        serde_json::json!({"type": "session.update", "session": {"voice": "alloy"}}),
+    )
+    .await;
+    let err = next_event(&mut ws)
+        .await
+        .expect("the session ended without saying why");
+    assert_eq!(err["type"], "error", "{err}");
+    assert_eq!(err["error"]["param"], "voice", "{err}");
+    assert!(ends_with_a_close_frame(&mut ws).await);
+}
+
+/// LiveKit commits once more at the end of its input, after server-side
+/// detection has closed the last turn, and clears.  It reads the answer to the
+/// commit by its code and its own event id, and takes any other `error` as the
+/// end of the stream.
+#[tokio::test]
+async fn a_commit_with_no_audio_is_an_error_the_session_survives() {
+    let addr = serve(ServiceMode::Streaming, RouterLimits::default()).await;
+    let (mut ws, _) = connect_to(addr, "/v1/realtime?intent=transcription")
+        .await
+        .unwrap();
+    send(&mut ws, livekit_session_update()).await;
+    next_event(&mut ws).await.unwrap(); // session.updated
+
+    send(
+        &mut ws,
+        serde_json::json!({"type": "input_audio_buffer.commit", "event_id": "stt_commit_ab"}),
+    )
+    .await;
+    let err = next_event(&mut ws).await.expect("no reply to the commit");
+    assert_eq!(err["type"], "error", "{err}");
+    assert_eq!(
+        err["error"]["code"], "input_audio_buffer_commit_empty",
+        "{err}"
+    );
+    assert_eq!(err["error"]["event_id"], "stt_commit_ab", "{err}");
+
+    send(
+        &mut ws,
+        serde_json::json!({"type": "input_audio_buffer.clear"}),
+    )
+    .await;
+    let cleared = next_event(&mut ws)
+        .await
+        .expect("the session did not survive the commit");
+    assert_eq!(cleared["type"], "input_audio_buffer.cleared", "{cleared}");
+    assert_ne!(cleared["event_id"], err["event_id"], "event ids repeat");
+}
+
+/// An offline engine transcribes a turn when it is committed: a client waiting
+/// for server-side detection on one would wait for ever.
+#[tokio::test]
+async fn an_offline_engine_refuses_server_side_turn_detection() {
+    let addr = serve(ServiceMode::Offline, RouterLimits::default()).await;
+    let (mut ws, _) = connect_to(addr, "/v1/realtime?intent=transcription")
+        .await
+        .unwrap();
+    send(&mut ws, livekit_session_update()).await;
+    let err = next_event(&mut ws).await.unwrap();
+    assert_eq!(err["type"], "error", "{err}");
+    assert_eq!(err["error"]["param"], "turn_detection", "{err}");
+}
+
+/// Discarding a turn leaves the session open for the next one.
+#[tokio::test]
+async fn clear_discards_the_turn_and_keeps_the_session() {
+    let addr = serve(ServiceMode::Offline, RouterLimits::default()).await;
+    let mut ws = configured(addr).await;
+    for _ in 0..2 {
+        ws.send(Message::binary(vec![0u8; 3200])).await.unwrap();
+        send(
+            &mut ws,
+            serde_json::json!({"type": "input_audio_buffer.clear"}),
+        )
+        .await;
+        let cleared = next_event(&mut ws)
+            .await
+            .expect("the session ended on clear");
+        assert_eq!(cleared["type"], "input_audio_buffer.cleared", "{cleared}");
+    }
+}
+
+/// The audio format cannot change under audio already taken at the old one.
+#[tokio::test]
+async fn a_format_change_during_a_turn_ends_the_session() {
+    let addr = serve(ServiceMode::Offline, RouterLimits::default()).await;
+    let mut ws = configured(addr).await;
+    ws.send(Message::binary(vec![0u8; 3200])).await.unwrap();
+    // Anything but the format is taken, for the next turn.
+    send(
+        &mut ws,
+        serde_json::json!({"type": "session.update", "session": {"language": "fr"}}),
+    )
+    .await;
+    let updated = next_event(&mut ws).await.unwrap();
+    assert_eq!(updated["type"], "session.updated", "{updated}");
+    assert_eq!(updated["session"]["language"], "fr");
+
+    send(
+        &mut ws,
+        serde_json::json!({"type": "session.update", "session": {"sample_rate": 8000}}),
+    )
+    .await;
+    let err = next_event(&mut ws)
+        .await
+        .expect("the session went on at a new rate");
+    assert_eq!(
+        err["type"], "error",
+        "told it was updated, then that it was not: {err}"
+    );
+    assert!(err["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("cannot change while a turn is open"));
+}
+
+/// A client told its session is over is usually still sending audio.  The
+/// socket used to be dropped with those frames unread, which resets the
+/// connection: the client's next send failed, and a client that is sending
+/// finds out from that failure, not from the error event that said why.
+#[tokio::test]
+async fn a_client_still_sending_is_told_why_its_session_ended() {
+    let addr = serve(ServiceMode::Streaming, RouterLimits::default()).await;
+    for _ in 0..10 {
+        let mut ws = connect(addr).await.unwrap();
+        // The first chunk opens a turn, which a pool with no workers refuses;
+        // the rest are sent while, and after, the refusal comes back.
+        for n in 0..300 {
+            ws.send(Message::binary(vec![0u8; 3200]))
+                .await
+                .unwrap_or_else(|e| panic!("send {n} failed under the closing session: {e}"));
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+        let mut told = false;
+        while let Some(event) = next_event(&mut ws).await {
+            told |= event["type"] == "error";
+        }
+        assert!(told, "the session ended and the client never read why");
     }
 }

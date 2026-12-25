@@ -253,6 +253,14 @@ _ASSET_LIST: List[Asset] = [
         how="pip install -e . builds it; a fresh checkout or `git clean -x` has none",
     ),
     Asset(
+        env="OASR_CORE",
+        kind=BUILD,
+        what="the compiled oasr._core extension (the Rust serving front-end: oasr-server)",
+        module="oasr._core",
+        attrs=("serve",),
+        how="pip install -e . builds it (a Rust toolchain and protoc on PATH)",
+    ),
+    Asset(
         env="FLASH_ATTN_3",
         kind=LIBRARY,
         what="FlashAttention-3 (the flash_attn_3 package): the opt-in fa3 attention lane",

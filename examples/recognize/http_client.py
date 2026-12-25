@@ -19,26 +19,47 @@ import requests
 
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--server-url", default="http://127.0.0.1:8080",
-                   help="Base URL of the oasr-server HTTP listener")
-    p.add_argument("--wav", required=True, type=Path,
-                   help="Path to the audio file to transcribe")
-    p.add_argument("--encoding", default="AUTO",
-                   choices=("AUTO", "WAV", "FLAC", "MP3", "M4A", "OGG", "AIFF",
-                            "LINEAR16", "LINEAR32F", "MULAW", "ALAW"),
-                   help="Audio encoding sent in the `encoding` query parameter "
-                        "(default: AUTO — sniff the container and take its "
-                        "sample rate; the headerless PCM values need "
-                        "--sample-rate)")
-    p.add_argument("--sample-rate", type=int, default=16000,
-                   help="Sample rate for raw PCM payloads "
-                        "(ignored for a container, which carries its own)")
-    p.add_argument("--word-times", action="store_true",
-                   help="ask for per-word start/end times and confidences "
-                        "(Google's `enable_word_time_offsets`); a decode family "
-                        "that cannot align refuses the request")
-    p.add_argument("--timeout", type=float, default=120.0,
-                   help="HTTP request timeout in seconds")
+    p.add_argument(
+        "--server-url",
+        default="http://127.0.0.1:8080",
+        help="Base URL of the oasr-server HTTP listener",
+    )
+    p.add_argument("--wav", required=True, type=Path, help="Path to the audio file to transcribe")
+    p.add_argument(
+        "--encoding",
+        default="AUTO",
+        choices=(
+            "AUTO",
+            "WAV",
+            "FLAC",
+            "MP3",
+            "M4A",
+            "OGG",
+            "AIFF",
+            "LINEAR16",
+            "LINEAR32F",
+            "MULAW",
+            "ALAW",
+        ),
+        help="Audio encoding sent in the `encoding` query parameter "
+        "(default: AUTO — sniff the container and take its "
+        "sample rate; the headerless PCM values need "
+        "--sample-rate)",
+    )
+    p.add_argument(
+        "--sample-rate",
+        type=int,
+        default=16000,
+        help="Sample rate for raw PCM payloads " "(ignored for a container, which carries its own)",
+    )
+    p.add_argument(
+        "--word-times",
+        action="store_true",
+        help="ask for per-word start/end times and confidences "
+        "(Google's `enable_word_time_offsets`); a decode family "
+        "that cannot align refuses the request",
+    )
+    p.add_argument("--timeout", type=float, default=120.0, help="HTTP request timeout in seconds")
     args = p.parse_args(argv)
 
     if not args.wav.is_file():
@@ -72,8 +93,10 @@ def main(argv: list[str]) -> int:
             if transcript:
                 print(f"\ntranscript: {transcript}")
                 for w in alt.get("words", []):
-                    print(f"  {w['startTimeS']:7.2f} - {w['endTimeS']:7.2f}  "
-                          f"{w['confidence']:.3f}  {w['word']}")
+                    print(
+                        f"  {w['startTimeS']:7.2f} - {w['endTimeS']:7.2f}  "
+                        f"{w['confidence']:.3f}  {w['word']}"
+                    )
                 return 0
     return 0
 

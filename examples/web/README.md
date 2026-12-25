@@ -20,22 +20,28 @@ The page exercises the same HTTP API any client would:
 | Offline | `POST /v1/audio/transcriptions` — the file is uploaded **as-is**; the server decodes MP3 / M4A / FLAC / OGG / WAV |
 | Streaming | `WS /v1/realtime` — a `session.update` frame, then binary PCM chunks, then `input_audio_buffer.commit` |
 
-Both modes work against either `--service-mode`. A `streaming` server decodes as the audio
-arrives; an `offline` one buffers the utterance and streams the *text* back, so a speech-LLM
-still fills in token by token.
+The Streaming tab works against either `--service-mode`: a `streaming` server decodes as the
+audio arrives, and an `offline` one buffers the utterance and streams the *text* back, so a
+speech-LLM still fills in token by token. The Offline tab needs an offline server: the upload
+route is refused with a 400 by a server running in streaming mode.
 
 ## Quick start
 
 Everything on one machine:
 
 ```bash
-oasr-server --ckpt-dir /path/to/ckpt --service-mode streaming
+# Both tabs: an offline server.  (A checkpoint that cannot stream, such as
+# Whisper, starts this way without the flag.)
+oasr-server --ckpt-dir /path/to/ckpt --service-mode offline
 python examples/web/server.py
 # open http://localhost:8000
 ```
 
+For chunk-by-chunk decoding in the Streaming tab, start the server with
+`--service-mode streaming` instead; the Offline tab is then unavailable.
+
 `--oasr-server` defaults to `$OASR_SERVER_URL`, then to `http://127.0.0.1:8080`, which matches
-`oasr-server`'s default HTTP listener (`--http-bind 0.0.0.0:8080`) — so neither command needs a
+`oasr-server`'s default HTTP listener (`--http-bind 127.0.0.1:8080`) — so neither command needs a
 flag. `server.py` requires only the standard library of the Python you already use for OASR.
 
 ## When `oasr-server` runs elsewhere

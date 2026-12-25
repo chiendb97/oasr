@@ -937,3 +937,66 @@ def test_top_level_and_classmethod_exports():
     assert callable(module_fp)
     # Classmethod exists and is bound to the class (auto-detect loader).
     assert hasattr(BaseAsrModel, "from_pretrained")
+
+
+# ---------------------------------------------------------------------------
+# WeNet normalization: never served without it
+# ---------------------------------------------------------------------------
+
+
+def _wenet_dir_without_cmvn_file(tmp_path, *, declares_cmvn: bool, carries_cmvn: bool):
+    """A tiny WeNet directory whose ``global_cmvn`` file was left behind."""
+    from oasr.layers.norm import GlobalCMVN
+
+    spec = {
+        "input_dim": 80,
+        "output_dim": 30,
+        "encoder_conf": {
+            "output_size": 64,
+            "num_blocks": 2,
+            "attention_heads": 4,
+            "linear_units": 128,
+            "cnn_module_kernel": 15,
+        },
+    }
+    if declares_cmvn:
+        spec["cmvn"] = "global_cmvn"
+        spec["cmvn_conf"] = {"cmvn_file": "exp/somewhere/global_cmvn", "is_json_cmvn": True}
+    (tmp_path / "train.yaml").write_text(yaml.safe_dump(spec))
+    (tmp_path / "units.txt").write_text(UNITS, encoding="utf-8")
+    torch.manual_seed(0)
+    cmvn = GlobalCMVN(torch.full((80,), 3.0), torch.full((80,), 0.25)) if carries_cmvn else None
+    model = ConformerModel.from_config(_tiny_model_config(), global_cmvn=cmvn)
+    sd = {k: v for k, v in model.state_dict().items() if not k.endswith("pos_enc.pe")}
+    sd["ctc.ctc_lo.weight"] = sd["ctc.ctc_lo.weight"][:30].clone()
+    sd["ctc.ctc_lo.bias"] = sd["ctc.ctc_lo.bias"][:30].clone()
+    torch.save(sd, tmp_path / "final.pt")
+    return tmp_path
+
+
+class TestAWenetCheckpointIsNeverServedUnnormalized:
+    """A directory copied without its ``global_cmvn`` file used to load with no
+    normalization: the checkpoint's own ``encoder.global_cmvn.*`` buffers were
+    dropped behind one generic warning, and the encoder ran on raw features."""
+
+    def test_the_statistics_come_from_the_checkpoint_when_the_file_is_missing(self, tmp_path):
+        d = _wenet_dir_without_cmvn_file(tmp_path, declares_cmvn=True, carries_cmvn=True)
+        model = load_wenet_checkpoint(str(d))[0]
+        cmvn = model.encoder.global_cmvn
+        assert cmvn is not None
+        # The checkpoint's values, not the placeholder the layer was built with.
+        assert torch.equal(cmvn.mean, torch.full((80,), 3.0))
+        assert torch.equal(cmvn.istd, torch.full((80,), 0.25))
+        _, bundle = load_checkpoint_bundle(d)
+        assert bundle.features.normalize == "global_cmvn"
+
+    def test_statistics_with_no_layer_to_hold_them_fail_the_load(self, tmp_path):
+        """``train.yaml`` does not say CMVN, the checkpoint has it: dropping it is not an option."""
+        d = _wenet_dir_without_cmvn_file(tmp_path, declares_cmvn=False, carries_cmvn=True)
+        with pytest.raises(ValueError, match=r"encoder\.global_cmvn\.\*.*unnormalized"):
+            load_wenet_checkpoint(str(d))
+
+    def test_declared_statistics_the_checkpoint_does_not_carry_fail_the_load(self, tmp_path):
+        d = _wenet_dir_without_cmvn_file(tmp_path, declares_cmvn=True, carries_cmvn=False)
+        with pytest.raises(ValueError, match="does not fill"):
+            load_wenet_checkpoint(str(d))

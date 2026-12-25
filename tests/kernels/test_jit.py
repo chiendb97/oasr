@@ -2267,6 +2267,50 @@ class TestAFailedBuildIsNotRepeatedInProcess:
         assert core._FAILED_BUILDS == {}
 
 
+class TestABuildFailureCanBeToldFromOtherErrors:
+    """The engine's warm-ups survive most of their failures; a module that did
+    not build is the one they must not (``ASREngine._raise_if_kernel_build_failed``),
+    so it has to be recognisable from the exception alone."""
+
+    def test_a_first_failure_names_its_library(self, failing_build):
+        from oasr.jit.core import build_failure_behind
+
+        spec, _ = failing_build
+        with pytest.raises(RuntimeError) as first:
+            spec.build_and_load()
+        assert build_failure_behind(first.value) == str(spec._get_lib_path())
+
+    def test_a_repeat_is_recognised_by_its_type(self, failing_build):
+        from oasr.jit.core import build_failure_behind
+
+        spec, _ = failing_build
+        with pytest.raises(RuntimeError):
+            spec.build_and_load()
+        with pytest.raises(RuntimeError) as repeat:
+            spec.build_and_load()
+        assert "g18_probe" in build_failure_behind(repeat.value)
+
+    def test_a_failure_a_caller_wrapped_is_still_found(self, failing_build):
+        from oasr.jit.core import build_failure_behind
+
+        spec, _ = failing_build
+        with pytest.raises(ValueError) as wrapped:
+            try:
+                spec.build_and_load()
+            except RuntimeError as exc:
+                raise ValueError("the layer could not run") from exc
+        assert build_failure_behind(wrapped.value) == str(spec._get_lib_path())
+
+    def test_any_other_error_is_not_a_build_failure(self, failing_build):
+        from oasr.jit.core import build_failure_behind
+
+        spec, _ = failing_build
+        with pytest.raises(RuntimeError):
+            spec.build_and_load()
+        assert build_failure_behind(RuntimeError("CUDA out of memory")) is None
+        assert build_failure_behind(RuntimeError("")) is None
+
+
 _LOCK_CHILD = r"""
 import json, sys, time
 from pathlib import Path

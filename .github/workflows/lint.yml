@@ -50,6 +50,48 @@ jobs:
       # are each repeated in several files; this fails when they drift apart.
       - run: python scripts/check_release_metadata.py
 
+      # Every `oasr-server` / `oasr` command in the README and docs names flags
+      # the programs have, and none hides a comment behind a line continuation.
+      # Both reached users through the README's own serving example.
+      - run: python scripts/check_doc_commands.py
+
+  sdist:
+    name: package (sdist from a clean clone)
+    runs-on: ubuntu-latest
+    steps:
+      # The sdist carries CUTLASS's include roots (MANIFEST.in), so it needs the
+      # submodule; depth 1 keeps that to the tree at the pinned commit.
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The command release.yml starts with, on every change.  A build that
+      # only works in a used checkout -- one that needs a directory an earlier
+      # build left behind -- passes every other job here, because none of them
+      # builds; it was found at the first attempt to release instead.
+      - name: Build the sdist
+        run: |
+          pip install "build>=1.2" twine
+          python -m build --sdist --outdir dist/
+          twine check --strict dist/*
+
+      # What a wheel is built from: the two extensions' sources, the kernels the
+      # JIT compiles at run time and CUTLASS's headers.
+      - name: The sdist is complete
+        run: |
+          tar tzf dist/*.tar.gz > /tmp/sdist-files.txt
+          for f in setup.py pyproject.toml CMakeLists.txt MANIFEST.in oasr/__init__.py \
+                   csrc/pybind/pybind_main.cpp include/oasr/norm.cuh \
+                   rust/Cargo.toml rust/Cargo.lock \
+                   3rdparty/cutlass/include/cutlass/cutlass.h; do
+            grep -q "/$f\$" /tmp/sdist-files.txt || { echo "::error::the sdist is missing $f"; exit 1; }
+          done
+
   mypy:
     name: python (mypy ratchet)
     runs-on: ubuntu-latest

@@ -273,6 +273,7 @@ def build_config_from_wenet(raw: Dict[str, Any]) -> ConformerModelConfig:
         normalize_before=enc.get("normalize_before", True),
         macaron_style=enc.get("macaron_style", True),
         causal=enc.get("causal", False),
+        chunk_trained=bool(enc.get("use_dynamic_chunk", False)),
         cnn_module_norm=enc.get("cnn_module_norm", "batch_norm"),
         # Structural, with WeNet's defaults: dropping one builds a model the
         # weights still load into, and it computes something else.
@@ -339,6 +340,15 @@ def build_config_from_wenet(raw: Dict[str, Any]) -> ConformerModelConfig:
     )
 
 
+def _declares_cmvn(raw: Dict[str, Any]) -> bool:
+    """Whether ``train.yaml`` says the model was trained with global CMVN.
+
+    Current WeNet writes ``cmvn: global_cmvn`` (with a ``cmvn_conf``); recipes
+    before that wrote a top-level ``cmvn_file``.
+    """
+    return raw.get("cmvn") == "global_cmvn" or bool(raw.get("cmvn_file"))
+
+
 def load_global_cmvn(cmvn_path: str) -> GlobalCMVN:
     """Load a WeNet JSON-format ``global_cmvn`` file into a :class:`GlobalCMVN` module."""
     with open(cmvn_path, "r") as f:
@@ -373,6 +383,12 @@ class WenetConverter(BaseCheckpointConverter):
             "attention rescoring is unavailable for this checkpoint"
         ),
     }
+    required_prefixes: ClassVar[Mapping[str, str]] = {
+        "encoder.global_cmvn.": (
+            "the checkpoint normalizes its input features, and without that layer "
+            "the encoder would be fed unnormalized ones and transcribe wrongly"
+        ),
+    }
 
     architecture: ClassVar[str] = "conformer"
     source_format: ClassVar[str] = "wenet"
@@ -396,12 +412,33 @@ class WenetConverter(BaseCheckpointConverter):
         return config
 
     def build_aux(self, ckpt_dir: Path) -> Dict[str, Any]:
-        """Build the ``global_cmvn`` buffer (optional) passed to ``from_config``."""
-        cmvn_path = Path(ckpt_dir) / "global_cmvn"
+        """Build the ``global_cmvn`` layer (optional) passed to ``from_config``.
+
+        From the ``global_cmvn`` file when the directory has one.  A directory
+        copied without it used to load with no normalization at all: the
+        checkpoint's own ``encoder.global_cmvn.*`` buffers were dropped with one
+        generic warning and the encoder ran on raw features.  The statistics
+        are in the checkpoint, so when ``train.yaml`` says the model was trained
+        with CMVN the layer is built for them to load into -- and if the
+        checkpoint turns out not to carry them, the load fails on the unfilled
+        tensors rather than serving something unnormalized.
+        """
+        ckpt_dir = Path(ckpt_dir)
+        cmvn_path = ckpt_dir / "global_cmvn"
         global_cmvn: Optional[GlobalCMVN] = None
         if cmvn_path.exists():
             global_cmvn = load_global_cmvn(str(cmvn_path))
             logger.info("Loaded global CMVN from %s", cmvn_path)
+        else:
+            raw = parse_wenet_yaml(str(ckpt_dir / "train.yaml"))
+            if _declares_cmvn(raw):
+                dim = int(raw.get("input_dim", 80))
+                global_cmvn = GlobalCMVN(torch.zeros(dim), torch.ones(dim))
+                logger.info(
+                    "No %s file; the CMVN statistics are taken from the checkpoint's "
+                    "own encoder.global_cmvn buffers",
+                    cmvn_path.name,
+                )
         return {"global_cmvn": global_cmvn}
 
     def load_state_dict(
@@ -446,7 +483,11 @@ class WenetConverter(BaseCheckpointConverter):
             frame_length_ms=float(fbank.get("frame_length", 25)),
             frame_shift_ms=float(fbank.get("frame_shift", 10)),
             dither=0.0,
-            normalize="global_cmvn" if (Path(ckpt_dir) / "global_cmvn").exists() else None,
+            normalize=(
+                "global_cmvn"
+                if (Path(ckpt_dir) / "global_cmvn").exists() or _declares_cmvn(raw)
+                else None
+            ),
             audio_scale=32768.0,
         )
 

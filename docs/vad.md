@@ -335,10 +335,13 @@ Event offsets are **audio** milliseconds, never wall clock, so a jittery uplink
 cannot move a reported boundary.
 
 The segmenter's own knobs are engine-level, so the per-request fields that name
-them — gRPC `voice_activity_timeout`, `turn_detection.threshold` and
-`prefix_padding_ms` on `/v1/realtime`, `chunking_strategy`'s `threshold` /
+them — gRPC `voice_activity_timeout`, `chunking_strategy`'s `threshold` /
 `prefix_padding_ms` / `silence_duration_ms` — are **rejected** rather than
-ignored, pointing at the `--vad-option` that sets them.
+ignored, pointing at the `--vad-option` that sets them. `/v1/realtime` is the
+exception, because every OpenAI client sends `turn_detection.threshold` and
+`prefix_padding_ms` with its defaults: they are accepted there and not applied,
+and the session object the server sends back (`session.updated`) lists only
+what is in effect.
 
 Per-request options are *selective*: they change what is decoded or name a
 response field, so a family or an engine that cannot honour one **rejects the

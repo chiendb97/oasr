@@ -210,8 +210,9 @@ a **gitignored** `.cargo/config.toml`. Two are needed, because cargo is invoked
 from two places: `rust/.cargo/config.toml` for `cd rust && cargo build`, and one
 at the repo root for `pip install`, which runs cargo from there.
 
-Extras: `[audio]`, `[hub]` (Hub download + native checkpoint I/O), `[tokenizers]`
-(kinds beyond `symbol_table`), `[attention]` (CuTeDSL fused attention; SDPA
+Extras: `[audio]`, (`[hub]` and `[tokenizers]` are empty names kept for old
+commands: Hub download, native checkpoint I/O and every tokenizer kind are in
+the base install), `[attention]` (CuTeDSL fused attention; SDPA
 fallback without it), `[serving]` (benchmark client libs), `[wfst]` (k2 — offline
 graph export only, never at decode time), `[kaldifeat]` (the opt-in kaldifeat
 feature backend; PyPI has only its sdist, so it is outside `[all]`).
@@ -301,6 +302,7 @@ extension cookbook for each axis.
 | `oasr/engine/packed_graph.py` | CUDA-graph capture of the sequence-packed offline forward, keyed by token bucket: every batch runs at its bucket's capacity, replayed or not, so a graph never changes a transcript |
 | `oasr/engine/nar_graph.py` | CUDA-graph capture of Paraformer's CIF predictor and NAR decoder: two graphs, keyed `(B, T)` and `(B, T, U_bucket)`, with the token counts read back between them |
 | `oasr/engine/memory.py` | VRAM-aware capacity derivation (paged pool, AR decoder KV) |
+| `oasr/engine/health.py` | The device probe: a dead CUDA context raises `EngineDeadError` from `step()` instead of failing one request after another |
 | `oasr/engine/decoder_graph.py` | CUDA-graph capture of the AR decoder (needs paged decoder KV): one step, a multi-step greedy loop with the selection on the device, and an AED prefill's prompt forward |
 | `oasr/cache/decoder_state.py` | Per-row decoder KV — dense capacity buffers and paged — that both AR decoder surfaces thread |
 | `oasr/models/base.py` | `BaseAsrModel` / `BaseEncoder` / `CacheSpec` / `LoadReport` |
@@ -328,6 +330,8 @@ extension cookbook for each axis.
 | `rust/crates/oasr-serve/src/launcher/` | `--gpus`: one replica process per GPU behind the server's ports -- supervisor, per-request router, merged `/metrics` |
 | `rust/crates/oasr-server-http/src/{openai,realtime}.rs` | The OpenAI-compatible routes and the `/v1/realtime` WebSocket |
 | `rust/crates/oasr-asr/src/{codec,encoding}.rs` | Container decoding (symphonia) + the one `encoding=` parser both front-ends share |
+| `rust/crates/oasr-asr/src/{pool,budget}.rs` | `DecodePool` (unary decodes off the async workers) and `AudioBudget`, the bound on audio held across all requests |
+| `rust/crates/oasr-wire/src/{auth,privacy}.rs` | The API key and its one comparison; what a log line may say about a transcript |
 | `rust/crates/oasr-metrics/` | Every metric's name, kind, unit, help and **buckets**, declared once; `install_recorder` is the only place the exporter is built |
 | `oasr/engine/metrics.py` | Engine-scope collection, drained by the dispatcher and replayed into the exporter |
 | `oasr/client.py`, `oasr/cli.py` | The Python client and the `oasr` command |
@@ -605,6 +609,26 @@ extension cookbook for each axis.
   broke `oasr quantize`). Route by `SERVED_DTYPES` through `oasr.layers._backend`.
 
 ### Serving
+- **Cleaning up before asking whether the device is alive.** On a dead CUDA context
+  (a device-side assert, an illegal address, a lost GPU) PyTorch throws from the
+  destructor of the first page-locked host tensor freed, and the process ends in
+  `std::terminate` with every client in flight cut off. A handler that turns a failure into
+  per-request errors therefore calls `health.raise_if_device_died(exc)` as its **first**
+  statement: it raises before anything is released and keeps the failing frames alive, so
+  the server can answer and exit. A new broad `except` on the step path needs the same
+  line; `abort_request`, `shutdown` and the dispatcher's wind-down release nothing once a
+  device is dead, and the server leaves through `_exit`. The only test that sees this is
+  one that faults a real device (`tests/engine/test_server_e2e.py`): with a fake probe the
+  first version passed while building its probe on the dead device.
+- **Logging a transcript, or anything else a client said.** A front-end's log line reports
+  `transcript_chars = privacy::chars(&text)` and `transcript = %privacy::Transcript(&text)`,
+  which prints the text only under `--log-transcripts`. All seven result lines used to write
+  it at the default level, so reading the logs was reading the audio.
+- **A new route outside the key check.** `build_router` puts every route but `/healthz` and
+  `/readyz` behind `require_api_key`; a route added after the `protected` router is closed,
+  or a new gRPC service added beside the intercepted Speech service, is open to whoever
+  reaches the port. `tests/routes.rs::every_route_but_the_probes_asks_for_the_key` lists
+  the routes: add the new one there.
 - **Handing the engine heap audio.** After the codec, ask
   `ASREngine.new_audio_buffer(n)` for page-locked memory and decode into that: the engine
   then DMAs each row of a micro-batch straight into the padded device batch instead of
@@ -739,9 +763,10 @@ Workflows in `.github/workflows/`:
 | Workflow | Runner | Trigger |
 |---|---|---|
 | `lint.yml` | GitHub-hosted | push to `main`, every PR |
+| `build.yml` | GitHub-hosted (manylinux container) | PRs touching the packaging files, weekly + manual: the release build for one Python, nothing published |
 | `test-cpu.yml` | GitHub-hosted | push to `main`, every PR (Python 3.10 + 3.12, no GPU) |
-| `test-gpu.yml` | self-hosted `oasr-gpu` | nightly + manual — **do not add a `pull_request` trigger** |
-| `test-gpu-modal.yml` | Modal, one GPU per arch (sm_80/89/90/100/120) | manual only (`pr=<n>` tests a PR and posts a commit status) |
+| `test-gpu.yml` | self-hosted `oasr-gpu` | manual (the nightly schedule is off while no runner is registered) — **do not add a `pull_request` trigger** |
+| `test-gpu-modal.yml` | Modal: sm_120 by default, `gpus=all` for one GPU per arch (sm_80/89/90/100/120) | manual only (`pr=<n>` tests a PR and posts a commit status; `sha=` pins the reviewed commit) |
 | `docs.yml` | GitHub-hosted | PRs and pushes touching `docs/` or `mkdocs.yml`; deploys the site to GitHub Pages from `main` |
 | `release.yml` | GitHub-hosted (manylinux container) | a `v*` tag + manual — builds the sdist, the wheels, the container image and the source tarball, checks them, drafts the GitHub Release, publishes to TestPyPI, then PyPI, GHCR and the release on approval ([`docs/releasing.md`](docs/releasing.md)) |
 
@@ -853,7 +878,8 @@ before process start.
 | Cargo fails on autocfg probes (bogus generic-argument errors in `tower` / `indexmap`) | The target dir is on a filesystem rustc's probes cannot use. Set `CARGO_TARGET_DIR` to a local path. |
 | Cargo fails on conflicting pyo3 features | You used `--workspace`. Don't. |
 | Green tests but no real coverage | The external assets are absent — read the `external assets:` table, or use `--strict-assets`. |
-| Engine INFO logs missing under `oasr-server` | Known limitation — the front-end configures `tracing`, not Python `logging`. |
+| A cold start looks hung | It is compiling kernels: the log names each module (`compiling CUDA kernel module ...`). `oasr doctor` checks the toolchain first. |
+| The server or the tests behave like an older build | `oasr/_C*.so` / `oasr/_core*.so` are older than their sources after a `git pull`: `oasr doctor` says so, and `pip install -e .` rebuilds them. |
 | `BlockPool exhausted` mid-stream | Size `max_num_blocks`, or set it to `None` and let the engine derive it from free VRAM. |
 
 ---
@@ -882,7 +908,7 @@ before process start.
 | [`docs/development_image.md`](docs/development_image.md) | The development image (`docker/Dockerfile.dev`): contents, layout, running without root, building, validating, tags, publishing |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Benchmark recipes and measurement protocol |
 | [`docs/asrbench.md`](docs/asrbench.md) | The ASR inference suite: datasets, workloads, protocols, backends, results, regression gating |
-| [`docs/ci.md`](docs/ci.md) | The five workflows, the asset gate, the accuracy gate, why mypy is a ratchet |
+| [`docs/ci.md`](docs/ci.md) | The workflows, the asset gate, the accuracy gate, why mypy is a ratchet |
 | [`docs/autotuning.md`](docs/autotuning.md) | `oasr.tune` API and cache format |
 
 ### Skills

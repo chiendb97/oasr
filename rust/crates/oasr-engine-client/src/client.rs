@@ -214,6 +214,55 @@ impl EngineClient {
         }
     }
 
+    /// Why this worker can never serve again, if it cannot: its engine's
+    /// device stopped running kernels, or its dispatcher thread ended on its
+    /// own.  Nothing recovers from it but a new process.
+    pub fn dead_reason(&self) -> Option<String> {
+        self.shared.dead.get().cloned()
+    }
+
+    /// Whether the engine has failed every step it took for a run of them and
+    /// none has succeeded since.
+    pub fn is_wedged(&self) -> bool {
+        self.shared.wedged.load(Ordering::Acquire)
+    }
+
+    /// How long the tick in progress has been inside the engine; `None`
+    /// between ticks.
+    pub fn busy_for(&self) -> Option<Duration> {
+        self.shared.busy_for()
+    }
+
+    /// Why this worker should be sent no request now, or `None` when it can
+    /// take one.
+    ///
+    /// A long tick is not a reason: an engine compiling a kernel on a cold
+    /// cache is working, and answering "not ready" for it took a healthy
+    /// replica out of rotation and, past a minute, got it killed.  A tick
+    /// longer than `stall_after` is one, because that is a hang.
+    pub fn not_serving_reason(&self, stall_after: Duration) -> Option<String> {
+        if let Some(reason) = self.shared.dead.get() {
+            return Some(format!("engine dead: {reason}"));
+        }
+        if self.is_wedged() {
+            return Some(
+                "engine wedged: every step it took failed, and none has succeeded since".to_owned(),
+            );
+        }
+        match self.busy_for() {
+            Some(busy) if busy > stall_after => Some(format!(
+                "engine stalled: one step has been running for {} s",
+                busy.as_secs()
+            )),
+            _ => None,
+        }
+    }
+
+    /// Whether this worker can be sent a request now.
+    pub fn is_serving(&self, stall_after: Duration) -> bool {
+        self.not_serving_reason(stall_after).is_none()
+    }
+
     pub fn router(&self) -> &RouterActor {
         &self.shared.router
     }

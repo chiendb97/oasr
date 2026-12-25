@@ -901,6 +901,10 @@ class ConformerEncoder(BaseEncoder):
     ):
         super().__init__()
         self.global_cmvn = global_cmvn
+        # What *these weights* can do, not what the class implements: a
+        # checkpoint trained without chunked attention is offline-only, and the
+        # engine says so at construction instead of streaming it badly.
+        self.supports_paged_streaming = bool(config.chunk_trained)
         self._output_size = config.output_size
         # Depthwise-conv left-context kernel for streaming; 1 == no CNN cache.
         self._conv_kernel_size = config.cnn_module_kernel if config.use_cnn_module else 1

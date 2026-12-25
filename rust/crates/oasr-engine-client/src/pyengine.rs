@@ -453,6 +453,45 @@ impl PyEngine {
         Ok(list)
     }
 
+    /// `ASREngine.dead_reason`: why the engine can never serve again, when its
+    /// device has stopped running kernels.  `None` while it can, and for an
+    /// engine object that has no such attribute.
+    pub fn dead_reason_locked(bound: &Bound<'_, PyAny>) -> Option<String> {
+        bound
+            .getattr("dead_reason")
+            .ok()
+            .and_then(|x| x.extract::<Option<String>>().ok())
+            .flatten()
+    }
+
+    /// `ASREngine.last_step_failed_everything`: the step just taken finished
+    /// at least one request and failed every one of them for an engine reason.
+    pub fn failed_everything_locked(bound: &Bound<'_, PyAny>) -> bool {
+        bound
+            .getattr("last_step_failed_everything")
+            .ok()
+            .and_then(|x| x.extract::<bool>().ok())
+            .unwrap_or(false)
+    }
+
+    /// Whether the engine has a device check to run while idle.
+    pub fn has_health_check(bound: &Bound<'_, PyAny>) -> bool {
+        bound.hasattr("health_check").unwrap_or(false)
+    }
+
+    /// `ASREngine.health_check()`: one kernel on the engine's device.  Returns
+    /// why the engine cannot serve, or `None`.  A check that itself raises says
+    /// nothing about the device and is reported as passing, with a warning.
+    pub fn health_check_locked(bound: &Bound<'_, PyAny>) -> Option<String> {
+        match bound.call_method0("health_check") {
+            Ok(v) => v.extract::<Option<String>>().ok().flatten(),
+            Err(e) => {
+                tracing::warn!("engine health check raised, ignoring it: {e}");
+                None
+            }
+        }
+    }
+
     /// Whether the engine takes [`Self::set_upstream_waiting_locked`]: one that
     /// predates it, or a test double, is served without it.
     pub fn reports_upstream_waiting(bound: &Bound<'_, PyAny>) -> bool {

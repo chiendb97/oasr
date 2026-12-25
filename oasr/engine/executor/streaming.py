@@ -13,7 +13,7 @@ import torch
 
 from oasr.utils.nvtx import nvtx_pop, nvtx_push
 
-from .. import metrics as m
+from .. import health, metrics as m
 from ..config import EngineConfig
 from ..input_processor import InputProcessor
 from ..model_runner import ModelRunner
@@ -547,7 +547,14 @@ class StreamingExecutor(Executor):
         exception escaped ``step()`` and the serving dispatcher turned it into
         an INTERNAL error for *every* in-flight request — a few such ticks and
         the process drained.
+
+        Raises :class:`~oasr.engine.health.EngineDeadError` instead when the
+        device can no longer run a kernel, before any cache is released: there
+        is no "rest of the pool" on a dead device.
         """
+        health.raise_if_device_died(
+            exc, f"streaming {stage} failed", getattr(self, "_device", None)
+        )
         logger.warning(
             "streaming %s failed for %d stream(s) (%s: %s); finalizing them with an "
             "error and leaving the rest of the pool running",

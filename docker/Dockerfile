@@ -4,8 +4,13 @@
 #   docker build -t oasr --build-arg OASR_VERSION=0.1.0 docker/  # a pinned release
 #   docker build -t oasr --build-context wheels=dist/ docker/    # a wheel you built (cp312)
 #
-#   docker run --gpus all -p 8080:8080 -p 50051:50051 -v oasr-cache:/cache \
-#     oasr --ckpt-dir openai/whisper-tiny --service-mode offline
+#   docker run --gpus all -p 127.0.0.1:8080:8080 -p 127.0.0.1:50051:50051 \
+#     -v oasr-cache:/cache oasr --ckpt-dir openai/whisper-tiny
+#
+# Published on the host's loopback there: the server inside listens on every
+# interface (OASR_HTTP_BIND / OASR_GRPC_BIND below), so a port published
+# without an address is open to whoever can reach the host.  For that, set
+# OASR_API_KEY.
 #
 # The release workflow builds it the third way, from the wheel it just checked,
 # so the image and PyPI ship the same bytes.  docker/Dockerfile.dev is the
@@ -91,8 +96,13 @@ RUN userdel --remove ubuntu 2>/dev/null || true; \
 # `-v oasr-cache:/cache` keeps both across containers, so only the first start
 # compiles and downloads.  A named volume takes this ownership on first use; a
 # host directory must be writable by UID 1000, or by group 0 for another UID.
+# The server's own default bind is the loopback, and a container's loopback
+# reaches nobody: listening on every interface is this image's choice, stated
+# here.  Which host addresses that becomes is `docker run -p`'s.
 ENV OASR_JIT_DIR=/cache/oasr-jit \
-    HF_HOME=/cache/huggingface
+    HF_HOME=/cache/huggingface \
+    OASR_HTTP_BIND=0.0.0.0:8080 \
+    OASR_GRPC_BIND=0.0.0.0:50051
 
 # Numeric, so Kubernetes' runAsNonRoot can verify it without reading /etc/passwd.
 USER 1000:1000

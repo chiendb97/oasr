@@ -46,11 +46,17 @@ jobs:
           python -m pip install --upgrade pip
           # torchcodec is not optional with torchaudio >= 2.11: `torchaudio.load`
           # routes through it and raises ImportError without it.
-          pip install --index-url https://download.pytorch.org/whl/cpu torch torchaudio torchcodec
+          # torch 2.12 is the minor the package pins (pyproject.toml) and the
+          # one a wheel runs beside.  Unpinned, this job tested whatever the CPU
+          # index served that day -- 2.16 and 2.14 on its two legs -- and never
+          # the version that ships.
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.12.*" torchaudio torchcodec
           # Runtime deps from pyproject [project.dependencies], plus the optional
-          # extras whose absence would otherwise turn tests into importorskips.
+          # extras whose absence would otherwise turn tests into importorskips:
+          # the Hub and tokenizer extras, and the client's (httpx, websockets, soxr).
           pip install numpy "apache-tvm-ffi>=0.1.0" "jinja2>=3.0" "PyYAML>=5.4"
           pip install safetensors huggingface_hub sentencepiece tokenizers transformers soundfile
+          pip install "httpx>=0.27.0" "websockets>=12.0" "soxr>=0.3"
           pip install -r requirements-dev.txt
 
       - name: Report the environment
@@ -67,16 +73,16 @@ jobs:
       # Coverage floor catches silent import or guard failures. Extension-only
       # alignment tests are intentionally covered by the GPU workflow.
       #
-      # 600, down from 620, is the same *margin* rather than a new measurement:
-      # the 2026-09-10 suite consolidation took the CPU-only pass count from
-      # 1248 to 1213 locally (-2.8 %), so the floor moves by the same fraction.
-      # A floor set from a green CI run would be tighter, but it would also be
-      # a number nobody could re-derive; scale it again the next time the
-      # suite's size changes deliberately, and never to make a red run green.
+      # 2750 is 95 % of what a green run passes: 2899 on both legs at main
+      # 9457fdc (2026-12-24).  The floor used to be 600 -- a fifth of the suite --
+      # so four tests in five could have stopped running, behind a skip or an
+      # import guard, with this job still green.  Re-derive it the same way when
+      # the suite's size changes deliberately (the count is this step's
+      # "coverage floor:" line), and never to make a red run green.
       - name: pytest
         env:
           PYTHONPATH: ${{ github.workspace }}
         run: |
           python -m pytest tests/ \
             -m "not slow and not concurrent" \
-            -q -rs -rE --tb=short --min-passed 600
+            -q -rs -rE --tb=short --min-passed 2750

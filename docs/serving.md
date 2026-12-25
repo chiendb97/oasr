@@ -77,7 +77,11 @@ any supported checkpoint format, or a HuggingFace Hub repo id (downloaded on
 first use — see `docs/checkpoints.md`).
 
 `oasr-server --help` lists every flag.  `--service-mode` pins the engine to
-either `offline` or `streaming` for its entire lifecycle.  A `streaming` engine
+either `offline` or `streaming` for its entire lifecycle.  The default, `auto`,
+lets the checkpoint choose when it is loaded: `streaming` when its encoder and
+the decode family can stream, `offline` otherwise (Whisper, Paraformer, a
+speech-LLM, attention rescoring).  The log line `--service-mode auto resolved`
+and `GET /v1/models` say which.  A `streaming` engine
 rejects the unary `Recognize` with `FAILED_PRECONDITION`; an `offline` engine
 serves **both** RPCs — see [Streaming text out of an offline
 engine](#streaming-text-out-of-an-offline-engine).
@@ -148,8 +152,8 @@ An existing **OpenAI client** works too — see
 | HTTP | `GET /v1/realtime` | **WebSocket** streaming transcription. Binary PCM frames or base64; OpenAI realtime-transcription event names. |
 | HTTP | `POST /v1/speech:recognize` | Google-STT-shaped unary recognition (offline mode). Raw body, config in the query string — the lowest-overhead HTTP path. |
 | HTTP | `GET /v1/models` | Loaded model metadata, in OpenAI's list shape. |
-| HTTP | `GET /healthz` | Process liveness. |
-| HTTP | `GET /readyz` | 200 once the engine dispatcher has produced its first Pong. |
+| HTTP | `GET /healthz` | Liveness. 200 from the moment the port is bound, engine load included; 503 with the reason once the engine can never serve again. |
+| HTTP | `GET /readyz` | Readiness. 200 while an engine can be sent a request; 503 with the reason while it loads and when it is dead, wedged or stalled. See [When the engine fails](#when-the-engine-fails). |
 | HTTP | `GET /metrics` | Prometheus exposition. |
 | gRPC | `oasr.speech.v1.Speech/Recognize` | Synchronous unary (offline mode). |
 | gRPC | `oasr.speech.v1.Speech/StreamingRecognize` | Bidi streaming. In `streaming` mode audio is fed to the engine chunk by chunk; in `offline` mode audio is buffered until half-close and the **text** streams back (token streaming for AR families). |
@@ -297,29 +301,69 @@ cannot move a reported boundary.
 ### `GET /v1/realtime` (WebSocket)
 
 Streaming transcription for clients that cannot speak gRPC — every browser, and
-most scripting clients. Event names follow OpenAI's realtime *transcription*
-session.
+most scripting clients. The protocol is OpenAI's realtime *transcription*
+session, so a client written for that API needs its base URL changed and
+nothing else. A session is **any number of turns on one socket**: each turn
+ends in one `completed` event, and the socket stays open for the next.
 
 Client → server:
 
 | Message | Meaning |
 |---|---|
-| `{"type":"session.update","session":{…}}` | Configure; honoured before the first audio. Keys: `sample_rate`, `encoding`, `language`, `task`, `prompt`, `interim_results`, `model`. |
-| `{"type":"input_audio_buffer.append","audio":"<base64>"}` | One audio chunk. |
-| *a binary frame* | The same chunk without base64 — a third fewer bytes and no JSON parse. |
-| `{"type":"input_audio_buffer.commit"}` | End of utterance. |
+| `{"type":"session.update","session":{…}}` | Configure. Three spellings are read (below); a key that is not understood is **refused**, not ignored. Between turns it applies at once; during a turn, from the next one. |
+| `{"type":"input_audio_buffer.append","audio":"<base64>"}` | One audio chunk. The first of a turn opens it. |
+| *a binary frame* | The same chunk without base64 — a third fewer bytes and no JSON parse. An OASR extension. |
+| `{"type":"input_audio_buffer.commit"}` | End of the turn. With nothing to commit, the answer is an `error` whose `code` is `input_audio_buffer_commit_empty` (and whose `error.event_id` is the commit's own), and the session goes on. |
+| `{"type":"input_audio_buffer.clear"}` | Discard the turn in progress. |
 
-Server → client:
+Server → client. Every event carries an `event_id`; every event about a turn
+carries its `item_id`:
 
 | Message | Meaning |
 |---|---|
-| `{"type":"transcription_session.created","session":{…}}` | Handshake, echoing the resolved configuration. |
+| `{"type":"session.created","session":{…}}` | Sent on connect: what the session is configured to before the client has said anything. |
+| `{"type":"session.updated","session":{…}}` | After each `session.update`: what is in effect now. |
+| `{"type":"input_audio_buffer.speech_started"}` / `.speech_stopped` | With server-side turn detection. `audio_start_ms` / `audio_end_ms` count from the session's first sample. |
+| `{"type":"input_audio_buffer.committed","item_id":…,"previous_item_id":…}` | The turn's audio is closed: by the client's commit, or by the detector. |
+| `{"type":"input_audio_buffer.cleared"}` | The answer to `clear`. |
 | `{"type":"conversation.item.input_audio_transcription.delta","delta":"…"}` | Interim: `delta` extends the transcript. A partial that *revises* it instead (a beam re-ranked) carries `"delta":""` and `"text":"…"`, an OASR extension holding the whole transcript so far, which replaces what the client holds. |
-| `{"type":"conversation.item.input_audio_transcription.completed","transcript":"…"}` | Final. Carries `"finish_reason"`, an OASR extension, when the engine set one: `"length"` when it cut the transcript short (the streaming encoder's cache filled, a CTC beam hit its token capacity, an AED/LLM hit `max_new_tokens`), `"error"` when the request failed inside the engine and `transcript` is whatever it had (see [engine.md](engine.md) on failure isolation). The key is absent otherwise. |
-| `{"type":"error","error":{…}}` | Terminal failure. |
+| `{"type":"conversation.item.input_audio_transcription.completed","transcript":"…"}` | The turn's final transcript. Carries `"finish_reason":"length"`, an OASR extension, when the engine cut the transcript short (the streaming encoder's cache filled, a CTC beam hit its token capacity, an AED/LLM hit `max_new_tokens`). A turn that failed inside the engine ends with an `error` event instead, never with an empty `completed` one (see [engine.md](engine.md) on failure isolation). |
+| `{"type":"error","error":{…}}` | A failure, which ends the session — except the empty-commit answer above. |
+
+**The session object**, in `session.update`, in any of three spellings:
+
+| Spelling | Audio format | Transcription | Turn detection |
+|---|---|---|---|
+| OpenAI, nested | `audio.input.format`: `{"type":"audio/pcm","rate":24000}`, `{"type":"audio/pcmu"}`, `{"type":"audio/pcma"}` | `audio.input.transcription`: `model`, `language`, `prompt` | `audio.input.turn_detection` |
+| OpenAI, flat (the beta API) | `input_audio_format`: `pcm16` (24 kHz), `g711_ulaw`, `g711_alaw` (8 kHz) | `input_audio_transcription` | `turn_detection` |
+| OASR | `sample_rate`, `encoding` (`LINEAR16`, `LINEAR32F`, `MULAW`, `ALAW`) | `language`, `task`, `prompt`, `model`, `interim_results` | `turn_detection` |
+
+`turn_detection` is `null` (the default: the client commits each turn) or
+`{"type":"server_vad","silence_duration_ms":…}`. `threshold` and
+`prefix_padding_ms` are accepted and not applied per session — they are
+engine-level here (`--vad-option`) — and the session object sent back shows
+only what is in effect. `semantic_vad`, a non-empty `include`, keyword lists
+and a list of several candidate `languages` are refused: nothing here does
+what they ask. Server-side turn detection needs a streaming engine; an offline
+one transcribes each turn when it is committed.
+
+**Where a session starts.** A client that connects as OpenAI's do —
+`?intent=transcription` in the URL, or the `OpenAI-Beta` header — starts from
+OpenAI's default format, 16-bit PCM at 24 kHz, because such a client may send
+audio before it configures anything. With the header it also gets the beta
+event names (`transcription_session.created` / `.updated`). Any other
+connection starts from the model's own rate. Either way, `session.created`
+says which.
+
+Checked message for message against LiveKit's and Pipecat's OpenAI
+speech-to-text clients: both send the nested shape at 24 kHz, LiveKit with
+`server_vad`, Pipecat with `turn_detection: null` and a commit per turn. Both
+also send `language: "en"` by default, and a decode family with no language
+control refuses a per-request language ([engine.md](engine.md)): serve those
+clients a checkpoint that takes one, or clear the language on the client.
 
 Configuration is optional — a client that opens the socket and starts sending
-16 kHz `LINEAR16` gets the defaults. The session takes **headerless PCM only**
+`LINEAR16` at the model's rate gets the defaults. The session takes **headerless PCM only**
 (`LINEAR16`, `LINEAR32F`, `MULAW`, `ALAW`): a container header arrives once, at
 the front of a stream whose chunks are decoded independently. Post containers to
 `/v1/audio/transcriptions`.
@@ -561,11 +605,10 @@ mode.
   "object": "list",
   "data": [
     {
-      "id": "/path/to/ckpt",
+      "id": "u2pp_conformer",
       "object": "model",
       "owned_by": "oasr",
       "info": {
-        "ckpt_dir": "/path/to/ckpt",
         "device": "cuda",
         "dtype": "torch.bfloat16",
         "chunk_size": 16,
@@ -583,7 +626,9 @@ mode.
 ```
 
 One entry per name this process answers to: the checkpoint, plus any
-`--served-model-name` aliases. `object: "list"` and the per-row `object` /
+`--served-model-name` aliases. The checkpoint's `id` is its public name: a Hub
+repository id as given, or the last component of a directory. The path on the
+server is never sent, since every client can read this route. `object: "list"` and the per-row `object` /
 `owned_by` are what an OpenAI client expects; `info` is the OASR extension
 carrying what the engine actually loaded.
 
@@ -698,12 +743,13 @@ decode slot instead of running to its `max_new_tokens` cap.
 
 The binary exposes the standard `grpc.health.v1.Health` service.  Both an
 empty service name (overall process health) and `oasr.speech.v1.Speech`
-track **engine readiness**, re-evaluated once a second against the same
-dispatcher heartbeat `/readyz` reads and on the same 5 s staleness bound, so the
-two probes cannot disagree about a process.  That means a wedged engine — three
-consecutive `step()` failures, after which the dispatcher stops the heartbeat —
-now drains: the check goes `NOT_SERVING` and a k8s deployment following the
-probe recipe below actually removes the pod.  A shutdown signal also flips it
+track **engine readiness**, re-evaluated once a second against the same signal
+`/readyz` reads, so the two probes cannot disagree about a process.  That means
+an engine that cannot serve -- dead, wedged or stalled, see
+[When the engine fails](#when-the-engine-fails) -- drains: the check goes
+`NOT_SERVING` and a k8s deployment following the probe recipe below removes the
+pod.  gRPC connections made while the engine loads wait in the listen backlog
+until it has.  A shutdown signal also flips it
 `NOT_SERVING` *before* the drain, so a load balancer sees the transition while
 in-flight requests are still finishing.
 
@@ -728,7 +774,7 @@ on two GPUs serve twice what one does at saturation.  `--gpus` makes
 `oasr-server` build that itself:
 
 ```bash
-oasr-server --gpus 0,1 --ckpt-dir /path/to/ckpt --service-mode offline \
+OASR_API_KEY=change-me oasr-server --gpus 0,1 --ckpt-dir /path/to/ckpt --service-mode offline \
     --http-bind 0.0.0.0:8080 --grpc-bind 0.0.0.0:50051
 ```
 
@@ -765,9 +811,10 @@ that device — and serves the configured ports by routing to them.
   every replica's, each sample labelled `replica` and `gpu`.  See
   [Launcher](#launcher) below.
 - **Failures.** A replica that exits is restarted after a backoff: 1 s,
-  doubling to 30 s, and reset once it is ready.  A replica whose `/readyz`
-  keeps failing for a minute after it was ready is stopped and restarted; that
-  is a dispatcher that gave up on a failing engine.  Requests in flight on a
+  doubling to 30 s, and reset once it is ready.  A replica whose engine can no
+  longer serve exits by itself (see
+  [When the engine fails](#when-the-engine-fails)), and one whose `/readyz`
+  keeps failing for a minute after it was ready is stopped and restarted.  Requests in flight on a
   replica that dies fail, as they would without the launcher.  So may an HTTP
   request routed to it in the moment before its exit is seen.  A gRPC call
   whose replica refuses the connection is sent to another replica instead.  If
@@ -1142,7 +1189,7 @@ the server's problem to see.
 | `oasr_engine_{running,waiting}` | gauge | Engine-reported queue depth. `running` includes parked AR generations. |
 | `oasr_engine_outputs_total` | counter | `RequestOutput`s returned by `step()`. |
 | `oasr_requests_{admitted,rejected,busy}_total` | counter | Accepted / rejected at admission (invalid options, mode mismatch) / refused at `--max-concurrent-requests`. |
-| `oasr_engine_step_failures_total` | counter | `step()` raised. Three consecutive failures stop the readiness heartbeat, so `/readyz` and the gRPC health check go NotServing and a load balancer drains the process. |
+| `oasr_engine_step_failures_total` | counter | Steps that raised, or that failed every request they finished for an engine reason. Three in a row make the engine *wedged*: `/readyz` and the gRPC health check go NotServing and it is sent nothing. |
 | `oasr_requests_cancelled_total` | counter | Requests aborted before completion — almost always a client disconnect. A rising count next to a flat `oasr_engine_outputs_total` means clients are giving up before the engine answers. |
 | `oasr_requests_failed_total{stage}` | counter | Requests the engine finished with an error, labelled by the stage that failed (`offline_prep`, `vad`, `offline_forward`, `offline_oom`, `prefill_oom`, `decode_step`, `decode_oom`, `streaming_forward`, `streaming_features`). Distinct from `oasr_engine_step_failures_total`: this one means the executor *contained* the failure to the requests responsible and kept ticking, so a rising count here with a flat step-failure count is isolation working, not an outage. |
 | `oasr_events_{dropped,deferred}_total` | counter | Per-request channel was full. *Dropped*: a partial with no speech transition, which is harmless because the next one supersedes it (also counted when a queued partial is folded into a newer one). *Deferred*: an event that must still arrive — the **terminal**, or a partial carrying `speech_started` / `speech_stopped` — queued for in-order delivery, with everything after it queued behind it. Sustained non-zero here means clients are reading slower than the engine emits. |
@@ -1259,7 +1306,7 @@ sum by (engine) (oasr_engine_kv_blocks_used)
 # Already truncating them — transcripts are being cut short.
 sum(rate(oasr_engine_kv_exhausted_total[5m]))                     > 0
 
-# The engine is wedged. Three in a row already flips /readyz; alert before that.
+# The engine is failing its steps. Three in a row already flips /readyz; alert before that.
 sum(rate(oasr_engine_step_failures_total[5m]))                    > 0
 
 # Clients cannot keep up with the engine, and an event that must arrive (a
@@ -1285,6 +1332,50 @@ above are therefore over absent series: they return *no data* rather than `0`
 and simply never fire, which is the behaviour you want but is indistinguishable
 from a broken query when you test it by hand.
 
+## Access
+
+The server listens on **this machine only** by default
+(`--http-bind 127.0.0.1:8080`, `--grpc-bind 127.0.0.1:50051`), because it has no
+access control unless you give it one. To serve other machines, choose the
+address and set a key:
+
+```bash
+OASR_API_KEY="$(openssl rand -hex 32)" \
+    oasr-server --ckpt-dir /path/to/ckpt --http-bind 0.0.0.0:8080 --grpc-bind 0.0.0.0:50051
+```
+
+| Setting | Default | Effect |
+|---|---|---|
+| `--http-bind` / `OASR_HTTP_BIND` | `127.0.0.1:8080` | Where the HTTP listener answers. The container image sets `0.0.0.0:8080`: a container's loopback reaches nobody. |
+| `--grpc-bind` / `OASR_GRPC_BIND` | `127.0.0.1:50051` | The same, for gRPC. |
+| `--api-key` / `OASR_API_KEY` | *(unset)* | Require this key on every request. Prefer the environment variable: a flag is visible to every user of the machine. |
+
+With a key set:
+
+- HTTP and the realtime WebSocket take `Authorization: Bearer <key>`, as
+  OpenAI's clients send it. A browser, which cannot set a header on a WebSocket,
+  offers the subprotocol `openai-insecure-api-key.<key>` instead.
+- gRPC takes `authorization: Bearer <key>` metadata on the Speech service.
+- A request without it, or with another, is `401` (`error.code` is
+  `invalid_api_key`) / `UNAUTHENTICATED`, before any of its body is read.
+- `/healthz`, `/readyz` and the gRPC health service stay open: whatever
+  restarts the server has to be able to ask whether it is up. `/metrics` and
+  `/v1/models` ask for the key.
+
+`oasr transcribe`, `OASRClient(api_key=...)` and the examples read
+`OASR_API_KEY` and send it. Under `--gpus` the replicas check the key on what
+the launcher forwards, and the launcher asks for it on its own `/metrics`.
+
+Without a key, a server bound beyond the loopback logs a warning at start-up
+and answers anyone who can reach it. That is a legitimate way to run it --
+behind a proxy that authenticates, or on a private network -- and it should be a
+decision.
+
+**Transcripts are not logged.** The line that reports a request carries
+`transcript_chars` and `transcript=[not logged]`: reading the logs is not
+reading what was said. `--log-transcripts` puts the text back, for debugging a
+deployment whose logs are as private as its audio.
+
 ## Limits, timeouts and shutdown
 
 Every bound below is explicit and logged at startup (`"serving limits"`), because
@@ -1293,6 +1384,7 @@ the defaults that bit hardest were the ones nobody had written down.
 | Flag | Default | What it bounds |
 |---|---|---|
 | `--max-audio-mib` | `256` | Largest audio payload per request. Drives **both** the HTTP body cap (including the multipart routes) and gRPC's `max_decoding_message_size`. One number, because tonic's undeclared 4 MiB default against HTTP's 256 MiB meant the same ~2-minute clip was accepted on REST and rejected on the surface this doc recommends for offline throughput — and axum's own 2 MiB multipart default would have reintroduced exactly that asymmetry on the upload routes. |
+| `--max-buffered-audio-mib` | `4096` | Most audio the server holds **at once**, across every request: uploads being received plus decoded waveforms waiting for the engine. The two limits above bound one request; without this one their product was the bound (256 requests of 256 MiB uploaded and 0.9 GiB decoded each). An upload reserves its `Content-Length` before its body is read, and a request that does not fit is answered `503` with `Retry-After: 1` (gRPC: `RESOURCE_EXHAUSTED`) rather than read, decoded and then refused. A compressed upload's waveform is reserved from an estimate and corrected once decoded. One request larger than the whole budget is still served, alone. `0` disables. |
 | `--max-audio-seconds` | `14400` (4 h) | Longest **decoded** waveform. A separate bound because a compressed container breaks the relationship between body bytes and audio seconds: a few MiB of MP3 is hours of waveform, allocated before anything could notice. Exceeding it is `413`, never a truncated transcript. `0` disables. |
 | `--max-concurrent-decodes` | the CPU count | Unary requests decoding and resampling their audio at once, shared by both listeners; the rest wait for a slot. Decodes run on tokio's blocking pool rather than the async workers, so the bound is on CPU and on resident waveforms -- each decode holds its audio at the source and the model rate until it finishes. Short raw PCM (or mono 16-bit / float WAV) at the model's rate bypasses the pool (see above). A decoder that panics on some input fails that request with `500` / `INTERNAL`. Minimum `1`. |
 | `--served-model-name` | *(unset)* | Names the OpenAI surface's `model` field must match. Unset accepts any name — what makes a client hardcoded to `whisper-1` work after a base-URL change. Set, an unknown name is `404`. Repeatable. |
@@ -1302,6 +1394,9 @@ the defaults that bit hardest were the ones nobody had written down.
 | `--max-inflight-connections` | `4 x --max-concurrent-requests` | Requests the **process** handles at once, one budget for both listeners; the rest queue (and are eventually cut off by the timeout). A unary request takes a permit for its life, which on HTTP lasts until its response has been sent, so a `stream=true` upload holds it until its last event; a `/v1/realtime` session or a gRPC `StreamingRecognize` holds one for its whole life and is refused when none is free (`503` / `RESOURCE_EXHAUSTED`), because a stream parked for a permit would sit outside every other bound. On HTTP the permit is taken before the body is read, so it also bounds resident bodies; on gRPC tonic has already read the message (`--max-audio-mib`) when the handler takes it. `/healthz`, `/readyz`, `/metrics` and the gRPC health service are **exempt** — a saturated server must still answer its own probes. `0` disables. |
 | `--max-waiting-streams` | `16` | Streaming only: live streams a worker accepts beyond its slots (`--max-batch-size`) before refusing new ones with `503` / `RESOURCE_EXHAUSTED`. A stream past the slots waits for one to free while its audio keeps arriving, so it falls behind real time with nothing telling the client; a refusal lets a load balancer place it elsewhere. The worker's cap is `min(--max-concurrent-requests, slots + this)`. |
 | `--shutdown-grace-secs` | `10` | How long in-flight work — requests, RPCs and realtime sessions — gets to finish after SIGTERM/SIGINT before what is left is cut. |
+| `--engine-stall-secs` | `300` | How long one engine step may run before the engine counts as hung and is sent nothing. Keep it above your slowest step: a kernel family compiling on a cold cache takes minutes. |
+| `--engine-unready-exit-secs` | `60` | How long the server keeps running with no engine able to serve (wedged or stalled) before it exits with a failure status. `0` never exits for that. A dead engine does not wait for it. |
+| `--health-check-interval-secs` | `10` | How often an idle engine runs one kernel on its device, so a GPU lost between requests is found before the next client. `0` turns the check off. |
 | `--listen-backlog` | `4096` | Accept-queue depth of both listeners (`listen(2)`; the kernel caps it at `net.core.somaxconn`). tokio's and std's `bind` use 128, and past it the kernel drops a new connection's SYN, which the client resends only after Linux's 1 s initial retransmission timeout — so a burst of reconnecting clients bigger than the queue turned into a second of latency for whichever requests did not fit. |
 
 The dispatcher's command channel is derived from `--max-concurrent-requests`
@@ -1327,6 +1422,42 @@ buffers several times the admissible work, each up to `--max-audio-mib`.
    staging buffers and any parked decoder KV.  The process exits after that,
    not under it.
 
+### When the engine fails
+
+The engine answers a failure per request, so one bad batch costs its own
+requests and nothing else.  Three conditions are not that, and each takes the
+engine out of service rather than letting it answer every request with an error:
+
+| State | What it is | How it is detected | What happens |
+|---|---|---|---|
+| **dead** | The device no longer runs kernels: a device-side assert, an illegal address, a lost GPU. CUDA does not recover from these within a process. | After any step that failed a request, the engine runs one kernel on its device and waits for it. While idle, the dispatcher does the same every `--health-check-interval-secs`. | The engine is sent nothing more, `/healthz` and `/readyz` answer 503 with the reason, and the server drains and **exits with status 1** at once, without tearing the engine down. |
+| **wedged** | Three steps in a row raised, or failed every request they finished for a reason that is the engine's (not out of memory, and not the request's own audio). The device still answers. | Counted by the dispatcher. | `/readyz` answers 503 and the engine is sent nothing new. A step that then succeeds, for a stream it still holds, clears it. |
+| **stalled** | One step has been running for longer than `--engine-stall-secs`. | The age of the step in progress. | `/readyz` answers 503. |
+
+A server with no engine able to serve for `--engine-unready-exit-secs` (60 by
+default; 0 keeps it running) exits with a failure status too.  Readiness follows
+the step in progress against the stall bound, not how recently a step ended, so
+a long step -- a kernel family compiling on a cold cache takes minutes -- leaves
+a working server ready.
+
+Requests in flight when an engine dies are answered with an error (`500` /
+`INTERNAL`); a stream or realtime session ends with an error status or event,
+never with an empty transcript reported as success.
+
+A dead device is left as it is. PyTorch ends the process, from inside a
+destructor, at the first page-locked buffer freed on a dead CUDA context, so
+the server stops the engine's teardown, answers what is in flight and exits
+directly ([engine.md § A device that has died](engine.md#a-device-that-has-died)).
+That same behaviour of PyTorch's can get there first: a buffer released on the
+ordinary path, between the fault and the first call that reports it, ends the
+process with status 134 and closes the connections in flight. Either way the
+server does not stay up, and a supervisor should restart it on any failure
+status.
+
+The ports are bound before the engine loads, so a port already in use fails the
+start in milliseconds.  While it loads, `/healthz` answers 200, `/readyz` 503,
+and every other HTTP route 503 with `Retry-After`.
+
 **Client disconnects cancel.**  All three request handles — streaming, offline
 streaming, and the unary one behind HTTP `speech:recognize` / gRPC `Recognize` —
 cancel their engine request when the handler future is dropped.  Watch
@@ -1344,15 +1475,20 @@ or is abandoned while the command channel is full, leaves nothing behind either.
 - For local development, a single process pinned to one GPU keeps things
   simple; multi-GPU scale is `--gpus` (see
   [Multi-GPU topology](#multi-gpu-topology)).
-- If the engine OOMs or panics mid-step, the process exits non-zero.  Use a
-  process manager (systemd, supervisord, k8s) to restart it.  Under `--gpus`
-  the launcher restarts the replica itself, and only the launcher needs one.
+- Run the server under a process manager (systemd, supervisord, k8s) that
+  restarts it on a failure status: that is how it recovers from an engine that
+  can no longer serve (see [When the engine fails](#when-the-engine-fails)).
+  An out-of-memory batch is not that: its requests are refused and the server
+  keeps running.  Under `--gpus` the launcher restarts the replica itself, and
+  only the launcher needs a manager.
 
 ## Out of scope (v1)
 
-- AuthN/AuthZ — rely on a network policy or reverse proxy. An `Authorization`
-  header is accepted and forwarded by the clients so a proxy can enforce one;
-  the server itself does not check it.
+- Users, roles and per-key limits. The server checks **one** API key
+  ([Access](#access)); anything finer belongs to a proxy in front of it.
+- TLS. The listeners speak plain HTTP and HTTP/2: terminate TLS in a proxy or
+  a mesh, and with an API key, do — a key sent over plain HTTP crosses the
+  network in the clear.
 - Cross-host engine fleets — single-host only at the binary level; clusters
   go through your LB.
 - **Opus**, AMR, AMR-WB and Speex — see [Audio formats](#audio-formats). Every

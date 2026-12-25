@@ -82,7 +82,10 @@ pub async fn run(cli: Cli, argv: Vec<OsString>, relaunch: SelfCommand) -> Result
     let run_dir = RunDir::create()?;
     let replicas: Vec<Arc<Replica>> = specs.into_iter().map(Replica::new).collect();
     let client = router::proxy_client();
-    let router = Arc::new(Router::new(replicas.clone(), client.clone(), prometheus));
+    crate::warn_if_open_to_the_network(&cli);
+    let router = Arc::new(
+        Router::new(replicas.clone(), client.clone(), prometheus).with_api_key(cli.api_key()),
+    );
 
     // A replica drains for `--shutdown-grace-secs`, stops its engines, and
     // gives the cut sessions a moment on either side.

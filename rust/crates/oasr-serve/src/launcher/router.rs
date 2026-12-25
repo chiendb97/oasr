@@ -228,6 +228,10 @@ pub struct Router {
     draining: AtomicBool,
     pub tunnels: Arc<Tunnels>,
     prometheus: Option<PrometheusHandle>,
+    /// The server's API key.  The replicas check it on what is forwarded to
+    /// them; this is for what the launcher answers itself (`/metrics`), and
+    /// for presenting when it scrapes theirs.
+    api_key: Option<oasr_wire::auth::ApiKey>,
     no_replica: Counter,
     replica_error: Counter,
 }
@@ -245,9 +249,17 @@ impl Router {
             draining: AtomicBool::new(false),
             tunnels: Arc::default(),
             prometheus,
+            api_key: None,
             no_replica: metrics::counter!(ROUTER_UNROUTED, label::REASON => "no_replica"),
             replica_error: metrics::counter!(ROUTER_UNROUTED, label::REASON => "replica_error"),
         }
+    }
+
+    /// Ask for `key` on the launcher's own `/metrics`, and present it to the
+    /// replicas when scraping theirs.
+    pub fn with_api_key(mut self, key: Option<oasr_wire::auth::ApiKey>) -> Self {
+        self.api_key = key;
+        self
     }
 
     /// Stop reporting ready: a shutdown has begun.
@@ -296,7 +308,20 @@ impl Router {
                     text(StatusCode::SERVICE_UNAVAILABLE, "not ready")
                 }
             }
-            (&Method::GET, "/metrics") => self.render_metrics().await,
+            (&Method::GET, "/metrics") => {
+                let presented = req
+                    .headers()
+                    .get(hyper::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok());
+                match &self.api_key {
+                    Some(key) if !key.permits_authorization(presented) => text(
+                        StatusCode::UNAUTHORIZED,
+                        "missing or incorrect API key: send it as 'Authorization: Bearer <key>'",
+                    ),
+                    _ => self.render_metrics().await,
+                }
+            }
+            // Everything else is a replica's to answer, key check included.
             _ => self.forward_http(req).await,
         })
     }
@@ -399,10 +424,11 @@ impl Router {
         let fetches = self.replicas.iter().filter_map(|r| {
             let addrs = r.addrs()?;
             let client = self.client.clone();
+            let authorization = self.api_key.as_ref().map(|key| key.authorization());
             Some(async move {
                 let got = tokio::time::timeout(
                     METRICS_FETCH_TIMEOUT,
-                    get_text(&client, addrs.http, "/metrics"),
+                    get_text_as(&client, addrs.http, "/metrics", authorization.as_deref()),
                 )
                 .await
                 .unwrap_or_else(|_| Err("timed out".into()));
@@ -445,13 +471,28 @@ impl Router {
 }
 
 /// `GET http://{addr}{path}` with a 200 required, as text.
+#[cfg(test)]
 pub async fn get_text(
     client: &ProxyClient,
     addr: SocketAddr,
     path: &str,
 ) -> Result<String, BoxError> {
+    get_text_as(client, addr, path, None).await
+}
+
+/// [`get_text`], presenting `authorization` when the replica asks for a key.
+pub async fn get_text_as(
+    client: &ProxyClient,
+    addr: SocketAddr,
+    path: &str,
+    authorization: Option<&str>,
+) -> Result<String, BoxError> {
     let uri: Uri = format!("http://{addr}{path}").parse()?;
-    let req = Request::get(uri).body(empty())?;
+    let mut req = Request::get(uri);
+    if let Some(value) = authorization {
+        req = req.header(hyper::header::AUTHORIZATION, value);
+    }
+    let req = req.body(empty())?;
     let resp = client.request(req).await?;
     let status = resp.status();
     let body = resp.into_body().collect().await?.to_bytes();

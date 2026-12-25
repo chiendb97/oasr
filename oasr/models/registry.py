@@ -362,6 +362,15 @@ def check_load_report(report: Optional[LoadReport], converter: Any, arch: str) -
         return any(key.startswith(p) or f".{p}" in key for p in expected)
 
     unexpected = [k for k in report.dropped if not _is_expected(k)]
+    required: Mapping[str, str] = getattr(converter, "required_prefixes", {})
+    for prefix, why in required.items():
+        hit = [k for k in unexpected if k.startswith(prefix)]
+        if hit:
+            raise ValueError(
+                f"the {arch} model was built without the layer the checkpoint's "
+                f"{len(hit)} {prefix + '*'!r} tensors belong to ({hit[:3]}), so they "
+                f"were dropped: {why}."
+            )
     if len(unexpected) < len(report.dropped):
         logger.debug(
             "%s: %d expected-unused checkpoint tensors skipped (%s)",

@@ -83,6 +83,10 @@ class TranscriptEvent:
     text: str
     delta: str = ""
     is_final: bool = False
+    #: On the final event, why decoding stopped when that is worth knowing:
+    #: ``"length"`` for a transcript cut at a decoder limit.  ``None`` for an
+    #: ordinary end.
+    finish_reason: Optional[str] = None
 
 
 def _read_audio(audio: AudioSource) -> Tuple[str, bytes]:
@@ -142,6 +146,25 @@ def _form(
     for g in timestamp_granularities or ():
         parts.append(("timestamp_granularities[]", g))
     return parts
+
+
+def _form_data(parts: List[Tuple[str, str]]) -> Dict[str, Union[str, List[str]]]:
+    """*parts* as httpx's ``data=``: a repeated field becomes a list under its name.
+
+    ``data=`` must be a mapping beside ``files=``, and ``dict(parts)`` keeps one
+    value per key: asking for ``["word", "segment"]`` sent ``segment`` alone.
+    httpx writes a list value as one form field per element.
+    """
+    data: Dict[str, Union[str, List[str]]] = {}
+    for name, value in parts:
+        seen = data.get(name)
+        if seen is None:
+            data[name] = value
+        elif isinstance(seen, list):
+            seen.append(value)
+        else:
+            data[name] = [seen, value]
+    return data
 
 
 def _to_transcription(status: int, content_type: str, body: bytes) -> Transcription:
@@ -315,7 +338,7 @@ class OASRClient(_BaseClient):
                 self._url(path),
                 headers=self._headers(),
                 files={"file": (filename, blob)},
-                data=dict(_form(**kwargs)),
+                data=_form_data(_form(**kwargs)),
                 timeout=timeout if timeout is not None else self.timeout,
             )
         except httpx.HTTPError as exc:
@@ -397,7 +420,7 @@ class AsyncOASRClient(_BaseClient):
                     self._url(path),
                     headers=self._headers(),
                     files={"file": (filename, blob)},
-                    data=dict(_form(**kwargs)),
+                    data=_form_data(_form(**kwargs)),
                 )
             except httpx.HTTPError as exc:
                 raise OASRClientError(f"could not reach {self.base_url}: {exc}") from exc
@@ -482,8 +505,17 @@ class AsyncOASRClient(_BaseClient):
                         text = event["text"] if "text" in event else text + delta
                         yield TranscriptEvent(text=text, delta=delta, is_final=False)
                     elif kind.endswith("input_audio_transcription.completed"):
+                        reason = event.get("finish_reason")
+                        if reason == "error":
+                            # A server that predates the `error` event for this
+                            # sent the failure as an empty completed transcript.
+                            raise OASRClientError(
+                                "realtime session failed: the engine could not decode it"
+                            )
                         text = event.get("transcript", text)
-                        yield TranscriptEvent(text=text, delta="", is_final=True)
+                        yield TranscriptEvent(
+                            text=text, delta="", is_final=True, finish_reason=reason
+                        )
                         return
                     elif kind == "error":
                         detail = event.get("error", {})

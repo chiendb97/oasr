@@ -19,9 +19,10 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use futures::StreamExt; // `chain`
-use oasr_asr::DecodePool;
+use oasr_asr::{AudioBudget, DecodePool};
 use oasr_engine_client::EnginePool;
 use oasr_server_http::{build_router, RouterLimits, ServerState, ServiceMode};
+use oasr_wire::auth::ApiKey;
 use serde_json::Value;
 use tower::ServiceExt; // `oneshot`
 
@@ -810,4 +811,276 @@ async fn a_request_refused_before_its_submit_leaves_no_intake() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(pool.intake(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The API key
+// ---------------------------------------------------------------------------
+
+const KEY: &str = "s3cret-key";
+
+fn keyed_router() -> axum::Router {
+    build_router(
+        state(ServiceMode::Offline, &[]),
+        RouterLimits {
+            api_key: ApiKey::new(KEY),
+            ..RouterLimits::default()
+        },
+    )
+}
+
+fn get(path: &str, authorization: Option<&str>) -> Request<Body> {
+    let mut request = Request::builder().method("GET").uri(path);
+    if let Some(value) = authorization {
+        request = request.header(header::AUTHORIZATION, value);
+    }
+    request.body(Body::empty()).expect("build request")
+}
+
+/// A body that records whether anything asked for it, with a length declared.
+fn unread_body(len: usize) -> (Body, Arc<std::sync::atomic::AtomicBool>) {
+    let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&polled);
+    let chunks = futures::stream::once(async move {
+        seen.store(true, std::sync::atomic::Ordering::Release);
+        Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![0u8; len]))
+    });
+    (Body::from_stream(chunks), polled)
+}
+
+/// Everything that reads audio, returns a transcript or describes the
+/// deployment.  The server had no access control at all: whoever could reach
+/// the port could use the GPU and read the model's name and the host's metrics.
+#[tokio::test]
+async fn every_route_but_the_probes_asks_for_the_key() {
+    let audio = wav(1_600);
+    let requests: Vec<(&str, Request<Body>)> = vec![
+        ("/v1/models", get("/v1/models", None)),
+        ("/metrics", get("/metrics", None)),
+        ("/v1/realtime", get("/v1/realtime", None)),
+        (
+            "/v1/audio/transcriptions",
+            upload(
+                "/v1/audio/transcriptions",
+                &[],
+                Some(("a.wav", "audio/wav", &audio)),
+            ),
+        ),
+        (
+            "/v1/audio/translations",
+            upload(
+                "/v1/audio/translations",
+                &[],
+                Some(("a.wav", "audio/wav", &audio)),
+            ),
+        ),
+        (
+            "/v1/speech:recognize",
+            raw_body("/v1/speech:recognize?encoding=WAV", &audio),
+        ),
+    ];
+    for (path, request) in requests {
+        let response = keyed_router()
+            .oneshot(request)
+            .await
+            .expect("router response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(
+            response.headers()[header::WWW_AUTHENTICATE],
+            "Bearer",
+            "{path}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let error = &json(&String::from_utf8_lossy(&body))["error"];
+        assert_eq!(error["code"], "invalid_api_key", "{path}");
+        assert_eq!(error["type"], "invalid_request_error", "{path}");
+    }
+}
+
+/// Whatever restarts the server has to be able to ask whether it is up.
+#[tokio::test]
+async fn the_probes_answer_without_it() {
+    let (status, _) = send(keyed_router(), get("/healthz", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    // No workers in this harness: not ready, which is an answer, not a refusal.
+    let (status, body) = send(keyed_router(), get("/readyz", None)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.starts_with("not ready"), "{body}");
+}
+
+#[tokio::test]
+async fn only_the_right_key_is_let_in() {
+    let bearer = format!("Bearer {KEY}");
+    let (status, body) = send(keyed_router(), get("/v1/models", Some(&bearer))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for wrong in ["Bearer s3cret-ke", "Bearer", KEY, "Basic czNjcmV0LWtleQ=="] {
+        let (status, _) = send(keyed_router(), get("/v1/models", Some(wrong))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{wrong:?} was let in");
+    }
+}
+
+/// A browser cannot set a header on a WebSocket, so it presents the key the
+/// way OpenAI's realtime clients do: as a subprotocol.
+#[tokio::test]
+async fn a_websocket_may_present_the_key_as_a_subprotocol() {
+    let offered = format!("realtime, openai-insecure-api-key.{KEY}");
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/realtime")
+        .header(header::SEC_WEBSOCKET_PROTOCOL, offered)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = send(keyed_router(), request).await;
+    // Past the key: refused, if at all, for not being a WebSocket upgrade.
+    assert_ne!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_upload_without_the_key_is_refused_unread() {
+    let (body, polled) = unread_body(512 * 1024);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/audio/transcriptions")
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .header(header::CONTENT_LENGTH, 512 * 1024)
+        .body(body)
+        .unwrap();
+    let (status, _) = send(keyed_router(), request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        !polled.load(std::sync::atomic::Ordering::Acquire),
+        "half a mebibyte was read from a caller with no key"
+    );
+}
+
+#[tokio::test]
+async fn with_no_key_set_nothing_is_asked() {
+    let (status, _) = send(router(ServiceMode::Offline, &[]), get("/v1/models", None)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+// ---------------------------------------------------------------------------
+// The audio budget
+// ---------------------------------------------------------------------------
+
+fn budgeted(limit: u64) -> (Arc<ServerState>, AudioBudget) {
+    let mut st = state(ServiceMode::Offline, &[]);
+    let budget = AudioBudget::new(limit);
+    Arc::get_mut(&mut st).unwrap().decode_pool = DecodePool::new(2).with_budget(budget.clone());
+    (st, budget)
+}
+
+/// A busy server used to answer 503 only after it had received and decoded the
+/// whole upload.  Each request it then refused had cost it the memory first.
+#[tokio::test]
+async fn an_upload_that_does_not_fit_is_refused_before_it_is_read() {
+    let (st, budget) = budgeted(1 << 20);
+    let _elsewhere = budget.try_reserve((1 << 20) - 1_000).unwrap();
+
+    let (body, polled) = unread_body(64 * 1024);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/audio/transcriptions")
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .header(header::CONTENT_LENGTH, 64 * 1024)
+        .body(body)
+        .unwrap();
+    let response = build_router(st, RouterLimits::default())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("holding too much audio"));
+    assert!(
+        !polled.load(std::sync::atomic::Ordering::Acquire),
+        "the body was read first"
+    );
+    assert_eq!(
+        budget.held(),
+        (1 << 20) - 1_000,
+        "the refusal kept something"
+    );
+}
+
+/// The same route, on the raw-body surface.
+#[tokio::test]
+async fn the_raw_body_route_is_held_to_the_same_budget() {
+    let (st, budget) = budgeted(1 << 20);
+    let _elsewhere = budget.try_reserve((1 << 20) - 1_000).unwrap();
+    let audio = wav(16_000);
+    let mut request = raw_body("/v1/speech:recognize?encoding=WAV", &audio);
+    request
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, audio.len().into());
+    let response = build_router(st, RouterLimits::default())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+}
+
+/// A request that fits goes all the way to the submit (which this harness
+/// refuses for having no engine), and gives everything back when it ends.
+#[tokio::test]
+async fn a_request_that_fits_is_served_and_releases_what_it_held() {
+    let (st, budget) = budgeted(8 << 20);
+    let audio = wav(16_000);
+    let mut request = upload(
+        "/v1/audio/transcriptions",
+        &[],
+        Some(("a.wav", "audio/wav", &audio)),
+    );
+    let length = multipart(&[], Some(("a.wav", "audio/wav", &audio))).len();
+    request
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, length.into());
+    let (status, body) = send(build_router(st, RouterLimits::default()), request).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        !body.contains("holding too much audio"),
+        "refused for the budget: {body}"
+    );
+    assert_eq!(budget.held(), 0, "a finished request left audio counted");
+}
+
+/// The upload fits; the waveform it decodes to does not, beside what else is
+/// held.  Refused then, with the same answer -- and nothing left counted.
+#[tokio::test]
+async fn a_waveform_that_does_not_fit_is_refused_after_the_decode() {
+    let audio = wav(16_000); // 32 kB of WAV, 64 kB of waveform
+    let length = multipart(&[], Some(("a.wav", "audio/wav", &audio))).len() as u64;
+    let (st, budget) = budgeted(length + 50_000);
+    let _elsewhere = budget.try_reserve(10_000).unwrap();
+    let mut request = upload(
+        "/v1/audio/transcriptions",
+        &[],
+        Some(("a.wav", "audio/wav", &audio)),
+    );
+    request
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, length.into());
+    let response = build_router(st, RouterLimits::default())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("holding too much audio"));
+    assert_eq!(budget.held(), 10_000);
 }

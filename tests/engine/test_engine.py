@@ -1863,3 +1863,104 @@ def test_long_form_keeps_a_window_that_overflowed():
         [RequestOutput(request_id="clean#0", text="a", tokens=[[1]], finished=True)]
     )
     assert out.search_overflow is None
+
+
+# ---------------------------------------------------------------------------
+# Construction must fail, not degrade
+# ---------------------------------------------------------------------------
+
+
+class TestConstructionFailsRatherThanDegrades:
+    """Two failures used to be logged and survived, and both produced a server
+    that reported ready and then answered every request wrongly."""
+
+    def test_a_tokenizer_that_cannot_be_built_stops_construction(self, tmp_path):
+        """It used to fall back to joining the token ids: ``"12 7 301"`` as the transcript."""
+        from oasr.engine.config import EngineConfig
+        from oasr.engine.engine import ASREngine
+        from oasr.tokenizers import TokenizerSpec
+
+        loaded = SimpleNamespace(
+            feature_spec=None,
+            tokenizer_spec=TokenizerSpec(
+                kind="symbol_table", files={"table": str(tmp_path / "gone")}
+            ),
+        )
+        with pytest.raises(
+            RuntimeError, match="cannot build the checkpoint's 'symbol_table' tokenizer"
+        ):
+            ASREngine._apply_checkpoint_specs(EngineConfig(ckpt_dir=str(tmp_path)), loaded)
+
+    def test_a_checkpoint_without_a_tokenizer_spec_is_still_served(self, tmp_path):
+        from oasr.engine.config import EngineConfig
+        from oasr.engine.engine import ASREngine
+
+        loaded = SimpleNamespace(feature_spec=None, tokenizer_spec=None)
+        assert (
+            ASREngine._apply_checkpoint_specs(EngineConfig(ckpt_dir=str(tmp_path)), loaded) is None
+        )
+
+    def test_a_warm_up_that_failed_on_a_kernel_build_is_fatal(self):
+        """It used to be "Offline prewarm failed (first request will be slow)"."""
+        from oasr.engine.engine import ASREngine
+        from oasr.jit.errors import JitBuildError
+
+        failure = JitBuildError("module 'norm' failed to build earlier in this process")
+        with pytest.raises(JitBuildError, match="failed to build, so the engine cannot serve it"):
+            ASREngine._raise_if_kernel_build_failed(failure)
+
+    def test_any_other_warm_up_failure_is_still_survived(self):
+        from oasr.engine.engine import ASREngine
+
+        assert ASREngine._raise_if_kernel_build_failed(RuntimeError("CUDA out of memory")) is None
+
+
+class TestServiceModeAuto:
+    """The default used to be ``"streaming"``, which refused every offline-only
+    architecture at construction; ``"auto"`` asks the checkpoint."""
+
+    @staticmethod
+    def _resolve(
+        streaming_kind, decode_method=None, capabilities=("ctc", "ctc_aed_rescoring", "aed")
+    ):
+        from oasr.engine.config import EngineConfig
+        from oasr.engine.engine import ASREngine
+
+        model = SimpleNamespace(
+            streaming_kind=streaming_kind,
+            default_decode_type="ctc",
+            capabilities=frozenset(capabilities),
+        )
+        config = EngineConfig(ckpt_dir="unused", decode_method=decode_method)
+        return ASREngine._resolve_service_mode(config, model)
+
+    def test_it_is_the_default(self):
+        from oasr.engine.config import EngineConfig
+
+        assert EngineConfig(ckpt_dir="unused").service_mode == "auto"
+
+    @pytest.mark.parametrize("kind", ["paged", "slot", "stateful"])
+    def test_an_encoder_that_can_stream_streams(self, kind):
+        assert self._resolve(kind) == "streaming"
+
+    def test_an_encoder_with_no_chunk_forward_is_offline(self):
+        assert self._resolve("none") == "offline"
+
+    @pytest.mark.parametrize("decode_method", ["ctc_aed_rescoring", "aed"])
+    def test_a_family_that_reads_the_whole_utterance_is_offline(self, decode_method):
+        """Rescoring consumes hidden states and log-probs; AED is label-synchronous."""
+        assert self._resolve("paged", decode_method) == "offline"
+
+    def test_an_unknown_mode_is_still_refused(self):
+        from oasr.engine.config import EngineConfig
+
+        with pytest.raises(ValueError, match="'auto', 'streaming' or 'offline'"):
+            EngineConfig(ckpt_dir="unused", service_mode="both")
+
+    def test_packing_is_refused_with_streaming_and_deferred_with_auto(self):
+        from oasr.engine.config import EngineConfig
+
+        with pytest.raises(ValueError, match="requires service_mode='offline'"):
+            EngineConfig(ckpt_dir="unused", service_mode="streaming", enable_sequence_packing=True)
+        # Under "auto" the engine checks once the checkpoint has decided.
+        assert EngineConfig(ckpt_dir="unused", enable_sequence_packing=True).service_mode == "auto"

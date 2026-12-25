@@ -274,7 +274,12 @@ class EngineConfig:
 
     # One mode per engine lifecycle.  Request admission rejects a mismatched
     # streaming flag instead of routing it to an inactive executor.
-    service_mode: str = "streaming"
+    # ``"auto"`` lets the checkpoint decide once it is loaded: streaming when its
+    # encoder and the decode family can stream, offline otherwise.  The engine
+    # replaces it with the mode it chose (``ASREngine.service_mode``).  The
+    # default used to be ``"streaming"``, which refused every offline-only
+    # architecture (Whisper, Paraformer, the speech-LLM) at construction.
+    service_mode: str = "auto"
     # Offline-only: prepare waveform metadata on a daemon thread while the
     # previous batch runs.  Results cross into ``step()`` through a queue.
     overlap_admit: bool = False
@@ -576,8 +581,12 @@ class EngineConfig:
     recycle_streaming_history: bool = False
 
     # Split overlong fixed-window inputs into windows of at most one window,
-    # each cut in a pause, and stitch the parallel window results.
-    long_form: bool = False
+    # each cut in a pause, and stitch the parallel window results.  ``None``
+    # (the default) turns it on exactly where it applies: for a frontend with a
+    # fixed window (Whisper's 30 s, shared by Qwen2-Audio), where a longer file
+    # was otherwise refused.  ``False`` keeps that refusal; ``True`` asks for it
+    # by name and warns on a frontend that has no window to split by.
+    long_form: Optional[bool] = None
     # Deprecated and ignored.  Windows used to share this much audio, so the
     # stitcher could drop the words the next one repeated.  They are now cut in
     # pauses and share none: a window that starts or ends mid-word is what made
@@ -642,9 +651,10 @@ class EngineConfig:
         self.vad = VadConfig.coerce(self.vad)
         self.tuning = TuningConfig.coerce(self.tuning)
         self.quantization = QuantizationConfig.coerce(self.quantization)
-        if self.service_mode not in ("streaming", "offline"):
+        if self.service_mode not in ("auto", "streaming", "offline"):
             raise ValueError(
-                f"service_mode must be 'streaming' or 'offline', got " f"{self.service_mode!r}"
+                "service_mode must be 'auto', 'streaming' or 'offline', got "
+                f"{self.service_mode!r}"
             )
         if self.decoder_type not in ("ctc_cuda", "ctc_wfst"):
             raise ValueError(
@@ -721,7 +731,8 @@ class EngineConfig:
                 f"{self.decode_admit_window_ms!r}"
             )
         if self.enable_sequence_packing:
-            if self.service_mode != "offline":
+            # "auto" is checked again by the engine, once it has resolved.
+            if self.service_mode == "streaming":
                 raise ValueError("enable_sequence_packing requires service_mode='offline'")
             if self.max_packed_frames < 1:
                 raise ValueError(

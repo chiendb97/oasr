@@ -9,6 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod auth;
+pub mod privacy;
+
 /// Per-request decoding options forwarded verbatim into the Python engine's
 /// `DecodingOptions` (see `oasr/engine/request.py`).  Every field is
 /// optional; `None` keeps the engine default, so a default-constructed

@@ -981,8 +981,11 @@ def fmha(
     # The CuTeDSL kernel has no per-row sliding window -- its `local` axis is
     # the per-stream `[seqstart_k, seqlen_k)` pair, which is a different thing.
     # Naming a backend means requiring it, so say so rather than quietly
-    # computing something else.
-    if windowed and backend == "cute":
+    # computing something else.  Only where that kernel would run, though: an
+    # fp32 call takes the reference below whatever the lane, and on a part whose
+    # `auto` is this lane (sm_120) refusing it here failed a windowed fp32 call
+    # that every other architecture served.
+    if windowed and backend == "cute" and half:
         raise NotImplementedError(
             "fmha: the CuTeDSL backend has no sliding window; use backend='cxx' "
             "(or 'sdpa'), or express the window as an -inf attn_bias"

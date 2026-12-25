@@ -86,6 +86,15 @@ dependencies = [
     "ninja",
     "filelock>=3.0",
     "packaging>=21.0",
+    # What the documented first commands need: a Hub repo id as --ckpt-dir, the
+    # native checkpoint format, and the tokenizer of every architecture beyond
+    # the symbol-table ones.  They were extras, so a plain `pip install
+    # oasr-server` could not fetch the model the quick start names, and before
+    # the engine refused to start without its tokenizer it answered in token ids.
+    "huggingface_hub>=0.20.0",
+    "safetensors>=0.4.0",
+    "sentencepiece>=0.1.99",
+    "tokenizers>=0.15.0",
 ]
 
 [project.optional-dependencies]
@@ -112,16 +121,10 @@ serving = [
     "httpx>=0.27.0",
     "websockets>=12.0",
 ]
-hub = [
-    # HuggingFace Hub checkpoint download + native-format weights I/O.
-    "huggingface_hub>=0.20.0",
-    "safetensors>=0.4.0",
-]
-tokenizers = [
-    # TokenizerSpec kinds beyond the built-in symbol_table.
-    "sentencepiece>=0.1.99",
-    "tokenizers>=0.15.0",
-]
+# Both are part of the base install now.  The names stay, empty, so an
+# existing `pip install "oasr-server[hub,tokenizers]"` keeps resolving.
+hub = []
+tokenizers = []
 attention = [
     # Optional fused-attention compiler; auto mode falls back when absent. The
     # range matches verified APIs and avoids unreviewed major-version changes.

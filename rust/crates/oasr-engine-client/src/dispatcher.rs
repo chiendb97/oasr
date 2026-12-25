@@ -105,6 +105,22 @@ pub(crate) struct DispatcherShared {
     /// each live handle holds one.
     pub(crate) stop: AtomicBool,
     pub(crate) last_event_at_ms: AtomicU64,
+    /// Anchor for [`Self::busy_since_ms`].
+    pub(crate) epoch: Instant,
+    /// Why this worker can never serve again: its engine's device stopped
+    /// running kernels, or its dispatcher thread ended on its own.  Set once.
+    /// A dead worker takes no requests, and the server exits.
+    pub(crate) dead: OnceLock<String>,
+    /// The failed-step streak has reached its limit and no step has succeeded
+    /// since.  A wedged worker takes no new requests; a step that succeeds
+    /// (one of its streams is still running) clears it.
+    pub(crate) wedged: AtomicBool,
+    /// When the dispatcher entered the engine for the tick in progress, in
+    /// milliseconds since `epoch` plus one; zero between ticks.  A tick is
+    /// allowed to be long -- a cold kernel compile is minutes -- so readiness
+    /// follows the age of the tick in progress against a stall bound, not how
+    /// long ago the last one ended.
+    pub(crate) busy_since_ms: AtomicU64,
     pub(crate) model_info: Mutex<Option<ModelInfo>>,
     pub(crate) router: RouterActor,
     pub(crate) label: String,
@@ -130,6 +146,34 @@ impl DispatcherShared {
         self.intake.get().map_or(0, IntakeShare::upstream)
     }
 
+    /// Record why this worker is dead.  Returns whether this call was the
+    /// first to say so.
+    pub(crate) fn mark_dead(&self, reason: String) -> bool {
+        self.dead.set(reason).is_ok()
+    }
+
+    /// The dispatcher is about to call into the engine.
+    fn enter_engine(&self) {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        self.busy_since_ms.store(now + 1, Ordering::Release);
+    }
+
+    /// The dispatcher is back from the engine.
+    fn leave_engine(&self) {
+        self.busy_since_ms.store(0, Ordering::Release);
+    }
+
+    /// How long the tick in progress has been inside the engine, if one is.
+    pub(crate) fn busy_for(&self) -> Option<Duration> {
+        match self.busy_since_ms.load(Ordering::Acquire) {
+            0 => None,
+            since => {
+                let now = self.epoch.elapsed().as_millis() as u64;
+                Some(Duration::from_millis(now.saturating_sub(since - 1)))
+            }
+        }
+    }
+
     pub(crate) fn new(label: String, model: Option<&ModelInfo>) -> Self {
         let metric_labels = EngineLabels::new(&label, model);
         Self {
@@ -137,6 +181,10 @@ impl DispatcherShared {
             submitted: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             last_event_at_ms: AtomicU64::new(0),
+            epoch: Instant::now(),
+            dead: OnceLock::new(),
+            wedged: AtomicBool::new(false),
+            busy_since_ms: AtomicU64::new(0),
             model_info: Mutex::new(model.cloned()),
             router: RouterActor::new(metric_labels.clone()),
             label,
@@ -185,6 +233,11 @@ pub struct DispatcherConfig {
     /// log a rolling summary every ~2 s at INFO.  Off by default — pure
     /// diagnostics for the service↔engine gap decomposition.
     pub trace_dispatch: bool,
+    /// How long the device may go unexercised before an idle dispatcher asks
+    /// the engine to run one kernel on it (`ASREngine.health_check`).  A GPU
+    /// lost between requests is then found by this check rather than by the
+    /// next client.  ``Duration::ZERO`` turns the check off.
+    pub health_check_interval: Duration,
 }
 
 impl Default for DispatcherConfig {
@@ -201,6 +254,7 @@ impl Default for DispatcherConfig {
             admit_gap: Duration::from_micros(500),
             admit_threshold: 64,
             trace_dispatch: false,
+            health_check_interval: Duration::from_secs(10),
         }
     }
 }
@@ -340,6 +394,7 @@ fn run_dispatcher(
         Ok(()) => (ErrorCode::Shutdown, "the engine is shutting down"),
         Err(_) => {
             error!(label = %shared.label, "dispatcher loop panicked; failing its requests");
+            shared.mark_dead("the engine dispatcher thread panicked".to_owned());
             (ErrorCode::WorkerLost, "the engine dispatcher failed")
         }
     };
@@ -396,6 +451,24 @@ impl Drop for ThreadStateKeeper {
 /// does under `oasr._core`.
 fn wind_down(engine: PyEngine, shared: &DispatcherShared, code: ErrorCode, reason: &str) {
     let rids = shared.router.all_request_ids();
+    if Python::with_gil(|py| PyEngine::dead_reason_locked(&engine.bind_engine(py))).is_some() {
+        // The device is gone.  Nothing the engine holds may be released on it:
+        // PyTorch ends the process, inside a destructor, at the first
+        // page-locked buffer freed on a dead CUDA context.  Tell the requests,
+        // and leave the engine exactly as it is.
+        let n_failed = rids.len();
+        for rid in rids {
+            shared.router.route_blocking(Event::Error {
+                request_id: rid,
+                code,
+                message: reason.to_owned(),
+            });
+        }
+        shared.load.store(0, Ordering::Relaxed);
+        std::mem::forget(engine);
+        info!(label = %shared.label, n_failed, "dispatcher stopped; dead engine left in place");
+        return;
+    }
     let shut = Python::with_gil(|py| {
         let bound = engine.bind_engine(py);
         for rid in &rids {
@@ -462,6 +535,11 @@ fn dispatch_loop(
     let mut upstream_reports =
         Python::with_gil(|py| PyEngine::reports_upstream_waiting(&engine.bind_engine(py)));
     let mut upstream_sent: u32 = 0;
+    // The idle device check, and when the device last proved itself: a step
+    // that ran and failed nothing, or the check itself.
+    let has_health_check =
+        Python::with_gil(|py| PyEngine::has_health_check(&engine.bind_engine(py)));
+    let mut device_ok_at = Instant::now();
 
     loop {
         if shared.stop.load(Ordering::Acquire) {
@@ -573,8 +651,19 @@ fn dispatch_loop(
         tick_events.clear();
         admit_batch.clear();
         let tick_t0 = Instant::now();
+        shared.enter_engine();
         #[allow(clippy::type_complexity)]
-        let (running, waiting, t_admit, t_step, t_extract, n_out, stepped, step_failed): (
+        let (
+            running,
+            waiting,
+            t_admit,
+            t_step,
+            t_extract,
+            n_out,
+            stepped,
+            step_failed,
+            engine_dead,
+        ): (
             u32,
             u32,
             Duration,
@@ -583,6 +672,7 @@ fn dispatch_loop(
             u64,
             bool,
             bool,
+            Option<String>,
         ) = Python::with_gil(|py| {
             let bound = engine.bind_engine(py);
 
@@ -643,7 +733,12 @@ fn dispatch_loop(
             // nothing running, but skipping it saves a Python call on each
             // truly-idle tick.
             let (running, waiting) = PyEngine::load_locked(&bound);
-            let pending = running > 0 || waiting > 0;
+            // A dead engine is not stepped again.  It still counts the
+            // requests it held -- nothing of theirs may be released on a dead
+            // device -- and every one of them was answered when it died, so
+            // stepping would only raise the same error a few hundred times a
+            // second until the server has drained.
+            let pending = (running > 0 || waiting > 0) && shared.dead.get().is_none();
             let mut t_step = Duration::ZERO;
             let mut t_extract = Duration::ZERO;
             let mut n_out = 0u64;
@@ -656,7 +751,21 @@ fn dispatch_loop(
                         n_out = list.len() as u64;
                         let extract_t0 = Instant::now();
                         match PyEngine::extract_events(&list, &shared.metric_labels) {
-                            Ok(events) => tick_events.extend(events),
+                            Ok(events) => {
+                                // Each request was answered by the engine, so
+                                // nothing is aborted here.  But a step that
+                                // failed every request it finished, for a
+                                // reason that is the engine's, served nobody:
+                                // it counts toward the wedged-engine streak
+                                // exactly as a step that raised.  Asked only
+                                // when a request did fail.
+                                if events.iter().any(failed_final)
+                                    && PyEngine::failed_everything_locked(&bound)
+                                {
+                                    step_failed = true;
+                                }
+                                tick_events.extend(events)
+                            }
                             Err(e) => {
                                 let rids = shared.router.all_request_ids();
                                 error!(label = %shared.label, n_affected = rids.len(), "engine.step extract failed: {e}");
@@ -721,6 +830,13 @@ fn dispatch_loop(
 
             // Refresh load after step (terminal events drop in-flight count).
             let (running, waiting) = PyEngine::load_locked(&bound);
+            // A failed step is either a step that failed or an engine that is
+            // gone; the engine knows which (it probed its device).
+            let engine_dead = if step_failed {
+                PyEngine::dead_reason_locked(&bound)
+            } else {
+                None
+            };
 
             (
                 running,
@@ -731,8 +847,13 @@ fn dispatch_loop(
                 n_out,
                 pending,
                 step_failed,
+                engine_dead,
             )
         });
+        shared.leave_engine();
+        if let Some(reason) = engine_dead {
+            report_dead(shared, reason);
+        }
 
         let t_tick = tick_t0.elapsed();
 
@@ -829,8 +950,11 @@ fn dispatch_loop(
                 info!(label = %shared.label, "engine.step recovered; marking ready again");
             }
             consecutive_step_failures = 0;
+            device_ok_at = Instant::now();
         }
-        let healthy = consecutive_step_failures < MAX_CONSECUTIVE_STEP_FAILURES;
+        let wedged = consecutive_step_failures >= MAX_CONSECUTIVE_STEP_FAILURES;
+        shared.wedged.store(wedged, Ordering::Release);
+        let healthy = !wedged && shared.dead.get().is_none();
 
         // ---- Refresh load + heartbeat ----
         shared.load.store(running + waiting, Ordering::Relaxed);
@@ -861,8 +985,29 @@ fn dispatch_loop(
         // Block on the channel when idle or when an in-flight tick did no work.
         // Timeouts refresh the heartbeat and bound backoff; `NO_WORK_TICK_MAX`
         // prevents compute-heavy ticks with no output from qualifying.
-        let idle = !received_any && running == 0 && waiting == 0;
+        let idle = !received_any && ((running == 0 && waiting == 0) || shared.dead.get().is_some());
         let spinning = did_nothing(received_any, n_out, t_tick);
+        // ---- Idle device check ----
+        //
+        // A step is what shows that the device still runs kernels, and an idle
+        // engine takes none: a GPU lost overnight is otherwise found by the
+        // first client of the morning, on a server that reported ready all
+        // night.  One kernel, on the thread and under the lock a step uses.
+        if idle
+            && has_health_check
+            && !cfg.health_check_interval.is_zero()
+            && shared.dead.get().is_none()
+            && device_ok_at.elapsed() >= cfg.health_check_interval
+        {
+            shared.enter_engine();
+            let failure =
+                Python::with_gil(|py| PyEngine::health_check_locked(&engine.bind_engine(py)));
+            shared.leave_engine();
+            device_ok_at = Instant::now();
+            if let Some(reason) = failure {
+                report_dead(shared, reason);
+            }
+        }
         if idle || spinning {
             let wait = if idle {
                 IDLE_RECV_TIMEOUT
@@ -882,6 +1027,23 @@ fn dispatch_loop(
             // Loop back — the next iteration's try_recv drain will top up
             // `envs` with any siblings already in the channel.
         }
+    }
+}
+
+/// Whether `event` ends a request with an engine error.
+fn failed_final(event: &Event) -> bool {
+    matches!(event, Event::Final { finish_reason: Some(reason), .. } if reason == "error")
+}
+
+/// The engine has said it can never serve again.  Logged once; from here the
+/// pool sends this worker nothing and the server's watcher takes the process
+/// down, so a supervisor can start one with a device that works.
+fn report_dead(shared: &DispatcherShared, reason: String) {
+    if shared.mark_dead(reason.clone()) {
+        error!(
+            label = %shared.label,
+            "engine is dead and takes no more requests; the server will exit: {reason}"
+        );
     }
 }
 

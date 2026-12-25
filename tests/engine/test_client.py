@@ -120,6 +120,8 @@ def _multipart_fields(raw: bytes) -> dict:
         body = part.split(b"\r\n\r\n", 1)
         if len(body) == 2:
             fields[name] = body[1].strip(b"\r\n").decode()
+            # Every value of a field sent more than once, in order.
+            fields.setdefault("__all__", {}).setdefault(name, []).append(fields[name])
     return fields
 
 
@@ -182,6 +184,16 @@ class TestRequestShape:
         # subtag, so the client must not silently rewrite the caller's value.
         assert sent["fields"]["language"] == "fr-FR"
         assert sent["fields"]["response_format"] == "json"
+
+    def test_a_repeated_field_is_sent_once_per_value(self, server, wav):
+        """``dict(parts)`` kept one value per key, so asking for word *and*
+        segment timestamps sent ``segment`` alone."""
+        OASRClient(server).transcribe(
+            wav, response_format="verbose_json", timestamp_granularities=["word", "segment"]
+        )
+        sent = _Stub.last["fields"]["__all__"]
+        assert sent["timestamp_granularities[]"] == ["word", "segment"]
+        assert sent["response_format"] == ["verbose_json"]
 
     def test_the_filename_is_forwarded_as_a_container_hint(self, server, tmp_path):
         """The server sniffs the body, but falls back to the filename's
@@ -306,11 +318,15 @@ class TestRealtimeStreaming:
     """
 
     @staticmethod
-    def _run(chunks, **kwargs):
+    def _run(chunks, final=None, **kwargs):
         import asyncio
 
         websockets = pytest.importorskip("websockets")
         seen = {"session": None, "audio": bytearray(), "committed": False}
+        final = final or {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "hello world",
+        }
 
         async def handler(ws):
             async for message in ws:
@@ -327,14 +343,7 @@ class TestRealtimeStreaming:
             # `delta` is the increment and nothing else.
             for delta in ("hello", " world"):
                 await ws.send(_delta(delta))
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "conversation.item.input_audio_transcription.completed",
-                        "transcript": "hello world",
-                    }
-                )
-            )
+            await ws.send(json.dumps(final))
 
         async def go():
             async with websockets.serve(handler, "127.0.0.1", 0) as server:
@@ -358,6 +367,25 @@ class TestRealtimeStreaming:
         assert [e.is_final for e in events] == [False, False, True]
         assert [e.text for e in events] == ["hello", "hello world", "hello world"]
         assert [e.delta for e in events] == ["hello", " world", ""]
+        assert events[-1].finish_reason is None
+
+    def test_a_transcript_cut_at_a_limit_says_so(self):
+        """``finish_reason`` was dropped: a truncated transcript read as a whole one."""
+        completed = "conversation.item.input_audio_transcription.completed"
+        final = {"type": completed, "transcript": "hello", "finish_reason": "length"}
+        events, _ = self._run([b"\x00\x00" * 80], final=final)
+        assert events[-1].is_final and events[-1].finish_reason == "length"
+
+    def test_an_engine_failure_raises_whichever_way_the_server_says_it(self):
+        """As an ``error`` event (this server), or as the empty ``completed``
+        transcript with ``finish_reason="error"`` an older one sent."""
+        completed = "conversation.item.input_audio_transcription.completed"
+        for final in (
+            {"type": "error", "error": {"type": "Internal", "message": "the engine failed"}},
+            {"type": completed, "transcript": "", "finish_reason": "error"},
+        ):
+            with pytest.raises(OASRClientError, match="realtime session failed"):
+                self._run([b"\x00\x00" * 80], final=final)
 
     def test_an_async_chunk_source_works_too(self):
         async def mic():

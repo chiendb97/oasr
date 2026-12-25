@@ -23,6 +23,9 @@ use tokio::time::Instant;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
+use oasr_asr::AudioBudget;
+use oasr_wire::auth::ApiKey;
+
 use crate::realtime::{SessionLimits, SessionTracker};
 use crate::ServerState;
 
@@ -81,6 +84,9 @@ pub struct RouterLimits {
     /// CORS layer at all (the default, and the right one behind a proxy that
     /// owns the policy); `["*"]` allows any.
     pub cors_allow_origins: Vec<String>,
+    /// The key every route but the two probes asks for (`--api-key`).  `None`
+    /// leaves the server open to whoever can reach its address.
+    pub api_key: Option<ApiKey>,
 }
 
 /// Build the axum Router.
@@ -111,10 +117,21 @@ pub fn build_router(state: AppState, limits: RouterLimits) -> Router {
         // below `--max-audio-mib`, and it would reject uploads the raw-body
         // route on the same server accepts.
         .layer(DefaultBodyLimit::max(body_limit));
+    if state.decode_pool.budget().limit().is_some() {
+        // Inside the in-flight permit added below, so a request reserves its
+        // body when it is about to be read, not while it queues for a permit.
+        recognize = recognize.layer(axum::middleware::from_fn_with_state(
+            BodyBudget {
+                budget: state.decode_pool.budget().clone(),
+                max_body_bytes: body_limit as u64,
+            },
+            reserve_body,
+        ));
+    }
     let permits = limits.inflight_permits.clone();
     recognize = bounded(recognize, permits.clone(), limits.request_timeout);
 
-    let mut router = Router::new()
+    let mut protected = Router::new()
         .merge(recognize)
         // Streaming transcription for clients that cannot speak gRPC — every
         // browser, and most scripting clients.  Outside the layers above on
@@ -130,10 +147,17 @@ pub fn build_router(state: AppState, limits: RouterLimits) -> Router {
         )
         // Models.
         .route("/v1/models", get(handle_models))
-        // Operability.
+        .route("/metrics", get(handle_metrics));
+    if let Some(key) = limits.api_key.clone() {
+        // Outside the in-flight budget and the body limit, so a caller without
+        // the key takes no permit and has none of its upload read.
+        protected = protected.layer(axum::middleware::from_fn_with_state(key, require_api_key));
+    }
+    let mut router = protected
+        // The probes, which whatever restarts the server must be able to ask
+        // without a key.
         .route("/healthz", get(handle_health))
         .route("/readyz", get(handle_ready))
-        .route("/metrics", get(handle_metrics))
         .with_state(state);
     if let Some(cors) = cors_layer(&limits.cors_allow_origins) {
         router = router.layer(cors);
@@ -300,20 +324,126 @@ fn cors_layer(origins: &[String]) -> Option<CorsLayer> {
     })
 }
 
-async fn handle_health() -> impl IntoResponse {
-    (StatusCode::OK, "ok")
+/// What a request refused for the audio budget is told to wait, in seconds.
+pub(crate) const AUDIO_BUSY_RETRY_AFTER_SECS: &str = "1";
+
+#[derive(Clone)]
+struct BodyBudget {
+    budget: AudioBudget,
+    /// What a body with no declared length is counted as: the most the route
+    /// will read.
+    max_body_bytes: u64,
 }
 
-/// A heartbeat older than this means the engine is not serving.  The gRPC
-/// health watcher polls the same signal on the same bound, so `/readyz` and
-/// `grpc.health.v1.Health/Check` cannot disagree about this process.
-pub const READY_STALE_AFTER: Duration = Duration::from_secs(5);
+/// Reserve an upload's declared length before any of it is read, and refuse it
+/// with `503` and `Retry-After` when the server already holds as much audio as
+/// it may (`--max-buffered-audio-mib`).
+///
+/// A busy server used to answer `503` only once the whole body had been
+/// received and decoded -- having held, for each request it then refused, up to
+/// `--max-audio-mib` of upload and its waveform.  The reservation lasts until
+/// the handler has answered.
+async fn reserve_body(
+    State(limit): State<BodyBudget>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let declared = request
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let wanted = declared.unwrap_or(limit.max_body_bytes);
+    let Some(held) = limit.budget.try_reserve(wanted) else {
+        return crate::openai::busy_with_audio(&format!(
+            "the server is holding too much audio to read {wanted} more bytes now; retry shortly"
+        ));
+    };
+    // The handler takes the reservation into its decode, where it goes on to
+    // count the waveform.  A handler that never decodes leaves it here, and it
+    // is released when the request has been answered.
+    let hold = BodyHold::new(held);
+    request.extensions_mut().insert(hold.clone());
+    let response = next.run(request).await;
+    drop(hold);
+    response
+}
 
+/// A request's audio reservation, on its way from [`reserve_body`], which made
+/// it before the body was read, to the handler that decodes the body.
+#[derive(Clone, Default)]
+pub struct BodyHold(Arc<std::sync::Mutex<Option<oasr_asr::AudioReservation>>>);
+
+impl BodyHold {
+    fn new(held: oasr_asr::AudioReservation) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(held))))
+    }
+
+    /// The reservation, once: for the decode that will carry it from here.
+    pub fn take(&self) -> Option<oasr_asr::AudioReservation> {
+        self.0.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+/// Let a request through only if it presents the server's API key.
+///
+/// As `Authorization: Bearer <key>`, which is what OpenAI's clients send; or,
+/// on the WebSocket route, as the `openai-insecure-api-key.<key>` subprotocol a
+/// browser uses because it cannot set a header there.  Anything else is a
+/// `401` in OpenAI's error shape, before the body is read.
+async fn require_api_key(State(key): State<ApiKey>, request: Request, next: Next) -> Response {
+    let permitted = {
+        let header = |name| {
+            request
+                .headers()
+                .get(name)
+                .and_then(|value: &HeaderValue| value.to_str().ok())
+        };
+        key.permits_authorization(header(axum::http::header::AUTHORIZATION))
+            || key.permits_ws_protocols(header(axum::http::header::SEC_WEBSOCKET_PROTOCOL))
+    };
+    if permitted {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+        Json(json!({
+            "error": {
+                "message": "Missing or incorrect API key. Send it as \"Authorization: Bearer <key>\".",
+                "type": "invalid_request_error",
+                "param": serde_json::Value::Null,
+                "code": "invalid_api_key",
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Liveness: 200 unless this process can never serve again.
+///
+/// It was a constant 200.  A server whose CUDA context was gone answered it
+/// for ever, so a liveness probe -- the one thing that restarts a container --
+/// never fired.  The server now exits by itself in that state; this is what a
+/// probe sees in the seconds before it does, and what it sees for good when
+/// the exit is turned off.
+async fn handle_health(State(s): State<AppState>) -> impl IntoResponse {
+    match s.pool.fatal() {
+        None => (StatusCode::OK, "ok".to_owned()),
+        Some(reason) => (StatusCode::SERVICE_UNAVAILABLE, format!("{reason}\n")),
+    }
+}
+
+/// Readiness: 200 while some engine can be sent a request.  The gRPC health
+/// watcher polls the same signal, so `/readyz` and `grpc.health.v1.Health/Check`
+/// cannot disagree about this process.
 async fn handle_ready(State(s): State<AppState>) -> impl IntoResponse {
-    if s.pool.any_ready(READY_STALE_AFTER) {
-        (StatusCode::OK, "ready")
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+    match s.pool.not_ready_reason() {
+        None => (StatusCode::OK, "ready".to_owned()),
+        Some(reason) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("not ready: {reason}\n"),
+        ),
     }
 }
 
@@ -335,7 +465,12 @@ async fn handle_metrics(State(s): State<AppState>) -> impl IntoResponse {
 /// actually loaded. One process serves one model, so `data` names it plus any
 /// aliases `--served-model-name` added.
 async fn handle_models(State(s): State<AppState>) -> impl IntoResponse {
-    let mi = s.pool.model_info();
+    // The engine's own view names the checkpoint by its path on this host;
+    // every client can read this route, so it gets the public id instead.
+    let mut mi = serde_json::to_value(s.pool.model_info()).unwrap_or(serde_json::Value::Null);
+    if let Some(info) = mi.as_object_mut() {
+        info.remove("ckpt_dir");
+    }
     let mut ids: Vec<String> = vec![s.model_id.clone()];
     for alias in &s.served_model_names {
         if !ids.contains(alias) {

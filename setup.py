@@ -214,8 +214,18 @@ class CMakeBuild(build_ext):
         ]
 
         torch_prefix = _find_torch_cmake_prefix()
-        if torch_prefix:
-            cmake_args.append(f"-DCMAKE_PREFIX_PATH={torch_prefix}")
+        if not torch_prefix:
+            # Without this, the failure is CMake's `find_package(Torch)` trace,
+            # which names no fix.  torch is not a build requirement on purpose:
+            # _C must be built against the torch it will be loaded beside.
+            raise RuntimeError(
+                "oasr._C links libtorch, and no PyTorch was found in this build "
+                "environment. Install it first, then build without isolation:\n"
+                '    pip install "torch>=2.12,<2.13"\n'
+                "    pip install --no-build-isolation -e .\n"
+                "A released wheel (`pip install oasr-server`) needs neither step."
+            )
+        cmake_args.append(f"-DCMAKE_PREFIX_PATH={torch_prefix}")
 
         build_type = os.environ.get("CMAKE_BUILD_TYPE", "Release")
         cmake_args.append(f"-DCMAKE_BUILD_TYPE={build_type}")
@@ -275,6 +285,11 @@ class CMakeBuild(build_ext):
             env=cmake_env,
         )
 
+
+# egg_info refuses an `egg_base` that does not exist, and a fresh clone or an
+# unpacked sdist has no build/ yet: every build from a clean tree stopped here
+# ("'build' does not exist or is not a directory") before it compiled anything.
+(ROOT / "build").mkdir(exist_ok=True)
 
 setup(
     ext_modules=[CMakeExtension("oasr._C", sourcedir=".")],

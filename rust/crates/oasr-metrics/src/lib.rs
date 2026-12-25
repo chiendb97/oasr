@@ -250,7 +250,7 @@ metrics_table! {
     REQUESTS_BUSY = "oasr_requests_busy_total", Counter, None, None,
         "Requests refused because max_concurrent_requests was reached";
     ENGINE_STEP_FAILURES = "oasr_engine_step_failures_total", Counter, None, None,
-        "ASREngine.step() raised";
+        "Engine steps that raised, or that failed every request they finished for an engine reason";
     REQUESTS_CANCELLED = "oasr_requests_cancelled_total", Counter, None, None,
         "Requests aborted before completion (usually a client disconnect)";
     /// Additionally labelled `{stage}`.
