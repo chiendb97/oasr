@@ -152,6 +152,7 @@ An existing **OpenAI client** works too — see
 | HTTP | `GET /v1/realtime` | **WebSocket** streaming transcription. Binary PCM frames or base64; OpenAI realtime-transcription event names. |
 | HTTP | `POST /v1/speech:recognize` | Google-STT-shaped unary recognition (offline mode). Raw body, config in the query string — the lowest-overhead HTTP path. |
 | HTTP | `GET /v1/models` | Loaded model metadata, in OpenAI's list shape. |
+| HTTP | `GET /openapi.json` | The HTTP routes in OpenAPI 3.1: for a client generator, or a reader. Held to the router by a test: every route, and no other. |
 | HTTP | `GET /healthz` | Liveness. 200 from the moment the port is bound, engine load included; 503 with the reason once the engine can never serve again. |
 | HTTP | `GET /readyz` | Readiness. 200 while an engine can be sent a request; 503 with the reason while it loads and when it is dead, wedged or stalled. See [When the engine fails](#when-the-engine-fails). |
 | HTTP | `GET /metrics` | Prometheus exposition. |
@@ -192,13 +193,19 @@ print(client.audio.transcriptions.create(model="whisper-1", file=open("a.mp3", "
 |---|---|
 | `file` | **Required.** The audio, in any [supported container](#audio-formats). |
 | `model` | Accepted and ignored unless `--served-model-name` is set, in which case an unknown name is `404`. One process serves one model. |
-| `language` | Source language. BCP-47 (`en-US`) or ISO-639 (`en`); reduced to the primary subtag. Honored by families with a language control (Whisper); **rejected** by families without one, rather than ignored. |
-| `prompt` | Prompt override for the speech-LLM family. |
+| `language` | Source language. BCP-47 (`en-US`) or ISO-639 (`en`); reduced to the primary subtag. Honored by families with a language control (Whisper); **rejected** by families without one, rather than ignored. Left out, a multilingual Whisper detects it and `verbose_json` says which. |
+| `prompt` | Text the decoder is conditioned on: spellings, names and style for Whisper (its last 223 tokens), the user turn for the speech-LLM family. **Rejected** by a model that cannot condition on one. |
 | `response_format` | `json` (default) · `text` · `srt` · `vtt` · `verbose_json`. |
 | `temperature` | `0` (default) is greedy; `> 0` samples (AR families). |
-| `timestamp_granularities[]` | `segment` and `word`. `word` fills a `words` array; needs `response_format=verbose_json`. |
-| `stream` | `true` streams the transcript as SSE (`json` / `text` formats only). |
+| `timestamp_granularities[]` | `segment` and `word`, with `response_format=verbose_json`. `word` fills a `words` array; `segment` cuts `segments` into phrases. Both need a model that times words. |
+| `chunking_strategy` | `"auto"` or a `server_vad` object: segments from detected speech (see [Voice activity](#voice-activity)). |
+| `stream` | `true` streams the transcript as SSE (`json` / `text` formats only). Read in any letter case; anything that is not a boolean is `400`. |
 | `include[]` | **Rejected** (400, `param: "include"`) for any value: no decode family returns token log-probabilities or other optional fields, and a caller that asked would look for them. An empty value is ignored. |
+| `known_speaker_names[]`, `known_speaker_references[]` | **Rejected**: this server does not diarize. |
+| anything else | **Rejected** (400, `param` naming the field). A field this route does not know was read and dropped; a client that sent one could not tell. |
+
+What a model can act on is listed by `GET /v1/models` (`info.request_options`,
+`info.word_timings`), so a client can ask before it sends.
 
 **Word timestamps.** `timestamp_granularities[]=word` with
 `response_format=verbose_json` returns a `words` array:
@@ -222,14 +229,26 @@ audio had no words". Which family aligns how is in
 The array is **absent**, not empty, when nothing asked for it — the two mean
 different things.
 
-**One deliberate difference from OpenAI that stays loud:** `verbose_json`
-carries **one segment** spanning the utterance — no decode family produces
-segment boundaries today — and omits `avg_logprob`, `no_speech_prob` and
-`compression_ratio` rather than filling them with plausible numbers. `end` is
-the last token's alignment when the family has one, the audio's duration
-otherwise. `request_id` and `finish_reason` are OASR extensions.
+**Segments and subtitles.** With a model that times words, `srt` and `vtt` are
+cut from the word timings, and so are the `segments` of a `verbose_json` request
+that asks for `timestamp_granularities[]=segment`. A cue ends at a pause of
+0.6 s, at the end of a sentence, at 7 s or at 84 characters, whichever comes
+first; it is shown on at most two lines of 42 characters, starts where its
+first word does, and never overlaps the next. Its text is a slice of `text`, so
+the cues joined are the transcript.
 
-`srt` / `vtt` produce a single cue over that same span.
+A model that does not time words (`info.word_timings` in `GET /v1/models` has
+no `offline`) answers `srt` / `vtt` with one cue over the whole file, and
+**refuses** `timestamp_granularities[]=segment`: one row spanning the file is
+not a segmentation.
+
+`verbose_json` without a granularity carries one segment spanning the
+utterance, or one per detected speech span under `chunking_strategy`, each with
+the words said in it. `language` is the language the transcript was decoded in:
+the one the request named, or the one Whisper detected. `avg_logprob` and
+`compression_ratio` are omitted rather than filled with plausible numbers. `end`
+is the last token's alignment when the family has one, the audio's duration
+otherwise. `request_id` and `finish_reason` are OASR extensions.
 
 ### `POST /v1/audio/translations`
 
@@ -400,19 +419,24 @@ before anything crosses PyO3.
 
 | Family | Formats |
 |---|---|
-| Containers | WAV · FLAC · MP3 · AAC / M4A (ISO-MP4) · ALAC · OGG (Vorbis) · AIFF · CAF · MKV/WebM |
+| Containers | WAV · FLAC · MP3 · AAC / M4A (ISO-MP4) · ALAC · OGG (Vorbis, Opus) · AIFF · CAF · MKV/WebM (Vorbis, Opus) |
 | Headerless PCM | `LINEAR16` (i16-LE) · `LINEAR32F` (f32-LE) · `MULAW` · `ALAW` |
-| **Not supported** | **Opus** (in any container), AMR, AMR-WB, Speex |
+| **Not supported** | AMR, AMR-WB, Speex; Opus with more than two channels |
 
-Opus is a **declared** gap, not an oversight: there is no pure-Rust decoder, and
-linking libopus would put a C dependency in every build. A WebM/Ogg body
-carrying an Opus track demuxes and then fails with a message naming the codec,
-rather than producing something wrong. Transcode first (`ffmpeg -i in.webm
-out.wav`) or send PCM.
+A browser's `MediaRecorder` writes WebM/Opus, so that is what a web client
+uploads unless it transcodes; it decodes as it is.
 
 Decoding is `symphonia`, behind the `codecs` feature of `oasr-asr` — on by
 default. Building with `--no-default-features` leaves WAV, raw PCM and G.711
 working and turns every other container into a clear rejection.
+
+Opus is the exception: symphonia demuxes its containers and has no decoder for
+it, so the track goes to **libopus**, the reference decoder, compiled from
+bundled source and linked statically (the `opus` feature, also on by default).
+It is the one C library in the Rust build and needs a C compiler and CMake,
+which building the Python extension already needs. A build without the feature
+refuses an Opus track with a message naming the codec, as it refuses a codec
+nothing here decodes, rather than producing something wrong.
 
 **Two caps, and they measure different things.** `--max-audio-mib` (default 256)
 bounds the *encoded* request body on both surfaces. `--max-audio-seconds`
@@ -467,8 +491,8 @@ own rate; ignored when the body carries a container header), `priority` (lower
 is sooner; `0`, the default, is the most urgent class and a negative value counts
 as `0`), `max_alternatives`, plus the per-request decoding options
 (autoregressive decode families only — AED / speech-LLM; CTC ignores them): `max_new_tokens`,
-`temperature` (0 = greedy), `top_k`, `top_p`, `prompt` (speech-LLM user-prompt
-override), `task` and `language`.  `max_alternatives > 1` makes the engine
+`temperature` (0 = greedy), `top_k`, `top_p`, `prompt` (Whisper's text prompt, the
+speech-LLM's user turn), `task` and `language`.  `max_alternatives > 1` makes the engine
 detokenize that many n-best hypotheses (beam decode families), so every returned
 alternative carries a real transcript.
 
@@ -482,7 +506,8 @@ gRPC surfaces cannot disagree — they share one parser):
 | `LINEAR32F` | Little-endian 32-bit float PCM, mono *(OASR extension)*. |
 | `MULAW` / `ALAW` | ITU-T G.711, one byte per sample — what telephony sends. |
 | `WAV`, `FLAC`, `MP3`, `M4A`, `AIFF`, `CAF`, `OGG` | The container in the body; its embedded rate wins over `sample_rate`. |
-| `OGG_OPUS`, `WEBM_OPUS`, `AMR`, `AMR_WB`, `SPEEX_WITH_HEADER_BYTE` | `UNIMPLEMENTED` — see [Audio formats](#audio-formats). |
+| `OGG_OPUS`, `WEBM_OPUS` | Opus in the named container (the codec is read from the container either way). |
+| `AMR`, `AMR_WB`, `SPEEX_WITH_HEADER_BYTE` | `UNIMPLEMENTED` — see [Audio formats](#audio-formats). |
 
 A body whose magic bytes name a container is decoded as one even when the caller
 declared PCM — except for MP3/AAC, whose 11-bit frame sync headerless PCM hits by
@@ -618,7 +643,9 @@ mode.
         "service_mode": "offline",
         "decode_method": "ctc",
         "capabilities": ["ctc", "ctc_aed_rescoring"],
-        "sample_rate": 16000
+        "sample_rate": 16000,
+        "request_options": [],
+        "word_timings": ["offline", "streaming"]
       }
     }
   ]
@@ -640,6 +667,12 @@ and several decode families are offline-only (`aed`, `llm`, `paraformer`,
 serve. The front-ends configure themselves from the engine's `service_mode` and
 log a warning when `--service-mode` disagrees. Note `decoder_type` is only the
 CTC *kernel* selector (`ctc_cuda` / `ctc_wfst`) — `decode_method` is the family.
+
+`request_options` lists the per-request options that change *what is decoded*
+and that this model acts on (`language`, `task`, `prompt`); one that is not
+listed is refused, not ignored. `word_timings` lists the modes in which it can
+time words (`offline`, `streaming`), which is also what decides whether
+subtitles and `verbose_json` segments are cut into phrases.
 
 ## gRPC
 
@@ -1191,7 +1224,7 @@ the server's problem to see.
 | `oasr_requests_{admitted,rejected,busy}_total` | counter | Accepted / rejected at admission (invalid options, mode mismatch) / refused at `--max-concurrent-requests`. |
 | `oasr_engine_step_failures_total` | counter | Steps that raised, or that failed every request they finished for an engine reason. Three in a row make the engine *wedged*: `/readyz` and the gRPC health check go NotServing and it is sent nothing. |
 | `oasr_requests_cancelled_total` | counter | Requests aborted before completion — almost always a client disconnect. A rising count next to a flat `oasr_engine_outputs_total` means clients are giving up before the engine answers. |
-| `oasr_requests_failed_total{stage}` | counter | Requests the engine finished with an error, labelled by the stage that failed (`offline_prep`, `vad`, `offline_forward`, `offline_oom`, `prefill_oom`, `decode_step`, `decode_oom`, `streaming_forward`, `streaming_features`). Distinct from `oasr_engine_step_failures_total`: this one means the executor *contained* the failure to the requests responsible and kept ticking, so a rising count here with a flat step-failure count is isolation working, not an outage. |
+| `oasr_requests_failed_total{stage}` | counter | Requests the engine finished with an error, labelled by the stage that failed (`offline_prep`, `vad`, `offline_forward`, `offline_oom`, `prefill_oom`, `decode_step`, `decode_oom`, `streaming_forward`, `streaming_features`, `streaming_allocate`, `streaming_turn`, `streaming_finalize`). Distinct from `oasr_engine_step_failures_total`: this one means the executor *contained* the failure to the requests responsible and kept ticking, so a rising count here with a flat step-failure count is isolation working, not an outage. |
 | `oasr_events_{dropped,deferred}_total` | counter | Per-request channel was full. *Dropped*: a partial with no speech transition, which is harmless because the next one supersedes it (also counted when a queued partial is folded into a newer one). *Deferred*: an event that must still arrive — the **terminal**, or a partial carrying `speech_started` / `speech_stopped` — queued for in-order delivery, with everything after it queued behind it. Sustained non-zero here means clients are reading slower than the engine emits. |
 
 ### Engine internals
@@ -1491,11 +1524,13 @@ or is abandoned while the command channel is full, leaves nothing behind either.
   network in the clear.
 - Cross-host engine fleets — single-host only at the binary level; clusters
   go through your LB.
-- **Opus**, AMR, AMR-WB and Speex — see [Audio formats](#audio-formats). Every
-  other common container decodes.
-- **Segment boundaries** — `verbose_json` returns one segment spanning the
-  utterance. *Word* timings do ship (see above); what no decode family produces
-  is a sentence/phrase segmentation to hang them off.
+- AMR, AMR-WB and Speex — see [Audio formats](#audio-formats). Every other
+  common container and codec decodes.
+- **Segments without word timings** — subtitles and `verbose_json` segments
+  are cut from word timings. A model that does not time words gets one cue, or
+  the detector's speech spans under `chunking_strategy`.
+- **Temperature fallback** — Whisper is decoded once. A transcript that loops
+  is returned as decoded, not retried at a higher temperature.
 - **Word timings on a realtime session** — the *engine* produces them for a
   streaming CTC or transducer request, but `/v1/realtime` has nowhere to put
   them: the transcript arrives as deltas and a word list is a property of the

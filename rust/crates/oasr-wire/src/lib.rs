@@ -366,6 +366,11 @@ pub enum Event {
         /// segment, which is where OpenAI puts it.
         #[serde(default)]
         no_speech_prob: Option<f32>,
+        /// The language the transcript is in, where the decode family knows:
+        /// the one the request named, or the one a multilingual model
+        /// detected.  `verbose_json` reports it.
+        #[serde(default)]
+        language: Option<String>,
         /// Which endpoint rule ended the turn, or `None` when the audio did.
         /// The two are different things for a client deciding whether to keep
         /// its socket open, so they are separate fields rather than one.
@@ -496,6 +501,29 @@ pub struct ModelInfo {
     /// checkpoint written by `oasr quantize` is quantized with no server flag.
     #[serde(default)]
     pub quantization: Option<String>,
+    /// The per-request options that change what is decoded and that this
+    /// engine acts on (`language`, `task`, `prompt`); every other is refused at
+    /// admission.  Engine-authoritative: it depends on the decode family and
+    /// on the model's encoder.
+    #[serde(default)]
+    pub request_options: Vec<String>,
+    /// The modes (`offline`, `streaming`) in which the engine can time words;
+    /// empty when it cannot.  What decides whether subtitles and segment
+    /// timestamps can be built from word timings.
+    #[serde(default)]
+    pub word_timings: Vec<String>,
+}
+
+impl ModelInfo {
+    /// Whether the engine acts on the per-request option `name`.
+    pub fn honours(&self, name: &str) -> bool {
+        self.request_options.iter().any(|o| o == name)
+    }
+
+    /// Whether the engine can time words in `mode` (`offline` or `streaming`).
+    pub fn times_words(&self, mode: &str) -> bool {
+        self.word_timings.iter().any(|m| m == mode)
+    }
 }
 
 #[cfg(test)]

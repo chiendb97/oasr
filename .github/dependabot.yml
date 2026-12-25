@@ -1,0 +1,46 @@
+# Dependency updates, weekly, one grouped pull request per ecosystem.
+#
+# The workflows pin every action to a commit (a tag can be moved; a commit
+# cannot), which only stays current if something proposes the next commit:
+# this does, and rewrites the `# vN` comment beside each pin.
+#
+# A Cargo.lock change needs THIRD_PARTY_LICENSES.md regenerated
+# (`python scripts/third_party_licenses.py`); the lint workflow fails the pull
+# request until it is.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /rust
+    schedule:
+      interval: weekly
+    groups:
+      rust:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # requirements-dev.txt and requirements-docs.txt: the pinned tools CI gates
+  # on.  pyproject.toml's runtime ranges are deliberate and are not widened by
+  # a bot; torch in particular moves with the compiled extension.
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: torch
+      - dependency-name: torchaudio
+    groups:
+      python-tools:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /docker
+    schedule:
+      interval: monthly

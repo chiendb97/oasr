@@ -692,14 +692,16 @@ request, so both executors contain it instead.
 
 | Executor | Policy | Why |
 |---|---|---|
-| `OfflineExecutor` | Re-runs a failed micro-batch **one request at a time**, so only the culprit is rejected — **except on OOM**, where the batch fails whole | Retrying under memory pressure is how one over-large request cascades |
-| `StreamingExecutor` | Fails the whole ready cohort | The batched forward has no per-stream boundary, and retrying per stream would double-commit the chunk for streams that already advanced |
+| `OfflineExecutor` | Re-runs a failed micro-batch **one request at a time**, so only the culprit is rejected. An **out-of-memory** batch is instead run again as two halves, once: a half that fits is answered and one that does not is rejected. The next batches are then formed at half that width, doubling back after 100 clean ones | Retrying a row at a time under memory pressure is how one over-large request cascades; rejecting the batch whole and forming the next at the same width failed batch after batch on a server at the edge of its memory |
+| `StreamingExecutor`, forward and decode | Fails the whole ready cohort. An out-of-memory forward also halves the width forwarded per tick, doubling back after 100 clean ticks | The batched forward has no per-stream boundary, and retrying per stream would double-commit the chunk for streams that already advanced |
+| `StreamingExecutor`, opening a stream, closing a turn, finalizing | Fails **that stream** | Each has a per-stream boundary. A cohort's caches are allocated in one call; when it raises, what it had given out is taken back and each stream is opened on its own, so the one the pool cannot hold is the one that fails. Finalization asks the family once for every stream ending in the tick (`DecodeStrategy.finalize_each`), and per stream when that batched read-back raises |
 | AR decode (`IncrementalArStrategy.advance`) | Fails the **decode group** whose step raised, returns its decoder KV, and keeps advancing the others; rows that finished before the failure keep their finals | A group's rows share one batched forward, and its partly-written step cannot be replayed. A dense merge that fails part-way fails the group it was merging into, whose cache it had begun to release |
 
 Terminal outputs carry `finish_reason="error"` plus `RequestOutput.error_stage`,
 which becomes the `stage` label on the `oasr_requests_failed_total` metric
 (`offline_prep`, `vad`, `offline_forward`, `offline_oom`, `prefill_oom`, `decode_step`,
-`decode_oom`, `streaming_forward`, `streaming_features`) — see [serving.md](serving.md).
+`decode_oom`, `streaming_forward`, `streaming_features`, `streaming_allocate`,
+`streaming_turn`, `streaming_finalize`) — see [serving.md](serving.md).
 `offline_prep` is specific to `overlap_admit`. Without it, a waveform that
 cannot be prepared raises to the admitting caller. With it, the caller already
 has the request id, so the failure is answered as an output. `vad` is the same
@@ -869,7 +871,10 @@ step proves nothing. The serving dispatcher counts a run of them
    transcripts came back empty. With the bound, the pool stops at 15.3 GiB and
    nothing is rejected. A capture that runs out of memory anyway turns the cache
    off, and then releases the captures it already holds, because a cache that is
-   off never replays them. The bound reads free VRAM at capture time. Memory an
+   off never replays them. Every capture cache does the same, through one
+   function (`capture_recovery.release_after_capture_oom`): the transducer's
+   greedy-loop, beam-loop and predictor-step caches used to keep their graphs
+   for the life of the process. The bound reads free VRAM at capture time. Memory an
    AR family's decoder-KV budget has promised but not yet allocated therefore
    looks free to it.
 

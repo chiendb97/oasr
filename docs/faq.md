@@ -69,9 +69,8 @@ client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="unused")
 text = client.audio.transcriptions.create(model="whisper-1", file=open("a.mp3", "rb")).text
 ```
 
-Uploads can be MP3, M4A/AAC, FLAC, OGG Vorbis, WAV or AIFF at any sample rate.
-Opus audio (in Ogg or WebM), the usual codec of browser recordings, is not
-decoded yet.
+Uploads can be MP3, M4A/AAC, FLAC, OGG Vorbis, WAV or AIFF at any sample rate,
+and Opus in Ogg or WebM, which is what a browser records.
 The `json`, `text`, `srt`, `vtt` and `verbose_json` response formats, word
 timestamps and `stream=true` (server-sent events) are supported. The `model`
 field is accepted and ignored unless `--served-model-name` is set, because one

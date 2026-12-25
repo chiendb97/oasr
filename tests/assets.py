@@ -185,6 +185,32 @@ _ASSET_LIST: List[Asset] = [
         marker="model.safetensors",
         how="huggingface.co/openai/whisper-tiny",
     ),
+    # The larger Whispers of the catalogue (``oasr models --available``).  Each
+    # is one ``oasr pull <name> --to <dir>``.
+    Asset(
+        env="WHISPER_LARGE_V3_CKPT",
+        kind=CHECKPOINT,
+        what="HF-format Whisper large-v3 checkpoint",
+        relpath="whisper_large_v3",
+        marker="model.safetensors",
+        how="oasr pull whisper-large-v3 --to <dir>  (huggingface.co/openai/whisper-large-v3)",
+    ),
+    Asset(
+        env="WHISPER_TURBO_CKPT",
+        kind=CHECKPOINT,
+        what="HF-format Whisper large-v3-turbo checkpoint (4-layer decoder)",
+        relpath="whisper_large_v3_turbo",
+        marker="model.safetensors",
+        how="oasr pull whisper-large-v3-turbo --to <dir>",
+    ),
+    Asset(
+        env="DISTIL_WHISPER_CKPT",
+        kind=CHECKPOINT,
+        what="HF-format distil-large-v3 checkpoint (2-layer decoder)",
+        relpath="distil_large_v3",
+        marker="model.safetensors",
+        how="oasr pull distil-large-v3 --to <dir>",
+    ),
     Asset(
         env="OASR_PARAFORMER_CKPT",
         kind=CHECKPOINT,

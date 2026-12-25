@@ -25,12 +25,14 @@ will publish an advisory and credit you unless you prefer otherwise.
 Some behaviour is by design and is not a vulnerability. Knowing it helps you
 deploy OASR safely:
 
-- **`oasr-server` performs no authentication or authorization, and does not
-  terminate TLS.** It accepts an `Authorization` header so a reverse proxy can
-  enforce one, but it does not check the header itself. Bind it to localhost or
-  a private network, and put an authenticating, TLS-terminating proxy in front
-  of anything reachable by untrusted clients. See
-  [`docs/serving.md`](docs/serving.md).
+- **`oasr-server` has one optional API key, no per-user authorization, and
+  does not terminate TLS.** It listens on the loopback unless told otherwise.
+  With `OASR_API_KEY` (or `--api-key`) set, every route but the health probes
+  requires that key; without it, the server answers anyone who can reach it. A
+  key sent over plain HTTP crosses the network in the clear, so put a
+  TLS-terminating proxy in front of anything untrusted clients can reach, and
+  use the proxy for per-user access and rate limits. See
+  [`docs/deployment.md`](docs/deployment.md).
 - **Load model assets only from sources you trust.** Model weights are read
   with safetensors or `torch.load(weights_only=True)`, but the offline WFST
   graph export unpickles a k2 `HLG.pt` with `weights_only=False`, and the
@@ -39,6 +41,6 @@ deploy OASR safely:
   `--max-audio-mib` and `--max-concurrent-decodes` bound what one request can
   cost. Size them for your deployment before exposing the server.
 
-In scope: a bypass of these limits; a crash, hang or memory-safety bug
+In scope: a bypass of the key check or of these limits; a crash, hang or memory-safety bug
 reachable from a network request or an audio file; and code execution from
 anything other than a model asset you chose to load.

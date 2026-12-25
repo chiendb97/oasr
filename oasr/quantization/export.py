@@ -142,10 +142,18 @@ def quantize_checkpoint(
     8B speech LLM is 33.6 GB -- be calibrated at all.  ``None`` / ``"float32"``
     calibrates the fp32 master itself on *device*.
     """
+    from oasr.checkpoints.convert import source_of
     from oasr.checkpoints.native import save_native
     from oasr.models.registry import load_checkpoint_bundle, materialize_model
 
     rec = get_recipe(recipe)
+    # A directory, a catalogue name or a Hub repository id, as `--ckpt-dir` takes.
+    from oasr.models.loaders import resolve_checkpoint
+
+    resolved = resolve_checkpoint(src)
+    src = resolved.local_dir
+    if architecture is None and resolved.entry is not None:
+        architecture = resolved.entry.architecture
     arch, bundle = load_checkpoint_bundle(
         Path(src), checkpoint_name=checkpoint_name, architecture=architecture
     )
@@ -208,6 +216,7 @@ def quantize_checkpoint(
         features=bundle.features,
         decoding=bundle.decoding,
         quantization=spec,
+        source=source_of(bundle, resolved),
     )
     report = {"spec": spec.to_dict(), "layers": layer_report(model)}
     with open(Path(dst) / REPORT_NAME, "w", encoding="utf-8") as f:

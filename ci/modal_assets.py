@@ -154,6 +154,32 @@ _SOURCE_LIST: List[Source] = [
         allow=("*.json", "*.txt", "model.safetensors"),
         approx_mib=148,
     ),
+    # The catalogue's larger Whispers (oasr/models/catalog.py): the same pins
+    # and the same file lists, which tests/models/test_catalog.py holds equal.
+    Source(
+        env="WHISPER_LARGE_V3_CKPT",
+        kind=HF,
+        repo="openai/whisper-large-v3",
+        revision="06f233fe06e710322aca913c1bc4249a0d71fce1",
+        allow=("*.json", "*.txt", "model.safetensors"),
+        approx_mib=2950,
+    ),
+    Source(
+        env="WHISPER_TURBO_CKPT",
+        kind=HF,
+        repo="openai/whisper-large-v3-turbo",
+        revision="41f01f3fe87f28c78e2fbf8b568835947dd65ed9",
+        allow=("*.json", "*.txt", "model.safetensors"),
+        approx_mib=1548,
+    ),
+    Source(
+        env="DISTIL_WHISPER_CKPT",
+        kind=HF,
+        repo="distil-whisper/distil-large-v3",
+        revision="8d451f7dd78e428d06b6b2f4ee2b2b43f24932f5",
+        allow=("*.json", "*.txt", "model.safetensors"),
+        approx_mib=1447,
+    ),
     Source(
         env="OASR_PARAFORMER_CKPT",
         kind=HF,

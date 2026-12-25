@@ -707,7 +707,7 @@ at the PyO3 boundary.
 | `n_best` | beam families — the executor detokenizes the top N into `RequestOutput.nbest_texts` on finals |
 | `max_new_tokens` | AR families. Lowers the engine's `max_new_tokens`, never raises it: the decoder-KV pool and the admission budget are sized for the engine's value, so a larger request is clamped and ends with `finish_reason="length"` |
 | `temperature`, `top_k`, `top_p` | AR families, via `generation/sampling.py::select_next_tokens`; greedy stays a batched argmax fast path. A sampled row is filtered and drawn on the device and lands with one `index_copy_`, so sampling adds no host sync to a step; the draws are made per row, as before, so a seeded run draws the same tokens |
-| `prompt` | LLM only (memoized suffix re-encode); also settable deployment-wide as `EngineConfig.llm_prompt` |
+| `prompt` | LLM (memoized suffix re-encode; also settable deployment-wide as `EngineConfig.llm_prompt`) and AED (Whisper), where the checkpoint has `<|startofprev|>`. **Rejected** elsewhere — see [Whisper's text prompt](#whispers-text-prompt) |
 | `task` (`"transcribe"` / `"translate"`) | families with a task token — AED (Whisper). **Rejected** elsewhere |
 | `language` (ISO-639 primary subtag) | families with a language token — AED (Whisper) — and models that condition their encoder on it — Nemotron's language prompt, under the transducer family. **Rejected** elsewhere |
 | `word_timestamps` | families that can align, in the mode the request runs in. **Rejected** elsewhere — see [Word timings](#word-timings) |
@@ -719,7 +719,7 @@ AR finals carry `RequestOutput.finish_reason` — `"stop"` or `"length"`.
 Most options describe *how thoroughly* to decode. A family that ignores one
 returns the same transcript, so ignoring is a performance surprise at worst.
 
-`task`, `language` and `word_timestamps` are different: they describe *what is
+`task`, `language`, `prompt` and `word_timestamps` are different: they describe *what is
 decoded*, or a field the caller will look for. A family without the control that
 silently ignored them would return a transcript of something else — a different
 task, a different language — with nothing in the response to say the request was
@@ -729,11 +729,15 @@ from an utterance that had no words in it.
 So a strategy declares what it can act on:
 
 ```python
-class AedDecodeStrategy(IncrementalArStrategy):
-    selective_options: ClassVar[Tuple[str, ...]] = ("task", "language")
+class LlmDecodeStrategy(IncrementalArStrategy):
+    selective_options: ClassVar[Tuple[str, ...]] = ("prompt",)
 ```
 
-and `DecodeStrategy.validate_options` rejects anything set outside that list. It
+and `DecodeStrategy.validate_options` rejects anything set outside that list.
+The declaration can be a property where the answer is the checkpoint's: the AED
+family lists `prompt` only for a checkpoint that has the token a prompt is
+introduced by. `ASREngine.request_options` is the list for the loaded model,
+and `GET /v1/models` publishes it. It
 runs at admission — from *every* entry point, the batched serving one and the
 single-request `add_request` the Python API uses — so the rejection is scoped to
 its own request rather than to the admit batch it was coalesced into. A family
@@ -917,17 +921,67 @@ tokenizer). Positions and ids move between Whisper releases — large-v3 added a
 language and shifted every id after it — so anything pinned to a number would
 select the neighbouring language, silently.
 
-large-v2/v3 list the language slot as `null` (HF fills it by running language
-detection) and add `<|notimestamps|>` in `generate` rather than listing it, with
-no concrete ids in `config.json` to fall back on. OASR does not detect the
-language, so the converter fills the slot with `<|en|>` — what `config.json` pins
-on the snapshots that pin one — and appends `<|notimestamps|>`; a request's
-`language` replaces the former. Dropping the slot instead decoded every request
-from `<|startoftranscript|> <|transcribe|>`, and refused every `language`.
+A multilingual snapshot lists the language slot as `null` in
+`generation_config.json` (OpenAI and HF fill it by detecting the language) and
+adds `<|notimestamps|>` in `generate` rather than listing it. The converter
+fills the slot with `<|en|>` so the prompt has its length, appends
+`<|notimestamps|>`, and records that the language was left open
+(`WhisperModelConfig.detect_language`). A request's `language` replaces the
+slot. Dropping the slot instead decoded every request from
+`<|startoftranscript|> <|transcribe|>`, and refused every `language`.
 
-Substitution is **length-preserving**, which is what lets a batch mixing tasks
-prefill as one rectangular tensor; `AedDecodeStrategy._prefill` keeps the single
-`expand` when no request overrode anything.
+### Language detection
+
+A request that names no language has it detected, when the checkpoint leaves it
+open. Whisper predicts the language at the position after
+`<|startoftranscript|>`, so the prefill reads that one position
+(`WhisperDecoder.peek_logits`, against the cross-attention K/V it has just
+built), takes the most likely language token and writes it into the prompt
+**on the device**. Nothing is read back there: the token for the response is
+copied to page-locked memory without waiting and read when the row finishes.
+A text prompt is left out of that read, as OpenAI's and HF's detection leave it
+out.
+
+The answer is `RequestOutput.language`: the language the request named, else
+the one detected, else the checkpoint's own. A long file is decoded in windows,
+each detecting for itself; the file reports the language most of its tokens
+are in. `--decode-option detect_language=0` turns detection off, and unlabelled
+audio is then decoded in the checkpoint's default (`<|en|>`), as it was before
+detection existed. A native bundle written before the field existed has it
+off: convert it again to turn it on.
+
+### Whisper's text prompt
+
+`prompt` is the text OpenAI's API describes: spellings, names and style to
+carry into the transcript. It is encoded as `" " + prompt.strip()`, cut to its
+last `max_target_positions // 2 - 1` tokens (223) and placed ahead of the SOT
+sequence behind `<|startofprev|>`, which is what OpenAI's `DecodingTask` and
+HF's `get_prompt_ids` build. A prompt that spells a control token
+(`<|notimestamps|>`) is refused, as both of those refuse it.
+
+Three things follow from a prompt having a length of its own:
+
+- **Rows are prefilled by prompt length.** The decoder's positions are absolute
+  and its prompt forward rectangular, so `AedDecodeStrategy.begin_offline`
+  prefills the rows of each length together and the groups join as any two do
+  (per-row KV offsets). Every part is prefilled before any is queued, so a
+  prefill that cannot reserve its KV still rejects the micro-batch whole.
+- **A prompt comes out of the room for the transcript.** A prompted row gets
+  the positions every row is budgeted and no more: `_room_after` bounds its
+  generation by the position table and by `_position_budget`.
+- **Positions move.** `<|nospeech|>` and the language are read at
+  `<|startoftranscript|>`, wherever the prompt puts it, and word timings are
+  aligned behind the prompt the row was decoded behind (the detected language
+  included). A prompted prefill runs eager: its length is the client's, so a
+  captured graph would serve one request.
+
+On a long file every window is decoded behind the same prompt: the windows are
+decoded in parallel and have no previous text to condition on.
+
+Substituting a task or a language is **length-preserving**, which is what lets
+a batch mixing tasks prefill as one rectangular tensor;
+`AedDecodeStrategy._prefill` keeps the single `expand` when no request overrode
+anything.
 
 `DecodingOptions` is mirrored by `oasr_wire::DecodingParams` on the Rust side, and
 the two key sets are asserted equal at engine startup

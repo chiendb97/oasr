@@ -27,10 +27,11 @@ import urllib.request
 import uuid
 import wave
 from pathlib import Path
-from typing import Iterator, Optional, Tuple
+from typing import Any, Iterator, List, Optional, Tuple
 
 import assets
 import pytest
+from helpers import REPO_ROOT
 
 pytestmark = [
     pytest.mark.cuda,
@@ -66,14 +67,19 @@ def _get(url: str, timeout: float = 5.0, *, key: Optional[str] = None) -> Tuple[
 
 
 def _post_audio(
-    url: str, path: str, *, key: Optional[str] = None, **fields: str
+    url: str, path: str, *, key: Optional[str] = None, **fields: Any
 ) -> Tuple[int, bytes]:
     boundary = uuid.uuid4().hex
     parts = []
     for name, value in {"model": "whisper-1", **fields}.items():
-        parts.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
-        )
+        # A list sends the field once per value, as `timestamp_granularities[]` is sent.
+        for item in value if isinstance(value, (list, tuple)) else [value]:
+            parts.append(
+                (
+                    f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"'
+                    f"\r\n\r\n{item}\r\n"
+                ).encode()
+            )
     parts.append(
         (
             f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
@@ -385,6 +391,149 @@ def pcm(audio: str) -> Tuple[bytes, int]:
             wav.getsampwidth() == 2 and wav.getnchannels() == 1
         ), "AUDIO_PATH must be mono 16-bit PCM"
         return wav.readframes(wav.getnframes()), wav.getframerate()
+
+
+def _srt_cues(body: str) -> List[Tuple[float, float, List[str]]]:
+    """``[(start, end, lines)]`` of an SRT body."""
+
+    def seconds(stamp: str) -> float:
+        clock, millis = stamp.split(",")
+        hours, minutes, secs = clock.split(":")
+        return int(hours) * 3600 + int(minutes) * 60 + int(secs) + int(millis) / 1000
+
+    cues = []
+    for block in body.strip().split("\n\n"):
+        lines = block.split("\n")
+        start, _arrow, end = lines[1].split(" ")
+        cues.append((seconds(start), seconds(end), lines[2:]))
+    return cues
+
+
+class TestWhatAnUploadAsksFor:
+    """A field of the request is acted on, or refused by name.
+
+    Ahead of ``TestOneEngineBehindThreeFrontDoors`` in this file on purpose:
+    that class's last test stops the server both share.
+
+    An unknown field was read and dropped, ``prompt`` was taken and did
+    nothing, unlabelled audio came back as English, and subtitles were one cue
+    for the whole file.
+    """
+
+    #: The route under test, on whichever port the server took.
+    @staticmethod
+    def _url(server: _Server) -> str:
+        return f"{server.http}/v1/audio/transcriptions"
+
+    @pytest.fixture(scope="class")
+    def long_audio(self, pcm: Tuple[bytes, int], tmp_path_factory: pytest.TempPathFactory) -> str:
+        """About 45 s: the utterance again and again, 0.8 s apart."""
+        samples, rate = pcm
+        pause = b"\x00\x00" * int(rate * 0.8)
+        repeats = int(45 * rate * 2 / (len(samples) + len(pause))) + 1
+        path = tmp_path_factory.mktemp("upload") / "long.wav"
+        with wave.open(str(path), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(rate)
+            out.writeframes((samples + pause) * repeats)
+        return str(path)
+
+    def test_the_model_says_what_it_acts_on(self, server: _Server) -> None:
+        status, body = _get(f"{server.http}/v1/models")
+        assert status == 200, body
+        info = json.loads(body)["data"][0]["info"]
+        assert info["request_options"] == ["language", "prompt", "task"]
+        assert info["word_timings"] == ["offline"]
+
+    def test_subtitles_are_cut_into_cues_a_viewer_can_read(
+        self, server: _Server, long_audio: str
+    ) -> None:
+        status, body = _post_audio(self._url(server), long_audio, response_format="srt")
+        assert status == 200, body
+        cues = _srt_cues(body.decode())
+        assert len(cues) >= 5, "one cue for the whole file is what this used to be"
+        for start, end, lines in cues:
+            assert 0 < end - start <= 7.001, (start, end)
+            assert 1 <= len(lines) <= 2 and all(len(line) <= 42 for line in lines), lines
+        assert all(b[0] >= a[1] for a, b in zip(cues, cues[1:])), "cues overlap"
+        status, plain = _post_audio(self._url(server), long_audio)
+        assert status == 200, plain
+        said = [word for _s, _e, lines in cues for line in lines for word in _words(line)]
+        assert said == _words(json.loads(plain)["text"])
+
+        status, vtt = _post_audio(self._url(server), long_audio, response_format="vtt")
+        assert status == 200, vtt
+        assert vtt.decode().startswith("WEBVTT\n\n")
+        assert vtt.decode().count(" --> ") == len(cues)
+
+    def test_segments_sit_on_the_word_timings(self, server: _Server, long_audio: str) -> None:
+        status, body = _post_audio(
+            self._url(server),
+            long_audio,
+            response_format="verbose_json",
+            **{"timestamp_granularities[]": ["segment", "word"]},
+        )
+        assert status == 200, body
+        verbose = json.loads(body)
+        segments, words = verbose["segments"], verbose["words"]
+        assert len(segments) >= 5
+        starts = {round(word["start"], 3) for word in words}
+        ends = [word["end"] for word in words]
+        for segment in segments:
+            assert segment["end"] - segment["start"] <= 7.001
+            assert round(segment["start"], 3) in starts
+            assert min(abs(segment["end"] - end) for end in ends) <= 0.1
+        assert all(b["start"] >= a["end"] for a, b in zip(segments, segments[1:]))
+        assert _words(" ".join(s["text"] for s in segments)) == _words(verbose["text"])
+
+    def test_the_language_is_detected_or_the_one_that_was_named(
+        self, server: _Server, audio: str
+    ) -> None:
+        status, body = _post_audio(self._url(server), audio, response_format="verbose_json")
+        assert status == 200, body
+        assert json.loads(body)["language"] == "en"
+        status, body = _post_audio(
+            self._url(server), audio, response_format="verbose_json", language="fr"
+        )
+        assert status == 200, body
+        assert json.loads(body)["language"] == "fr"
+
+    @pytest.mark.requires_assets("OASR_PARAFORMER_CKPT")
+    def test_unlabelled_mandarin_is_not_transcribed_as_english(self, server: _Server) -> None:
+        sample = Path(assets.require("OASR_PARAFORMER_CKPT")) / "example" / "asr_example.wav"
+        assets.require_contents(
+            "OASR_PARAFORMER_CKPT", sample.exists(), "has no example/asr_example.wav"
+        )
+        status, body = _post_audio(self._url(server), str(sample), response_format="verbose_json")
+        assert status == 200, body
+        verbose = json.loads(body)
+        assert verbose["language"] == "zh"
+        assert sum("\u4e00" <= c <= "\u9fff" for c in verbose["text"]) >= 5, verbose["text"]
+
+    def test_an_unknown_field_is_refused_by_name(self, server: _Server, audio: str) -> None:
+        status, body = _post_audio(self._url(server), audio, diarize="true")
+        assert status == 400, body
+        error = json.loads(body)["error"]
+        assert error["param"] == "diarize" and "diarize" in error["message"], error
+
+    def test_a_prompt_is_taken_and_one_that_spells_a_control_token_is_not(
+        self, server: _Server, audio: str
+    ) -> None:
+        status, body = _post_audio(self._url(server), audio, prompt="Glossary: Gutenberg, Caxton.")
+        assert status == 200, body
+        assert len(_words(json.loads(body)["text"])) >= 3
+        status, body = _post_audio(self._url(server), audio, prompt="go <|notimestamps|> on")
+        assert status == 400, body
+        assert "control token" in json.loads(body)["error"]["message"], body
+
+    def test_a_browser_recording_is_transcribed(self, server: _Server) -> None:
+        """WebM/Opus is what ``MediaRecorder`` writes; it was answered 501."""
+        recording = REPO_ROOT / "rust/crates/oasr-asr/tests/fixtures/speech.webm"
+        status, body = _post_audio(self._url(server), str(recording))
+        assert status == 200, body
+        heard = _words(json.loads(body)["text"])
+        assert {"printing", "sense", "concerned"} <= set(heard), heard
 
 
 class TestOneEngineBehindThreeFrontDoors:

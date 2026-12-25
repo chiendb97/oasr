@@ -643,6 +643,11 @@ impl PyEngine {
                     .ok()
                     .and_then(|x| x.extract::<Option<String>>().ok())
                     .unwrap_or(None);
+                let language: Option<String> = item
+                    .getattr("language")
+                    .ok()
+                    .and_then(|x| x.extract::<Option<String>>().ok())
+                    .unwrap_or(None);
                 Event::Final {
                     request_id: rid,
                     text,
@@ -656,6 +661,7 @@ impl PyEngine {
                     speech_events: extract_speech_events(&item),
                     segments: extract_speech_segments(&item),
                     no_speech_prob,
+                    language,
                     endpoint_reason,
                 }
             } else {
@@ -1061,6 +1067,9 @@ fn collect_model_info(
         // The served scheme(s), read off the engine: the checkpoint's own spec
         // is authoritative, so the `--quantization` flag alone would miss it.
         quantization: attr_or_default(engine, "quantization"),
+        // What the decode family, as configured, can be asked per request.
+        request_options: attr_or_default(engine, "request_options"),
+        word_timings: attr_or_default(engine, "word_timing_modes"),
     })
 }
 

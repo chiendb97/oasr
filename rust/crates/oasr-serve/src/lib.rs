@@ -404,6 +404,7 @@ async fn serve(cli: Cli) -> Result<()> {
         decode_pool: decode_pool.clone(),
         served_model_names: cli.served_model_name.clone(),
         model_id,
+        model: model.clone(),
     });
 
     // One broadcast of the shutdown signal to both listeners; each stops

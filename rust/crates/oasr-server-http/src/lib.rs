@@ -27,6 +27,7 @@ pub mod openai;
 pub mod realtime;
 pub mod recognize;
 pub mod router;
+pub mod segments;
 
 pub use realtime::SessionTracker;
 pub use router::{build_router, AppState, RouterLimits, ServiceMode};
@@ -66,6 +67,10 @@ pub struct ServerState {
     pub served_model_names: Vec<String>,
     /// The id reported by `GET /v1/models` and echoed in responses.
     pub model_id: String,
+    /// What the engine said about itself when it was built: among the rest,
+    /// which per-request options it acts on and whether it can time words.
+    /// A handler reads these to decide what it may ask the engine for.
+    pub model: oasr_wire::ModelInfo,
 }
 
 impl ServerState {

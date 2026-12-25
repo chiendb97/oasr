@@ -37,6 +37,7 @@ from typing import (
     Sequence,
     Tuple,
     Type,
+    Union,
 )
 
 import torch
@@ -175,6 +176,10 @@ class DecodeStrategy(ABC):
     _SELECTIVE_UNSET: ClassVar[Mapping[str, object]] = {
         "task": None,
         "language": None,
+        # Free text that conditions the decoder.  A family with nowhere to put
+        # it used to drop it, so a Whisper prompt -- sent to steer spelling --
+        # was accepted and changed nothing.
+        "prompt": None,
         "word_timestamps": False,
         "single_utterance": False,
         "vad_events": False,
@@ -216,7 +221,9 @@ class DecodeStrategy(ABC):
         encoder_options = tuple(getattr(model, "encoder_options", ()) or ())
         supported = (*self.selective_options, *encoder_options)
         for name, unset in self._SELECTIVE_UNSET.items():
-            if getattr(options, name, unset) == unset:
+            value = getattr(options, name, unset)
+            # An empty prompt asks for nothing, whichever way it was spelled.
+            if value == unset or (name == "prompt" and not value):
                 continue
             if name == "word_timestamps":
                 self._require_word_timings(streaming)
@@ -749,8 +756,43 @@ class DecodeStrategy(ABC):
         The default is exactly that loop.  A family whose final hypothesis
         lives on the device overrides it to read all of them back at once — the
         per-stream read-back is a synchronisation per stream otherwise.
+
+        An override must be a *read*: when it raises, nothing says which stream
+        it was, and :meth:`finalize_each` then finalizes every one of them again
+        on its own.
         """
         return [self.finalize(r) for r in requests]
+
+    def finalize_each(self, requests: List[Request]) -> List[Union[RequestOutput, Exception]]:
+        """:meth:`finalize_batch`, with a failure kept to the stream it happened in.
+
+        One entry per request, in order: its final output, or the exception
+        finalizing it raised.  The streaming executor calls this, so one stream
+        that cannot be finalized is answered with an error and the others that
+        end in the same tick still get their transcripts; an exception out of
+        the batched call used to leave the step and abort every live request.
+
+        A family on the default :meth:`finalize_batch` is finalized here a
+        stream at a time, so no stream is finalized twice.  A family with its
+        own batched read-back gets one call, and the per-stream calls only if
+        that raises.
+        """
+        if type(self).finalize_batch is DecodeStrategy.finalize_batch:
+            return [self._finalize_or_error(r) for r in requests]
+        try:
+            return list(self.finalize_batch(requests))
+        except Exception as exc:  # noqa: BLE001 — attributed per stream below
+            from .. import health
+
+            # Before anything else touches the device (rule: check first).
+            health.raise_if_device_died(exc, "a streaming finalize failed")
+            return [self._finalize_or_error(r) for r in requests]
+
+    def _finalize_or_error(self, request: Request) -> Union[RequestOutput, Exception]:
+        try:
+            return self.finalize(request)
+        except Exception as exc:  # noqa: BLE001 — the caller answers this stream alone
+            return exc
 
 
 def wants_speech_activity(request: Optional[Request]) -> bool:

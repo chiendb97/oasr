@@ -439,6 +439,7 @@ mod tests {
             speech_events: None,
             segments: None,
             no_speech_prob: None,
+            language: None,
             endpoint_reason: None,
         }
     }

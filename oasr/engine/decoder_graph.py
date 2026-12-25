@@ -106,7 +106,7 @@ import tvm_ffi
 from oasr.cache import PagedDecoderKv
 from oasr.utils.capture_guard import capture_guard
 
-from .capture_recovery import recover_from_failed_capture
+from .capture_recovery import recover_from_failed_capture, release_after_capture_oom
 from .offline_graph import _SharedBuffer
 
 logger = logging.getLogger(__name__)
@@ -567,14 +567,8 @@ class DecoderStepGraphCache:
         """
         self._disabled = True
         self.fallback_disabled += 1
-        recover_from_failed_capture(device, self._pool)
-        self._pool = None
-        try:
-            torch.cuda.synchronize(device)  # a replay may still be running
-        except Exception:  # pragma: no cover - the release below is best-effort
-            logger.debug("synchronize failed after a capture OOM", exc_info=True)
-        self.release()
-        torch.cuda.empty_cache()
+        pool, self._pool = self._pool, None
+        release_after_capture_oom(torch.device(device), pool, self.release)
 
     # ------------------------------------------------------------------
     # Capture

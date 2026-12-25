@@ -1,0 +1,41 @@
+# Coverage-guided fuzz targets for the audio decoders (`cargo fuzz`, nightly).
+#
+# Its own workspace, on purpose: libFuzzer and the sanitizers are not part of
+# what OASR ships, so they stay out of rust/Cargo.lock, out of the license
+# report and out of `cargo test`.  See README.md beside this file.
+[package]
+name = "oasr-asr-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oasr-asr = { path = "../crates/oasr-asr" }
+
+[[bin]]
+name = "decode_container"
+path = "fuzz_targets/decode_container.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_pcm"
+path = "fuzz_targets/decode_pcm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sniff"
+path = "fuzz_targets/sniff.rs"
+test = false
+doc = false
+bench = false

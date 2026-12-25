@@ -40,6 +40,13 @@ _TURN_BOUNDARY = "vad_segment"
 OOM_RECOVERY_TICKS = 100
 
 
+def _live(requests: List[Request]) -> List[Request]:
+    """``requests`` less the ones a failure has already finished and freed."""
+    if all(r.state is not RequestState.FINISHED for r in requests):
+        return requests
+    return [r for r in requests if r.state is not RequestState.FINISHED]
+
+
 class StreamingExecutor(Executor):
     """Streaming inference with one encoder chunk per active stream per tick.
 
@@ -336,35 +343,55 @@ class StreamingExecutor(Executor):
         stride = self._mr.stride
         keep: List[Request] = []
         for req in ready:
-            skipped = 0
-            while req.has_ready_encoder_chunk(window):
-                start = req.feature_base + req.feature_cursor
-                if self._vad.should_encode(req.request_id, start * shift, (start + window) * shift):
-                    break
-                available = req.feature_frames - req.feature_cursor
-                advanced = min(stride, available)
-                if advanced <= 0:
-                    break
-                req.feature_cursor += advanced
-                skipped += advanced
-            if skipped:
-                # Encoder work that never happened, in the unit an operator can
-                # compare against ``oasr_engine_audio_seconds_total``.
-                self._metrics.incr(m.AUDIO_SECONDS_SKIPPED, skipped * shift)
-            start_s = (req.feature_base + req.feature_cursor) * shift
-            self._maybe_close_turn(req, start_s, outputs)
-            if skipped and req.offset > 0:
-                # The next window is not the one after the last the encoder saw,
-                # so its cache and position go back to zero (rule 13).
-                self._close_turn(req, outputs, rewind_only=True)
-            if not req.has_ready_encoder_chunk(window):
+            try:
+                encode = self._gate_stream(req, window, stride, shift, outputs)
+            except Exception as exc:  # noqa: BLE001 — see _fail_cohort
+                # Closing a turn finalizes this stream's decoder and rewinds its
+                # caches; whatever that left half done is this stream's alone.
+                outputs.extend(self._fail_cohort([req], exc, "streaming_turn"))
                 continue
-            if req.offset == 0:
-                # First window of a turn: pin the reporting clock to where this
-                # turn actually starts, so the model clock can restart at zero.
-                req.stream_time_offset = start_s
-            keep.append(req)
+            if encode:
+                keep.append(req)
         return keep
+
+    def _gate_stream(
+        self,
+        req: Request,
+        window: int,
+        stride: int,
+        shift: float,
+        outputs: List[RequestOutput],
+    ) -> bool:
+        """:meth:`_gate` for one stream: whether it has a window to encode now."""
+        assert self._vad is not None
+        skipped = 0
+        while req.has_ready_encoder_chunk(window):
+            start = req.feature_base + req.feature_cursor
+            if self._vad.should_encode(req.request_id, start * shift, (start + window) * shift):
+                break
+            available = req.feature_frames - req.feature_cursor
+            advanced = min(stride, available)
+            if advanced <= 0:
+                break
+            req.feature_cursor += advanced
+            skipped += advanced
+        if skipped:
+            # Encoder work that never happened, in the unit an operator can
+            # compare against ``oasr_engine_audio_seconds_total``.
+            self._metrics.incr(m.AUDIO_SECONDS_SKIPPED, skipped * shift)
+        start_s = (req.feature_base + req.feature_cursor) * shift
+        self._maybe_close_turn(req, start_s, outputs)
+        if skipped and req.offset > 0:
+            # The next window is not the one after the last the encoder saw,
+            # so its cache and position go back to zero (rule 13).
+            self._close_turn(req, outputs, rewind_only=True)
+        if not req.has_ready_encoder_chunk(window):
+            return False
+        if req.offset == 0:
+            # First window of a turn: pin the reporting clock to where this
+            # turn actually starts, so the model clock can restart at zero.
+            req.stream_time_offset = start_s
+        return True
 
     def _maybe_close_turn(
         self, req: Request, window_start_s: float, outputs: List[RequestOutput]
@@ -700,15 +727,19 @@ class StreamingExecutor(Executor):
         t0 = time.perf_counter()
         try:
             produced = self._op.decode_streaming_batch(ready, log_probs_map)
+            decoded = time.perf_counter()
+            self._advance_vad(ready, log_probs_map)
+            # Inside the guard with the decode: these put each output back into
+            # session time, and an exception from them left ``step()`` with the
+            # tick's outputs undelivered and every live request aborted.
+            self._apply_turn_carry_batch(ready, produced)
+            self._attach_vad_events(produced)
         except Exception as exc:  # noqa: BLE001 — see _fail_cohort
             nvtx_pop()
             outputs.extend(self._fail_cohort(ready, exc, "streaming_forward"))
             return False
         nvtx_pop()
-        self._metrics.observe_stage("streaming.decode", time.perf_counter() - t0)
-        self._advance_vad(ready, log_probs_map)
-        self._apply_turn_carry_batch(ready, produced)
-        self._attach_vad_events(produced)
+        self._metrics.observe_stage("streaming.decode", decoded - t0)
         outputs.extend(produced)
         return True
 
@@ -725,6 +756,7 @@ class StreamingExecutor(Executor):
         if not running:
             return running
         ready = self._gate([r for r in running if r.has_ready_encoder_chunk(window)], outputs)
+        running = _live(running)  # less a stream whose turn could not be closed
         ready = self._limit_width(ready)
         log_probs_map = self._forward(ready, outputs) if ready else None
         if not self._audio_vad_gates:
@@ -767,11 +799,12 @@ class StreamingExecutor(Executor):
           produces when a feature failure follows a successful step.
         """
         ready = self._gate([r for r in running if r.has_ready_encoder_chunk(window)], outputs)
+        running = _live(running)  # less a stream whose turn could not be closed
         ready = self._limit_width(ready)
         log_probs_map = self._forward(ready, outputs) if ready else None
         if ready and log_probs_map is None:
             ready = []
-            running = [r for r in running if r.state is not RequestState.FINISHED]
+            running = _live(running)
 
         running = self._extract_features(running, outputs)
         if not self._audio_vad_gates:
@@ -798,12 +831,10 @@ class StreamingExecutor(Executor):
             self._metrics.observe_queue_wait(m.MODE_STREAMING, newly_admitted)
             nvtx_push("allocate_stream")
             t0 = time.perf_counter()
-            self._mr.allocate_streams(newly_admitted)  # encoder KV + CNN cache
-            for req in newly_admitted:
-                self._op.create_session(req)  # decode-side beam state
-                self._open_vad(req)  # speech-activity segmenter + endpointer
+            self._open_streams(newly_admitted, outputs)
             nvtx_pop()
             self._metrics.observe_stage("streaming.allocate", time.perf_counter() - t0)
+            running = _live(running)  # less a stream that could not be opened
 
         if not running:
             return outputs
@@ -849,29 +880,97 @@ class StreamingExecutor(Executor):
         # Every stream that ends this tick is read back together: per stream,
         # the final hypothesis was its own synchronising read-back.  The
         # bookkeeping below is per request and in the same order as before.
-        finals = self._op.finalize_streaming_batch(ending) if ending else []
+        finals = self._op.finalize_streaming_each(ending) if ending else []
         for req, endpoint, final in zip(ending, endpoints, finals):
-            self._op.fill_nbest_texts(req, final)
-            self._apply_turn_carry(req, final)
-            self._finish_vad(req, final, endpoint)
-            if req.cache_exhausted:
-                # A truncated transcript, counted where it is decided.  The
-                # allocator itself cannot report this: the capacity gate
-                # exists precisely so the pool is never asked for a block
-                # it cannot give, so there is no failed allocation to see.
-                self._metrics.incr(m.KV_EXHAUSTED)
-                if final.finish_reason is None:
-                    final.finish_reason = "length"
-            req.output = final
+            # A stream that cannot be finalized, or whose final cannot be put
+            # together, is answered with an error on its own.  The others that
+            # end this tick keep their transcripts, and so does every stream
+            # still running: an exception here used to leave ``step()``.
+            if isinstance(final, Exception):
+                outputs.extend(self._fail_cohort([req], final, "streaming_finalize"))
+                continue
+            try:
+                self._finish_stream(req, endpoint, final)
+            except Exception as exc:  # noqa: BLE001 — see _fail_cohort
+                outputs.extend(self._fail_cohort([req], exc, "streaming_finalize"))
+                continue
             outputs.append(final)
-            self._op.free_session(req)  # decode-side beam state
-            self._mr.free_stream(req)  # encoder KV + CNN cache
+            # Released like a failed stream's: each on its own, so one that
+            # raises does not keep the next from returning its slot.
+            for release in (self._op.free_session, self._mr.free_stream):
+                try:
+                    release(req)
+                except Exception:  # noqa: BLE001 — the transcript is already out
+                    logger.warning(
+                        "failed releasing %s for finished stream %s",
+                        getattr(release, "__name__", release),
+                        req.request_id,
+                        exc_info=True,
+                    )
             self._close_vad(req.request_id)
             self._scheduler.finish_request(req.request_id)
         nvtx_pop()
         self._metrics.observe_stage("streaming.finalize", time.perf_counter() - t0)
 
         return outputs
+
+    def _open_streams(self, admitted: List[Request], outputs: List[RequestOutput]) -> None:
+        """Give each newly admitted stream its caches, its decoder state and its policy.
+
+        A stream that cannot be opened is failed on its own.  The encoder
+        caches of a cohort are allocated in one call, and when that raises
+        nothing says which stream it was for: whatever part of the cohort it
+        did allocate is given back, and each stream is then opened alone, so
+        the one the pool cannot hold is the one that fails.  An exception here
+        used to leave ``step()`` and abort every live request.
+        """
+        try:
+            self._mr.allocate_streams(admitted)  # encoder KV + CNN cache
+            opened = list(admitted)
+        except Exception as exc:  # noqa: BLE001 — attributed per stream below
+            # Before anything is released: nothing is retried on a dead device.
+            health.raise_if_device_died(
+                exc, "streaming allocate failed", getattr(self, "_device", None)
+            )
+            for req in admitted:
+                try:
+                    self._mr.free_stream(req)
+                except Exception:  # noqa: BLE001 — it may hold nothing
+                    logger.debug("nothing to release for %s", req.request_id)
+            opened = []
+            for req in admitted:
+                try:
+                    self._mr.allocate_streams([req])
+                except Exception as one:  # noqa: BLE001 — see _fail_cohort
+                    outputs.extend(self._fail_cohort([req], one, "streaming_allocate"))
+                else:
+                    opened.append(req)
+        for req in opened:
+            try:
+                self._op.create_session(req)  # decode-side beam state
+                self._open_vad(req)  # speech-activity segmenter + endpointer
+            except Exception as exc:  # noqa: BLE001 — see _fail_cohort
+                outputs.extend(self._fail_cohort([req], exc, "streaming_allocate"))
+
+    def _finish_stream(
+        self,
+        req: Request,
+        endpoint: Optional["EndpointDecision"],
+        final: RequestOutput,
+    ) -> None:
+        """Complete a finalized stream's last output: alternatives, turns, speech activity."""
+        self._op.fill_nbest_texts(req, final)
+        self._apply_turn_carry(req, final)
+        self._finish_vad(req, final, endpoint)
+        if req.cache_exhausted:
+            # A truncated transcript, counted where it is decided.  The
+            # allocator itself cannot report this: the capacity gate
+            # exists precisely so the pool is never asked for a block
+            # it cannot give, so there is no failed allocation to see.
+            self._metrics.incr(m.KV_EXHAUSTED)
+            if final.finish_reason is None:
+                final.finish_reason = "length"
+        req.output = final
 
     def _finish_vad(
         self,

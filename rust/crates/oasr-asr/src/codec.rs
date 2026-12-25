@@ -10,11 +10,15 @@
 //! PCM, and requiring every one of them to transcode first was the single
 //! largest gap between the API and what clients actually hold.
 //!
-//! **Opus is the one common codec missing.** symphonia has no pure-Rust Opus
-//! decoder, and the alternative is a C library (libopus) that would change the
-//! build requirements for every user.  A WebM/Ogg body carrying an Opus track
-//! therefore demuxes and then fails with [`AudioError::UnsupportedCodec`]
-//! naming the codec — a declared gap rather than a silent wrong answer.
+//! **Opus is decoded by libopus**, the one decoder here that is not symphonia's
+//! own: symphonia demuxes WebM and Ogg but has no Opus decoder, and Opus is
+//! what a browser records.  The reference decoder is compiled from bundled
+//! source and linked statically behind symphonia's decoder interface (the
+//! `opus` feature, on by default; it needs a C compiler and CMake to build).
+//! Without the feature an Opus track demuxes and then fails with
+//! [`AudioError::UnsupportedCodec`] naming the codec — a declared gap rather
+//! than a silent wrong answer, which is also what any other codec without a
+//! decoder gets.
 //!
 //! Container *identification* is unconditional: with the feature off the
 //! sniffer still recognises an MP3 and the request is rejected saying so,
@@ -24,6 +28,8 @@
 use symphonia::core::audio::GenericAudioBufferRef;
 #[cfg(feature = "codecs")]
 use symphonia::core::codecs::audio::AudioDecoderOptions;
+#[cfg(feature = "codecs")]
+use symphonia::core::codecs::registry::CodecRegistry;
 #[cfg(feature = "codecs")]
 use symphonia::core::codecs::CodecParameters;
 #[cfg(feature = "codecs")]
@@ -53,7 +59,7 @@ pub enum Container {
     /// with the `codecs` feature off.
     Wav,
     Flac,
-    /// Ogg bitstream: Vorbis is decodable, Opus is not (see the module docs).
+    /// Ogg bitstream: Vorbis, and Opus with the `opus` feature.
     Ogg,
     /// MPEG audio (MP3), either bare frame-sync or behind an ID3v2 tag.
     Mp3,
@@ -180,6 +186,22 @@ pub fn container_from_hint(hint: &str) -> Option<Container> {
     None
 }
 
+/// Every decoder this build has: symphonia's own, and libopus for Opus.
+///
+/// symphonia's default registry is closed, so this is a registry of our own
+/// with the same contents plus one.
+#[cfg(feature = "codecs")]
+fn codecs() -> &'static CodecRegistry {
+    static REGISTRY: std::sync::OnceLock<CodecRegistry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        #[cfg(feature = "opus")]
+        registry.register_audio_decoder::<symphonia_adapter_libopus::OpusDecoder>();
+        registry
+    })
+}
+
 /// Decode a compressed container to f32 mono PCM at the container's own rate.
 ///
 /// `max_samples` bounds decoded memory independently of compressed body size.
@@ -260,7 +282,7 @@ pub(crate) fn container_waveform(
         _ => 0,
     };
 
-    let mut decoder = symphonia::default::get_codecs()
+    let mut decoder = codecs()
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|_| {
             AudioError::UnsupportedCodec(format!(

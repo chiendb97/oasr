@@ -21,9 +21,13 @@ and coding agents alike, and it is worth reading before a non-trivial change.
 - **Pick up an issue.** Issues labelled
   [`good first issue`](https://github.com/chiendb97/oasr/labels/good%20first%20issue)
   and [`help wanted`](https://github.com/chiendb97/oasr/labels/help%20wanted)
-  are scoped for outside contributors.
+  are scoped for outside contributors, where there are some. Where there are
+  none, [what needs no GPU](#contributing-without-a-gpu) is always open.
 - **Improve the docs.** [`docs/`](docs/README.md) holds stable technical
   documentation, and a fix there needs no GPU to validate.
+- **Add a model to the catalogue.** A checkpoint that already loads becomes a
+  tested one with an entry in `oasr/models/catalog.py`
+  ([docs/checkpoints.md](docs/checkpoints.md#the-catalogue)).
 
 For a substantial change, such as a new architecture, decode family or kernel
 family, please open an issue first so the design can be agreed before you
@@ -46,6 +50,52 @@ set -a; source .env; set +a          # every test and benchmark command assumes 
 Requirements: a CUDA 13 toolkit, an NVIDIA GPU of compute capability 7.5 or
 newer on a driver that supports CUDA 13 (R580 or newer), Python 3.10 to 3.13,
 PyTorch 2.12, CMake ≥ 3.18, a Rust toolchain and `protobuf-compiler`.
+
+## Contributing without a GPU
+
+Much of OASR can be changed and checked on a laptop. Everything below is what
+the pull-request checks run, on GitHub-hosted machines with no GPU:
+
+```bash
+# Python: no build step, CPU-only PyTorch
+pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.12.*" torchaudio torchcodec
+pip install numpy "apache-tvm-ffi>=0.1.0" "jinja2>=3.0" "PyYAML>=5.4" safetensors \
+    huggingface_hub sentencepiece tokenizers transformers soundfile \
+    "httpx>=0.27.0" "websockets>=12.0" "soxr>=0.3"
+pip install -r requirements-dev.txt
+
+black --check oasr/ tests/ benchmarks/ scripts/ ci/
+isort --check-only oasr/ tests/ benchmarks/ scripts/ ci/
+ruff check oasr/ tests/ benchmarks/ scripts/ ci/
+python scripts/mypy_ratchet.py
+PYTHONPATH=. python -m pytest tests/ -m "not slow and not concurrent" -q
+
+# The checks that keep the repository consistent with itself
+python scripts/check_release_metadata.py   # versions, CUDA architectures, classifiers
+python scripts/check_doc_commands.py       # every command in the docs names real flags
+python scripts/gen_docs.py --check         # the generated tables in the docs are current
+python ci/gpu_suites.py --check            # every test file belongs to a suite
+
+# The Rust front-end: needs a Rust toolchain, protobuf-compiler, CMake and Python headers
+cd rust && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+
+# The documentation site
+pip install -r requirements-docs.txt && mkdocs build --strict
+```
+
+`import oasr` works without the compiled extensions and without CUDA, which is
+what lets the CPU suite run: the tests that need a GPU or a checkpoint skip,
+and the summary says how many.
+
+What this covers well: the HTTP, WebSocket and gRPC front-ends (Rust, with a
+stand-in engine), audio decoding, the scheduler and the batching policies, the
+executors' failure handling, tokenizers, checkpoint conversion logic, the model
+catalogue, the command-line tools, the benchmark harnesses, and the
+documentation.
+
+What it cannot check: a kernel, a layer, a model's numerics, or anything whose
+answer is a transcript. For those, open the pull request and say what you could
+not run; a maintainer runs the GPU suites on your branch before merging.
 
 ## Making a change
 
@@ -95,11 +145,45 @@ maintainer will run them on your branch before merging.
 
 ## Pull request guidelines
 
-- Keep one concern per pull request.
+- Keep one concern per pull request, and keep it small: under about 500 changed
+  lines is reviewable; past about 1,500 non-test lines, open with a short
+  design note and split what can be split.
 - Describe *what* changed and *why*, and say how you validated it (which GPU,
-  which checkpoints, and what the asset table said).
+  which checkpoints, and what the asset table said). A change to a kernel, a
+  layer, a model or the engine carries the link to its GPU run.
 - Update the relevant page in `docs/` when you change behaviour that a user or
-  an extender relies on.
+  an extender relies on, and add a line to `CHANGELOG.md` when a user would
+  notice.
+- A pull request that is not urgent stays open for a day before it merges.
+
+## Sign your work
+
+Commits carry a `Signed-off-by` line, which `git commit -s` adds:
+
+```
+Signed-off-by: Your Name <you@example.com>
+```
+
+It certifies the [Developer Certificate of Origin](https://developercertificate.org/):
+that you wrote the change or otherwise have the right to submit it under the
+project's license. No contributor agreement is signed.
+
+## AI assistance
+
+Using an AI assistant to write or review a change is fine. Submitting what it
+wrote without owning it is not. For any pull request, with or without
+assistance:
+
+- **A person has read every changed line** and can explain it.
+- **A person has validated the behaviour**, end to end, on real inputs: run the
+  tests with the assets present, read the asset table, and for a kernel, layer
+  or model change, run it on a GPU. Generated tests that pass are not evidence
+  that the change is right.
+- **The pull request says assistance was used**, and for what. This is not a
+  mark against it; it tells the reviewer where to look harder.
+
+A pull request opened by an unattended agent, with no person answerable for it,
+is closed. The sign-off above is made by a person, about the whole change.
 
 ## Reporting a security issue
 

@@ -14,8 +14,9 @@ set -euo pipefail
 
 packages=(
     # Python (Ubuntu 24.04's 3.12, the cp312 the wheels target) and the native
-    # toolchain.  libssl-dev + pkg-config: openssl-sys, deep in oasr._core's
-    # tree.  protoc: tonic's build.rs; libprotobuf-dev holds the well-known
+    # toolchain.  libssl-dev + pkg-config: for whatever a developer builds
+    # beside OASR; its own Rust tree no longer links OpenSSL.  protoc: tonic's
+    # build.rs; libprotobuf-dev holds the well-known
     # types rust/proto imports (google/protobuf/duration.proto), which
     # protobuf-compiler only recommends -- without it the gRPC crate, and with
     # it oasr._core, does not build.

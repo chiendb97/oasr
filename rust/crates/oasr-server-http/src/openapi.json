@@ -1,0 +1,1210 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "OASR",
+    "version": "0.0.0",
+    "summary": "Speech recognition on NVIDIA GPUs, behind an OpenAI-compatible API.",
+    "description": "The HTTP routes of `oasr-server`. `/v1/audio/transcriptions` and `/v1/audio/translations` follow OpenAI's audio API, so an OpenAI client works after a change of base URL. A request field is acted on or refused by name, never accepted and ignored: what the loaded model can act on is listed by `GET /v1/models`. The upload routes need a server in offline mode; a server in streaming mode answers them with 400 and serves `/v1/realtime`. gRPC (`oasr.speech.v1.Speech`) is served on its own port and is described by `rust/proto/oasr_speech_v1.proto`.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    }
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8080",
+      "description": "The default bind: this machine only."
+    }
+  ],
+  "security": [
+    {},
+    {
+      "bearerAuth": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "transcription",
+      "description": "File uploads, answered in one response."
+    },
+    {
+      "name": "realtime",
+      "description": "A live stream over a WebSocket."
+    },
+    {
+      "name": "service",
+      "description": "What the server is, and whether it is up."
+    }
+  ],
+  "paths": {
+    "/v1/audio/transcriptions": {
+      "post": {
+        "tags": [
+          "transcription"
+        ],
+        "operationId": "createTranscription",
+        "summary": "Transcribe an audio file.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "file"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "The audio, in any container the server decodes: WAV, FLAC, MP3, M4A/AAC, ALAC, Ogg (Vorbis, Opus), WebM (Opus), AIFF, CAF. Any sample rate; downmixed to mono."
+                  },
+                  "model": {
+                    "type": "string",
+                    "description": "Accepted and ignored unless the server was started with `--served-model-name`, in which case an unknown name is 404. One process serves one model."
+                  },
+                  "language": {
+                    "type": "string",
+                    "description": "Source language: BCP-47 (`en-US`) or ISO-639 (`en`), reduced to the primary subtag. Refused by a model with no language control. Left out, a multilingual Whisper detects it.",
+                    "examples": [
+                      "en",
+                      "fr-FR"
+                    ]
+                  },
+                  "prompt": {
+                    "type": "string",
+                    "description": "Text to condition on: names, spellings and style for Whisper (its last 223 tokens are used), the instruction for a speech LLM. Refused by a model that cannot condition on one."
+                  },
+                  "response_format": {
+                    "type": "string",
+                    "enum": [
+                      "json",
+                      "text",
+                      "srt",
+                      "vtt",
+                      "verbose_json"
+                    ],
+                    "default": "json"
+                  },
+                  "temperature": {
+                    "type": "number",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "0 is greedy; above 0 samples (autoregressive models)."
+                  },
+                  "stream": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Answer with server-sent events. `json` and `text` formats only."
+                  },
+                  "timestamp_granularities[]": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "segment",
+                        "word"
+                      ]
+                    },
+                    "description": "With `response_format=verbose_json`. `word` adds a `words` array; `segment` cuts `segments` into phrases. Refused by a model that does not time words."
+                  },
+                  "chunking_strategy": {
+                    "description": "`\"auto\"`, or a `server_vad` object as a JSON string: segments from detected speech. Needs a server started with `--vad-mode`.",
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "object"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The transcript, in the requested `response_format`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Transcription"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VerboseTranscription"
+                    }
+                  ]
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`text`, `srt` and `vtt`."
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`stream=true`: `transcript.text.delta` events, then `transcript.text.done`, then `[DONE]`."
+              }
+            }
+          },
+          "400": {
+            "description": "A field is missing, malformed, unknown, or one the loaded model cannot act on. `error.param` names it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The server has a key and the request did not present it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`--served-model-name` is set and `model` is not one of the names.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "The request took longer than `--request-timeout-secs`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The audio is larger than `--max-audio-mib`, or decodes to more than `--max-audio-seconds`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The engine failed this request; the server log has the cause.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The audio is in a codec this server does not decode (AMR, Speex).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The server is draining, its engine cannot serve, or it holds as much audio as `--max-buffered-audio-mib` allows (`Retry-After` says when to try again).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/audio/translations": {
+      "post": {
+        "tags": [
+          "transcription"
+        ],
+        "operationId": "createTranslation",
+        "summary": "Translate an audio file to English.",
+        "description": "Needs a model with a task control (Whisper); any other answers 400. `language` is the source language.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "file"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "The audio, in any container the server decodes: WAV, FLAC, MP3, M4A/AAC, ALAC, Ogg (Vorbis, Opus), WebM (Opus), AIFF, CAF. Any sample rate; downmixed to mono."
+                  },
+                  "model": {
+                    "type": "string",
+                    "description": "Accepted and ignored unless the server was started with `--served-model-name`, in which case an unknown name is 404. One process serves one model."
+                  },
+                  "language": {
+                    "type": "string",
+                    "description": "Source language: BCP-47 (`en-US`) or ISO-639 (`en`), reduced to the primary subtag. Refused by a model with no language control. Left out, a multilingual Whisper detects it.",
+                    "examples": [
+                      "en",
+                      "fr-FR"
+                    ]
+                  },
+                  "prompt": {
+                    "type": "string",
+                    "description": "Text to condition on: names, spellings and style for Whisper (its last 223 tokens are used), the instruction for a speech LLM. Refused by a model that cannot condition on one."
+                  },
+                  "response_format": {
+                    "type": "string",
+                    "enum": [
+                      "json",
+                      "text",
+                      "srt",
+                      "vtt",
+                      "verbose_json"
+                    ],
+                    "default": "json"
+                  },
+                  "temperature": {
+                    "type": "number",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "0 is greedy; above 0 samples (autoregressive models)."
+                  },
+                  "stream": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Answer with server-sent events. `json` and `text` formats only."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The transcript, in the requested `response_format`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Transcription"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VerboseTranscription"
+                    }
+                  ]
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`text`, `srt` and `vtt`."
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`stream=true`: `transcript.text.delta` events, then `transcript.text.done`, then `[DONE]`."
+              }
+            }
+          },
+          "400": {
+            "description": "A field is missing, malformed, unknown, or one the loaded model cannot act on. `error.param` names it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The server has a key and the request did not present it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`--served-model-name` is set and `model` is not one of the names.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "The request took longer than `--request-timeout-secs`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The audio is larger than `--max-audio-mib`, or decodes to more than `--max-audio-seconds`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The engine failed this request; the server log has the cause.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The audio is in a codec this server does not decode (AMR, Speex).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The server is draining, its engine cannot serve, or it holds as much audio as `--max-buffered-audio-mib` allows (`Retry-After` says when to try again).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/speech:recognize": {
+      "post": {
+        "tags": [
+          "transcription"
+        ],
+        "operationId": "recognize",
+        "summary": "Transcribe raw audio, with the configuration in the query string.",
+        "description": "The body is the audio itself, with no JSON envelope and no base64. The response follows Google Speech-to-Text's `RecognizeResponse`.",
+        "parameters": [
+          {
+            "name": "encoding",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "AUTO",
+                "LINEAR16",
+                "LINEAR32F",
+                "MULAW",
+                "ALAW",
+                "WAV",
+                "FLAC",
+                "MP3",
+                "M4A",
+                "AIFF",
+                "CAF",
+                "OGG",
+                "OGG_OPUS",
+                "WEBM",
+                "WEBM_OPUS"
+              ]
+            },
+            "description": "What the body is. `AUTO` reads the container from the body's own header."
+          },
+          {
+            "name": "sample_rate",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 4000,
+              "maximum": 384000
+            },
+            "description": "Sample rate of headerless PCM; a container carries its own. Unset means the model's rate."
+          },
+          {
+            "name": "language",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "task",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "transcribe",
+                "translate"
+              ]
+            }
+          },
+          {
+            "name": "prompt",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "enable_word_time_offsets",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "max_alternatives",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "More than 1 returns that many hypotheses (beam decode families)."
+          },
+          {
+            "name": "max_new_tokens",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "temperature",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "top_k",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "top_p",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            }
+          },
+          {
+            "name": "priority",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            },
+            "description": "Scheduling class; lower is sooner."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The transcript.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecognizeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A parameter is missing or malformed, or one the model cannot act on.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The key is missing or wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "The request timed out.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The audio is too large or too long.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The engine failed this request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleError"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "An encoding this server does not decode.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The server cannot take the request now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/realtime": {
+      "get": {
+        "tags": [
+          "realtime"
+        ],
+        "operationId": "realtime",
+        "summary": "Open a realtime transcription session (WebSocket).",
+        "description": "Upgrades to a WebSocket carrying OpenAI's realtime transcription protocol: `session.update`, `input_audio_buffer.append` / `.commit`, and `conversation.item.input_audio_transcription.delta` / `.completed` events, any number of turns per connection. Server-side turn detection needs a streaming model. A browser, which cannot set a header on a WebSocket, presents the key as the subprotocol `openai-insecure-api-key.<key>`. The events are documented in docs/serving.md.",
+        "parameters": [
+          {
+            "name": "intent",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "transcription"
+              ]
+            },
+            "description": "Sent by OpenAI's clients; accepted."
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching protocols: the session is open."
+          },
+          "401": {
+            "description": "The key is missing or wrong."
+          },
+          "503": {
+            "description": "No session is free, or the server is draining."
+          }
+        }
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "tags": [
+          "service"
+        ],
+        "operationId": "listModels",
+        "summary": "The model this server serves, and what it can act on.",
+        "responses": {
+          "200": {
+            "description": "One entry per name the server answers to.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The server has a key and the request did not present it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": [
+          "service"
+        ],
+        "operationId": "getOpenApi",
+        "summary": "This document.",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The server has a key and the request did not present it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "tags": [
+          "service"
+        ],
+        "operationId": "metrics",
+        "summary": "Prometheus metrics.",
+        "responses": {
+          "200": {
+            "description": "Prometheus text exposition format.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The server has a key and the request did not present it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "tags": [
+          "service"
+        ],
+        "operationId": "healthz",
+        "security": [
+          {}
+        ],
+        "summary": "Liveness.",
+        "responses": {
+          "200": {
+            "description": "The process is up; the model may still be loading."
+          },
+          "503": {
+            "description": "The engine can never serve again; the body says why."
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "tags": [
+          "service"
+        ],
+        "operationId": "readyz",
+        "security": [
+          {}
+        ],
+        "summary": "Readiness.",
+        "responses": {
+          "200": {
+            "description": "The model is loaded and an engine can serve."
+          },
+          "503": {
+            "description": "Loading, draining, or the engine cannot serve; the body says which."
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Required on every route but the probes when the server was started with `OASR_API_KEY` or `--api-key`; not checked otherwise."
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "An error, in OpenAI's envelope.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "message",
+              "type"
+            ],
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "examples": [
+                  "invalid_request_error"
+                ]
+              },
+              "param": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The request field at fault, when there is one."
+              },
+              "code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "examples": [
+                  "invalid_api_key"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "GoogleError": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "integer"
+              },
+              "status": {
+                "type": "string",
+                "examples": [
+                  "INVALID_ARGUMENT"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "Transcription": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "Word": {
+        "type": "object",
+        "required": [
+          "word",
+          "start",
+          "end"
+        ],
+        "properties": {
+          "word": {
+            "type": "string",
+            "description": "A literal substring of `text`."
+          },
+          "start": {
+            "type": "number",
+            "description": "Seconds."
+          },
+          "end": {
+            "type": "number"
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "An OASR extension."
+          }
+        }
+      },
+      "Segment": {
+        "type": "object",
+        "required": [
+          "id",
+          "start",
+          "end",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "seek": {
+            "type": "integer"
+          },
+          "start": {
+            "type": "number"
+          },
+          "end": {
+            "type": "number"
+          },
+          "text": {
+            "type": "string",
+            "description": "A slice of the transcript: the segments joined are `text`."
+          },
+          "tokens": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "temperature": {
+            "type": "number"
+          },
+          "no_speech_prob": {
+            "type": "number",
+            "description": "Where the model produces one (Whisper)."
+          }
+        }
+      },
+      "VerboseTranscription": {
+        "type": "object",
+        "required": [
+          "task",
+          "duration",
+          "text",
+          "segments",
+          "request_id"
+        ],
+        "properties": {
+          "task": {
+            "type": "string",
+            "enum": [
+              "transcribe",
+              "translate"
+            ]
+          },
+          "language": {
+            "type": "string",
+            "description": "The language the transcript was decoded in: the one the request named, or the one detected. An ISO-639 code."
+          },
+          "duration": {
+            "type": "number",
+            "description": "Seconds of audio."
+          },
+          "text": {
+            "type": "string"
+          },
+          "segments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Segment"
+            },
+            "description": "Phrases cut from word timings with `timestamp_granularities[]=segment`; one per detected speech span with `chunking_strategy`; otherwise one for the whole file."
+          },
+          "words": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Word"
+            },
+            "description": "Present only with `timestamp_granularities[]=word`."
+          },
+          "request_id": {
+            "type": "string",
+            "description": "An OASR extension."
+          },
+          "finish_reason": {
+            "type": "string",
+            "enum": [
+              "stop",
+              "length"
+            ],
+            "description": "An OASR extension: `length` when a generation cap cut the transcript short."
+          }
+        }
+      },
+      "Model": {
+        "type": "object",
+        "required": [
+          "id",
+          "object"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "object": {
+            "type": "string",
+            "const": "model"
+          },
+          "owned_by": {
+            "type": "string"
+          },
+          "info": {
+            "type": "object",
+            "description": "An OASR extension: what the engine loaded.",
+            "properties": {
+              "decode_method": {
+                "type": "string"
+              },
+              "service_mode": {
+                "type": "string",
+                "enum": [
+                  "offline",
+                  "streaming"
+                ]
+              },
+              "capabilities": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "request_options": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "language",
+                    "prompt",
+                    "task"
+                  ]
+                },
+                "description": "The options that change what is decoded and that this model acts on. One not listed is refused."
+              },
+              "word_timings": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "offline",
+                    "streaming"
+                  ]
+                },
+                "description": "The modes in which this model times words."
+              },
+              "sample_rate": {
+                "type": "integer"
+              },
+              "device": {
+                "type": "string"
+              },
+              "dtype": {
+                "type": "string"
+              },
+              "max_batch_size": {
+                "type": "integer"
+              },
+              "vocab_size": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      },
+      "ModelList": {
+        "type": "object",
+        "required": [
+          "object",
+          "data"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "list"
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Model"
+            }
+          }
+        }
+      },
+      "RecognizeResponse": {
+        "type": "object",
+        "required": [
+          "results",
+          "requestId"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "alternatives": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "transcript",
+                      "confidence"
+                    ],
+                    "properties": {
+                      "transcript": {
+                        "type": "string"
+                      },
+                      "confidence": {
+                        "type": "number"
+                      },
+                      "words": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "word": {
+                              "type": "string"
+                            },
+                            "startTimeS": {
+                              "type": "number"
+                            },
+                            "endTimeS": {
+                              "type": "number"
+                            },
+                            "confidence": {
+                              "type": "number"
+                            }
+                          }
+                        }
+                      },
+                      "tokens": {
+                        "type": "array",
+                        "items": {
+                          "type": "integer"
+                        }
+                      }
+                    }
+                  }
+                },
+                "languageCode": {
+                  "type": "string"
+                },
+                "resultEndTimeS": {
+                  "type": "number"
+                },
+                "finishReason": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -45,7 +45,11 @@ def _add_common_transcribe_args(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--model", help="model name to request (servers with --served-model-name)")
     p.add_argument("--language", help='source language, e.g. "en" or "fr-FR"')
-    p.add_argument("--prompt", help="prompt override (speech-LLM families)")
+    p.add_argument(
+        "--prompt",
+        help="text to condition on: spellings and names for Whisper, the instruction "
+        "for a speech LLM; refused by a model that cannot take one",
+    )
     p.add_argument("--temperature", type=float, help="0 = greedy (default)")
     p.add_argument(
         "--response-format",
@@ -91,9 +95,45 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_transcribe_args(p)
     p.set_defaults(func=lambda a: _cmd_transcribe(a, task="translate"))
 
-    p = sub.add_parser("models", help="list the models a server is serving")
+    p = sub.add_parser(
+        "models",
+        help="list the models a server is serving, or (--available) the tested checkpoints",
+    )
     p.add_argument("--url", default=DEFAULT_BASE_URL)
+    p.add_argument(
+        "--available",
+        action="store_true",
+        help="list the catalogue instead: the checkpoints OASR is tested with, by the "
+        "name `oasr pull` and `--ckpt-dir` take",
+    )
+    p.add_argument("--json", action="store_true", help="with --available: one JSON document")
     p.set_defaults(func=_cmd_models)
+
+    p = sub.add_parser(
+        "pull",
+        help="download a checkpoint: the files the engine reads, at the tested revision",
+        description="Download a checkpoint from the catalogue (`oasr models --available`) at "
+        "its pinned revision, fetching only the files the engine reads, and print where it "
+        "is.  A Hub repository id that is not in the catalogue is downloaded whole.",
+    )
+    p.add_argument("name", help="a catalogue name, or a Hub repository id (owner/name)")
+    p.add_argument(
+        "--to",
+        metavar="DIR",
+        default=None,
+        help="download into DIR instead of the Hugging Face cache",
+    )
+    p.add_argument(
+        "--revision",
+        default=None,
+        help="a commit, tag or branch instead of the catalogue's pin (untested by definition)",
+    )
+    p.add_argument(
+        "--all-files",
+        action="store_true",
+        help="the whole repository, not only the files the engine reads",
+    )
+    p.set_defaults(func=_cmd_pull)
 
     p = sub.add_parser(
         "serve",
@@ -310,7 +350,57 @@ def _load_audio(path: str, sample_rate: int):
 # ---------------------------------------------------------------------------
 
 
+def _print_catalog(as_json: bool) -> int:
+    """The catalogue, as a table or as JSON."""
+    from dataclasses import asdict
+
+    from oasr.models import catalog
+
+    entries = catalog.available()
+    if as_json:
+        print(json.dumps([asdict(e) for e in entries], indent=2))
+        return 0
+    width = max(len(e.name) for e in entries)
+    for e in entries:
+        size = f"{e.size_mib / 1024:.1f} GiB" if e.size_mib >= 1024 else f"{e.size_mib} MiB"
+        print(f"{e.name:<{width}}  {e.family}")
+        print(f"{'':<{width}}  {' + '.join(e.modes)} · {e.languages} · {size}")
+        print(f"{'':<{width}}  {e.repo}@{e.revision[:12]} · licence: {e.license or 'not stated'}")
+        if e.note:
+            print(f"{'':<{width}}  {e.note}")
+    print(
+        "\nServe one with `oasr-server --ckpt-dir <name>`; `oasr pull <name>` downloads it first."
+    )
+    return 0
+
+
+def _cmd_pull(args: argparse.Namespace) -> int:
+    """Download a checkpoint and print the directory it is in."""
+    from oasr.models.loaders import resolve_checkpoint
+
+    try:
+        resolved = resolve_checkpoint(
+            args.name,
+            revision=args.revision,
+            # Every file: a pattern that matches all of them, over the catalogue's list.
+            allow_patterns=["*"] if args.all_files else None,
+            local_dir=args.to,
+        )
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        print(f"oasr pull: {exc}", file=sys.stderr)
+        return 2
+    if resolved.entry is not None and args.revision is None and not args.all_files:
+        print(
+            f"{resolved.entry.name}: {resolved.repo}@{(resolved.revision or '')[:12]}",
+            file=sys.stderr,
+        )
+    print(resolved.local_dir)
+    return 0
+
+
 def _cmd_models(args: argparse.Namespace) -> int:
+    if args.available:
+        return _print_catalog(args.json)
     for model in OASRClient(args.url).models():
         info = model.get("info") or {}
         detail = ", ".join(

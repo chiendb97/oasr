@@ -14,24 +14,30 @@ this module is only what makes an AED decoder different from the speech-LLM one:
 
 The decoder must expose ``prefill`` / ``step`` / ``select`` and the model config
 must provide generation-control ids.  Per-request options carry a generation cap
-and sampling controls.  Free-text ``prompt`` is ignored because it has no SOT
-slot; ``task`` and ``language`` replace their corresponding SOT ids.
+and sampling controls; ``task`` and ``language`` replace their corresponding SOT
+ids.  A request that names no language has it **detected**, when the checkpoint
+leaves the language to the audio (:meth:`AedDecodeStrategy._detect_languages`).
 """
 
 from __future__ import annotations
 
 import logging
+import re
+from collections import OrderedDict
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Optional, Tuple
 
 import torch
 
 from oasr.utils.staging import to_device
 
+from .. import health
 from ..request import DecodingOptions, Request
 from .alignment import TokenAlignment
 from .attention_align import resolve_alignment_heads, token_frame_spans
 from .base import register_decode_strategy, wants_speech_activity
-from .incremental import ArGroup, IncrementalArStrategy, Prefill
+from .incremental import ArGroup, ArOptions, IncrementalArStrategy, Prefill
+from .options import option
 
 if TYPE_CHECKING:
     from oasr.models.base import BaseAsrModel
@@ -42,15 +48,48 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+#: Distinct prompt strings whose tokens are kept (:meth:`_encode_prompt`).
+_PROMPT_CACHE_SIZE = 256
+#: How a Whisper control token is spelled, for naming one found in a prompt.
+_CONTROL_TOKEN = re.compile(r"<\|[^|<>]*\|>")
+
+
+@dataclass(frozen=True)
+class AedOptions(ArOptions):
+    """AED options: the AR base's, plus what is the checkpoint's to decide."""
+
+    detect_language: Optional[bool] = option(
+        None,
+        doc=(
+            "Detect the language of a request that names none, from one decoder "
+            "position after <|startoftranscript|>.  None (default) follows the "
+            "checkpoint: on for a multilingual Whisper whose generation config "
+            "leaves the language open, off otherwise.  0 decodes such requests "
+            "in the checkpoint's default language (<|en|>) instead."
+        ),
+    )
+
+
 @register_decode_strategy("aed")
 class AedDecodeStrategy(IncrementalArStrategy):
     """Incremental greedy AED decoding."""
 
     decode_type: ClassVar[str] = "aed"
+    options_cls: ClassVar[type] = AedOptions
     emit_partials: ClassVar[bool] = False
-    #: Both slots exist in the SOT sequence, so both can be set per request.
-    selective_options: ClassVar[Tuple[str, ...]] = ("task", "language")
     speech_activity_kind: ClassVar[str] = "aed_no_speech"
+
+    @property
+    def selective_options(self) -> Tuple[str, ...]:  # type: ignore[override]
+        """``task`` and ``language`` have slots in the SOT sequence; ``prompt``
+        is declared from what *this* checkpoint can do with one.
+
+        A text prompt goes ahead of ``<|startoftranscript|>``, introduced by
+        ``<|startofprev|>``, so it needs that token and a tokenizer that can
+        encode.  A bundle with neither refuses the option, which is what the
+        whole family did while the prompt was read and dropped.
+        """
+        return ("task", "language", "prompt") if self._takes_prompt else ("task", "language")
 
     @property
     def asr_speech_activity_modes(self) -> Tuple[str, ...]:
@@ -110,6 +149,63 @@ class AedDecodeStrategy(IncrementalArStrategy):
         self._can_align = callable(getattr(decoder, "cross_attention", None))
         self._align_heads: Optional[List[Tuple[int, int]]] = None
 
+        # -- text prompt -------------------------------------------------
+        tokenizer = getattr(detok, "tokenizer", None)
+        sot_prev = getattr(mcfg, "sot_prev_token_id", None)
+        self._sot_prev: Optional[int] = None if sot_prev is None else int(sot_prev)
+        self._encoder = (
+            tokenizer if tokenizer is not None and bool(tokenizer.supports_encode) else None
+        )
+        # Whisper keeps the last ``n_ctx // 2 - 1`` tokens of a prompt: half the
+        # decoder's context, less the token that introduces it.  Here also half
+        # of what a row is budgeted, since the pool gives a prompted row no
+        # more positions than any other (``_position_budget``); the two agree
+        # at the default ``max_new_tokens``.
+        self._max_prompt_tokens = max(
+            0,
+            min(
+                int(mcfg.max_target_positions) // 2 - 1,
+                self._position_budget() // 2 - 1 - len(self._prompt),
+            ),
+        )
+        self._takes_prompt = bool(
+            self._sot_prev is not None and self._encoder is not None and self._max_prompt_tokens
+        )
+        # Prompt text -> ``<|startofprev|>`` + its tokens.  A deployment's
+        # prompts are a handful of fixed strings (a vocabulary, a style), and
+        # each is asked for twice per request: at admission and at prefill.
+        self._prefix_cache: "OrderedDict[str, List[int]]" = OrderedDict()
+
+        # -- language ----------------------------------------------------
+        # Where the language sits in the prompt, and which token is which
+        # language.  A checkpoint with no such slot (English-only) has neither.
+        self._language_of: Dict[int, str] = {
+            int(tok): code
+            for code, tok in (getattr(mcfg, "language_token_ids", None) or {}).items()
+        }
+        self._language_slot: Optional[int] = next(
+            (i for i, tok in enumerate(self._prompt) if int(tok) in self._language_of), None
+        )
+        self._language_ids = sorted(self._language_of)
+        self._language_idx: Dict[torch.device, torch.Tensor] = {}
+        wanted = getattr(self.options, "detect_language", None)
+        if wanted is None:
+            wanted = bool(getattr(mcfg, "detect_language", False))
+        # Declared from what this checkpoint and decoder can do, like the word
+        # timings above: a prompt with no language slot has nothing to detect
+        # into, and a decoder without `peek_logits` cannot look before the slot.
+        self._detects_language = bool(
+            wanted
+            and self._language_slot is not None
+            and callable(getattr(decoder, "peek_logits", None))
+        )
+        if wanted and not self._detects_language:
+            logger.warning(
+                "aed: language detection was asked for, and this checkpoint has no "
+                "language slot to detect into (or its decoder cannot read ahead of "
+                "it); requests that name no language decode in the default one"
+            )
+
     # ------------------------------------------------------------------
     # IncrementalArStrategy hooks
     # ------------------------------------------------------------------
@@ -122,18 +218,29 @@ class AedDecodeStrategy(IncrementalArStrategy):
     ) -> Prefill:
         del enc_lengths  # Whisper: fixed-window encoder output, no padding mask
         device = enc_out.device
-        rows = [self._prompt_for(r) for r in requests]
+        sot = [self._prompt_for(r) for r in requests]
+        prefixes = [self._prefix_for(r) for r in requests]
         # Staged through pinned memory: a pageable ``torch.tensor(..., device=)``
         # synchronises the stream, so the host waited here for the encoder it had
         # just queued -- 23 % of Whisper-tiny's host samples at batch 64.
-        if all(row is self._prompt for row in rows):
-            # The common case — no request overrode task or language — stays a
-            # single expand rather than a per-row stack.
+        if not any(prefixes) and all(row is self._prompt for row in sot):
+            # The common case — no request overrode task or language, none
+            # brought a prompt — stays a single expand rather than a per-row stack.
             prompt = to_device(self._prompt, dtype=torch.long, device=device)
             prompt_ids = prompt.unsqueeze(0).expand(enc_out.size(0), -1).contiguous()
         else:
+            rows = [prefix + row for prefix, row in zip(prefixes, sot)]
+            if len({len(row) for row in rows}) != 1:
+                # ``begin_offline`` prefills rows of one prompt length together.
+                raise ValueError(
+                    "aed: the rows of one prefill have prompts of different lengths "
+                    f"({sorted({len(row) for row in rows})})"
+                )
             prompt_ids = to_device(rows, dtype=torch.long, device=device)
-        max_new = [self._row_cap(r, self._cap) for r in requests]
+        width = int(prompt_ids.size(1))
+        # Where ``<|startoftranscript|>`` sits: 0, or after the text prompt.
+        sot_at = width - len(self._prompt)
+        max_new = [self._row_cap(r, self._room_after(width)) for r in requests]
         # Only a row that asked pays for the extra slice, and only a checkpoint
         # with the token has the signal.
         has_token = getattr(self._mcfg, "no_speech_token_id", None) is not None
@@ -143,10 +250,19 @@ class AedDecodeStrategy(IncrementalArStrategy):
         # mergeable: a cat-grown cache has no room to hold rows at different
         # offsets.  One per row, so a paged row reserves its own cap rather than
         # its batch's longest (see ``_row_capacity``).
-        capacity = [self._row_capacity(prompt_ids.size(1), m) for m in max_new]
-        graphs = self._prefill_cache()
+        capacity = [self._row_capacity(width, m) for m in max_new]
+        # A prompt's length is the client's: captured, each would be a graph of
+        # its own, warmed up for one request.  Those prefills run eager.
+        graphs = self._prefill_cache() if sot_at == 0 else None
+        detect = self._rows_to_detect(requests)
         with torch.no_grad():
-            if graphs is None:
+            if detect is not None:
+                logits, state = self._prefill_detecting(
+                    graphs, enc_out, prompt_ids, capacity, requests, detect, sot_at
+                )
+                if not no_speech:
+                    logits = logits[:, -1]
+            elif graphs is None:
                 logits, state = self._decoder().prefill(
                     enc_out,
                     prompt_ids,
@@ -165,12 +281,63 @@ class AedDecodeStrategy(IncrementalArStrategy):
             # so it is read at the start-of-transcript position — as OpenAI's
             # ``probs_at_sot`` and HF's no-speech detection both do.  The last
             # prompt position, after ``<|notimestamps|>``, puts ~0 on it even
-            # for silence.  ``sot_sequence`` always starts the prompt with SOT.
-            no_speech_logits = logits[:, 0]
+            # for silence.
+            no_speech_logits = logits[:, sot_at]
             logits = logits[:, -1]
         return Prefill(
             state=state, logits=logits, max_new=max_new, no_speech_logits=no_speech_logits
         )
+
+    def _room_after(self, prompt_len: int) -> int:
+        """Positions a row may generate into once ``prompt_len`` are taken.
+
+        Bounded by the decoder's position table, as ever, and by what the pool
+        budgets a row (``_position_budget``): a text prompt comes out of the
+        room for the transcript, not out of a neighbour's pages.
+        """
+        return min(
+            int(self._mcfg.max_target_positions) - prompt_len - 1,
+            self._position_budget() - prompt_len,
+        )
+
+    def begin_offline(
+        self,
+        requests: List[Request],
+        enc_out: torch.Tensor,
+        enc_lengths: torch.Tensor,
+    ) -> None:
+        """Prefill a micro-batch, the rows of each prompt length together.
+
+        The decoder's positions are absolute and its prompt forward rectangular,
+        so rows whose prompts differ in length cannot share one.  Without a text
+        prompt they never do (``task`` and ``language`` substitute in place) and
+        this is the base class's single prefill.  With one, each length is its
+        own prefill, and the groups join as any two do (per-row KV offsets).
+
+        Every part is prefilled before any is queued: the caller rejects the
+        whole micro-batch when a prefill cannot reserve its KV.
+        """
+        lengths: Dict[int, List[int]] = {}
+        for row, request in enumerate(requests):
+            lengths.setdefault(len(self._prefix_for(request)), []).append(row)
+        if len(lengths) <= 1:
+            super().begin_offline(requests, enc_out, enc_lengths)
+            return
+        prefilled: List[Tuple[List[Request], torch.Tensor, Prefill]] = []
+        try:
+            for rows in lengths.values():
+                index = to_device(rows, dtype=torch.long, device=enc_out.device)
+                part = [requests[row] for row in rows]
+                part_enc = enc_out.index_select(0, index)
+                plan = self._prefill_making_room(part, part_enc, enc_lengths.index_select(0, index))
+                prefilled.append((part, part_enc, plan))
+        except Exception as exc:
+            health.raise_if_device_died(exc, "a decoder prefill failed", enc_out.device)
+            for _part, _enc, plan in prefilled:
+                self._release(plan.state)
+            raise
+        for part, part_enc, plan in prefilled:
+            self._register(part, part_enc, plan)
 
     def _prefill_captured(
         self,
@@ -205,6 +372,176 @@ class AedDecodeStrategy(IncrementalArStrategy):
         except Exception:
             self._release(state)
             raise
+
+    def _rows_to_detect(self, requests: List[Request]) -> Optional[List[bool]]:
+        """Which rows have their language detected, or ``None`` when none does."""
+        if not self._detects_language:
+            return None
+        rows = [getattr(r.decoding, "language", None) is None for r in requests]
+        return rows if any(rows) else None
+
+    def _prefill_detecting(
+        self,
+        graphs: Any,
+        enc_out: torch.Tensor,
+        prompt_ids: torch.Tensor,
+        capacity: List[int],
+        requests: List[Request],
+        detect: List[bool],
+        sot_at: int = 0,
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        """A prefill that first puts each unlabelled row's language in its prompt.
+
+        Unlabelled audio used to be decoded as English, whatever was spoken.
+        Whisper predicts the language at the position after
+        ``<|startoftranscript|>``, so one decoder position per row answers it:
+        read through :meth:`peek_logits` against the cross-attention K/V this
+        prefill has just built, which leaves only that one position to compute.
+        A text prompt (``sot_at`` tokens ahead of the SOT sequence) is left out
+        of that read, as OpenAI's and HF's detection leave it out.
+
+        The detected token goes into the prompt **on the device**.  Reading it
+        back first would make the host wait here for the encoder it has just
+        queued, on every batch; the copy for the response is queued instead and
+        read when the row finishes (:meth:`row_language`).
+
+        Returns ``(logits (B, P, V), state)``: every position, as the captured
+        prefill does.
+        """
+        decoder = self._decoder()
+        assert self._language_slot is not None  # `_detects_language`
+        slot = sot_at + self._language_slot
+        state = decoder.prefill_state(
+            enc_out,
+            prompt_ids,
+            capacity=capacity,
+            kv_manager=self.kv_manager(),
+            **self._kv_cache_kwargs(),
+        )
+        try:
+            languages = self._ids(self._language_idx, self._language_ids, enc_out)
+            after_sot = decoder.peek_logits(prompt_ids[:, sot_at:slot], state)
+            best = after_sot.index_select(1, languages).argmax(dim=1)
+            mask = to_device(detect, dtype=torch.bool, device=enc_out.device)
+            chosen = torch.where(mask, languages.index_select(0, best), prompt_ids[:, slot])
+            prompt_ids = prompt_ids.clone()
+            prompt_ids[:, slot] = chosen
+            if chosen.is_cuda:
+                # -1 until the copy lands, so a read that came too early finds
+                # no language rather than whatever the pages held.
+                host = torch.full((prompt_ids.size(0),), -1, dtype=torch.long).pin_memory()
+                host.copy_(chosen, non_blocking=True)
+                landed: Optional[torch.cuda.Event] = torch.cuda.Event()
+                landed.record()
+            else:
+                # A CPU engine: the value is already on the host.
+                host, landed = chosen, None
+            for row, request in enumerate(requests):
+                if detect[row]:
+                    request.language_probe = (host, row, landed)
+
+            hidden = graphs.prefill(prompt_ids, state) if graphs is not None else None
+            if hidden is None:
+                hidden = decoder.prefill_hidden(prompt_ids, state)
+            else:
+                # The replay committed its twin; this is the host's half.
+                state["kv"].commit(prompt_ids.size(1))
+            return decoder.project(hidden), state
+        except Exception as exc:
+            health.raise_if_device_died(exc, "a decoder prefill failed", enc_out.device)
+            self._release(state)
+            raise
+
+    def _detected_token(self, request: Request) -> Optional[int]:
+        """The language token detected for ``request``, or ``None``.
+
+        The prefill queued its copy and did not wait.  By the time a row is
+        finalized its tokens have been read back and the copy has long landed,
+        but that is an observation about the order of the work, not a guarantee:
+        the event recorded behind the copy is, and waiting on one that has
+        fired costs nothing.
+        """
+        probe = getattr(request, "language_probe", None)
+        if probe is None:
+            return None
+        host, row, landed = probe
+        if landed is not None and not landed.query():
+            landed.synchronize()
+        token = int(host[row])
+        return token if token >= 0 else None
+
+    def row_language(self, request: Request) -> Optional[str]:
+        """The language this request's transcript was decoded in.
+
+        The one it named; else the one detected for it; else the checkpoint's
+        own, which is what its prompt carried.  ``None`` only for a checkpoint
+        with no language at all.
+        """
+        named = getattr(request.decoding, "language", None)
+        if named:
+            return str(named)
+        detected = self._detected_token(request)
+        if detected is not None:
+            return self._language_of.get(detected)
+        if self._language_slot is None:
+            return None
+        return self._language_of.get(int(self._prompt[self._language_slot]))
+
+    def _prefix_for(self, request: Request) -> List[int]:
+        """``<|startofprev|>`` and the request's prompt tokens, or ``[]``.
+
+        Validated at admission (:meth:`validate_options`), so the encode here
+        is a cache hit.
+        """
+        text = getattr(request.decoding, "prompt", None)
+        if not text or not self._takes_prompt:
+            return []
+        return self._encode_prompt(text)
+
+    def _encode_prompt(self, text: str) -> List[int]:
+        """Prompt text → ``[<|startofprev|>, *tokens]``, as Whisper conditions on it.
+
+        ``" " + text.strip()``, the last ``n_ctx // 2 - 1`` tokens of it: what
+        OpenAI's ``DecodingTask`` and HF's ``get_prompt_ids`` build.  A prompt
+        that spells a control token is refused, as both of those refuse it: the
+        text is the caller's, and ``<|notimestamps|>`` typed into it would
+        otherwise reach the decoder as the token.
+        """
+        cached = self._prefix_cache.get(text)
+        if cached is not None:
+            self._prefix_cache.move_to_end(text)
+            return cached
+        stripped = text.strip()
+        assert self._encoder is not None and self._sot_prev is not None  # `_takes_prompt`
+        tokens = [int(t) for t in self._encoder.encode(" " + stripped)] if stripped else []
+        # Every Whisper control token sits at or above ``<|endoftext|>``.
+        control = next((t for t in tokens if t >= self._eos), None)
+        if control is not None:
+            spelled = _CONTROL_TOKEN.search(stripped)
+            raise ValueError(
+                "the prompt contains a control token "
+                f"({spelled.group(0) if spelled else f'id {control}'}); a prompt is plain text"
+            )
+        prefix = [self._sot_prev, *tokens[-self._max_prompt_tokens :]] if tokens else []
+        self._prefix_cache[text] = prefix
+        while len(self._prefix_cache) > _PROMPT_CACHE_SIZE:
+            self._prefix_cache.popitem(last=False)
+        return prefix
+
+    def _prompt_as_decoded(self, request: Request) -> List[int]:
+        """The whole prompt ``request`` was decoded behind.
+
+        The text prompt, then the SOT sequence with the language that was
+        *detected* in its slot where one was: a teacher-forced pass behind the
+        default language would align a different decode.
+        """
+        prefix = self._prefix_for(request)
+        sot = self._prompt_for(request)
+        detected = self._detected_token(request)
+        if detected is not None and self._language_slot is not None:
+            sot = list(sot)
+            sot[self._language_slot] = detected
+        return prefix + sot
 
     def _prompt_for(self, request: Request) -> List[int]:
         """This request's SOT sequence, with its task / language slots applied.
@@ -279,9 +616,14 @@ class AedDecodeStrategy(IncrementalArStrategy):
         prefill shared with unrelated requests.
         """
         super().validate_options(options, streaming=streaming)
-        if options is None or (options.task is None and options.language is None):
+        if options is None:
             return
-        self._mcfg.sot_sequence(task=options.task, language=options.language)
+        if options.task is not None or options.language is not None:
+            self._mcfg.sot_sequence(task=options.task, language=options.language)
+        if options.prompt and self._takes_prompt:
+            # Encoded here, so a prompt that cannot be one is this request's
+            # error; the prefill finds the result cached.
+            self._encode_prompt(options.prompt)
 
     def _is_eos(self, token: int) -> bool:
         return token == self._eos
@@ -393,7 +735,7 @@ class AedDecodeStrategy(IncrementalArStrategy):
         transcript's rows are then aligned — the SOT tokens are control, not
         speech, and leaving them in drags the first word's span back to frame 0.
         """
-        prompt = self._prompt_for(request)
+        prompt = self._prompt_as_decoded(request)
         ids = torch.tensor([prompt + tokens], dtype=torch.long, device=enc_out.device)
         heads = self._heads()
         weights, logits = self._decoder().cross_attention(

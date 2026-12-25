@@ -32,11 +32,19 @@ def convert_to_native(
     architecture: Optional[str] = None,
     checkpoint_name: str = "final.pt",
 ) -> Path:
-    """Convert *src_dir* (WeNet / icefall / native) into a native bundle at *dst_dir*."""
+    """Convert *src_dir* (WeNet / icefall / native) into a native bundle at *dst_dir*.
+
+    *src_dir* is a checkpoint directory, a name from the catalogue or a Hub
+    repository id, resolved as ``--ckpt-dir`` resolves one.
+    """
+    from oasr.models.loaders import resolve_checkpoint
     from oasr.models.registry import load_checkpoint_bundle, materialize_model
 
+    resolved = resolve_checkpoint(src_dir)
+    if architecture is None and resolved.entry is not None:
+        architecture = resolved.entry.architecture
     arch, bundle = load_checkpoint_bundle(
-        Path(src_dir), checkpoint_name=checkpoint_name, architecture=architecture
+        Path(resolved.local_dir), checkpoint_name=checkpoint_name, architecture=architecture
     )
     # The shared load sequence, on the host, with no dtype cast: the native copy
     # keeps the source's precision (a quantized source stays quantized).
@@ -54,7 +62,18 @@ def convert_to_native(
         features=bundle.features,
         decoding=bundle.decoding,
         quantization=model.quantization_spec,
+        source=source_of(bundle, resolved),
     )
+
+
+def source_of(bundle, resolved) -> dict:
+    """``save_native``'s ``source`` for a bundle read from ``resolved``.
+
+    A native bundle that says where it came from keeps saying it: converting
+    or quantizing it again is not a new origin.
+    """
+    recorded = (getattr(bundle, "provenance", None) or {}).get("source")
+    return dict(recorded) if recorded else resolved.provenance()
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -63,7 +82,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         prog="oasr-convert",
         description="Convert a WeNet / icefall checkpoint dir to the native OASR format.",
     )
-    parser.add_argument("src", help="Source checkpoint directory")
+    parser.add_argument(
+        "src",
+        help="Source checkpoint: a directory, a name from `oasr models --available`, "
+        "or a Hub repository id",
+    )
     parser.add_argument("dst", help="Destination directory for the native bundle")
     parser.add_argument(
         "--architecture",

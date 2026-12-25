@@ -64,6 +64,8 @@ class LlmDecodeStrategy(IncrementalArStrategy):
     """Incremental greedy LLM decoding (Qwen2-Audio-style speech LLM)."""
 
     decode_type: ClassVar[str] = "llm"
+    #: The user turn of the chat template is the request's to set.
+    selective_options: ClassVar[Tuple[str, ...]] = ("prompt",)
     options_cls: ClassVar[type] = LlmOptions
     emit_partials: ClassVar[bool] = True
 

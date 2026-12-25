@@ -130,6 +130,11 @@ the cold and the warm start.
 | `oasr_server-X.Y.Z.tar.gz`, `oasr_server-X.Y.Z-cp3*-manylinux_2_28_x86_64.whl` | The files PyPI gets, byte for byte |
 | `SHA256SUMS` | The checksums of all of the above: `sha256sum --check --ignore-missing SHA256SUMS` |
 
+Each of these files also has a **build provenance attestation**: which commit and
+which run of `release.yml` produced it, signed with that run's identity.
+`gh attestation verify oasr_server-X.Y.Z-*.whl --repo chiendb97/oasr` checks one.
+A checksum says a download is intact; the attestation says where it was built.
+
 GitHub adds its own *Source code* archives to every release. They leave out the CUTLASS
 submodule, and nothing compiles without it, hence the separate tarball.
 `ci/release/source_tarball.sh` builds it — `git archive` of the commit, plus the

@@ -1,8 +1,9 @@
 # Checkpoints — formats, conversion, and the native bundle
 
 How OASR loads models: `oasr.from_pretrained(id_or_path)` accepts a local
-checkpoint directory or a HuggingFace Hub repo id (downloaded via
-`snapshot_download`) and resolves it to a registered model
+checkpoint directory, a name from the [catalogue](#the-catalogue) or a
+HuggingFace Hub repo id (downloaded via `snapshot_download`) and resolves it to
+a registered model
 architecture plus a **complete bundle** — weights, model config, tokenizer
 spec, feature spec, and decoding defaults all travel together, so the engine
 never sniffs paths or applies engine-side defaults that fight the checkpoint.
@@ -16,6 +17,67 @@ from oasr.models import load_pretrained
 loaded = load_pretrained("/path/to/ckpt_dir", device="cuda", dtype=torch.bfloat16)
 loaded.model, loaded.config, loaded.tokenizer_spec, loaded.feature_spec
 ```
+
+## The catalogue
+
+`oasr models --available` lists the checkpoints OASR is tested with
+(`oasr/models/catalog.py`). An entry has a short name, the Hub repository, the
+**commit it was tested at**, the **files the converter reads**, the decode
+methods and modes it serves, and the licence its publisher states.
+
+```bash
+oasr models --available              # the list; --json for a machine
+oasr pull whisper-large-v3-turbo     # those files, at that commit; prints the directory
+oasr pull whisper-tiny --to ./models/whisper-tiny
+oasr-server --ckpt-dir whisper-large-v3-turbo      # pulls on the way, if it has to
+```
+
+<!-- generated:models -->
+| Name | Model | Modes | Languages | Download | Licence (as its publisher states) |
+|---|---|---|---|---|---|
+| `whisper-tiny` | Whisper (attention encoder-decoder)<br>[`openai/whisper-tiny`](https://huggingface.co/openai/whisper-tiny) at `169d4a4341b3` | offline | multilingual (99); translates to English | 148 MiB | apache-2.0 |
+| `whisper-large-v3` | Whisper (attention encoder-decoder)<br>[`openai/whisper-large-v3`](https://huggingface.co/openai/whisper-large-v3) at `06f233fe06e7` | offline | multilingual (100); translates to English | 2.9 GiB | apache-2.0 |
+| `whisper-large-v3-turbo` | Whisper (attention encoder-decoder)<br>[`openai/whisper-large-v3-turbo`](https://huggingface.co/openai/whisper-large-v3-turbo) at `41f01f3fe87f` | offline | multilingual (100); does not translate | 1.5 GiB | mit |
+| `distil-large-v3` | Whisper (attention encoder-decoder)<br>[`distil-whisper/distil-large-v3`](https://huggingface.co/distil-whisper/distil-large-v3) at `8d451f7dd78e` | offline | English | 1.4 GiB | mit |
+| `zipformer-ctc-librispeech` | Zipformer (CTC)<br>[`Zengwei/icefall-asr-librispeech-zipformer-large-cr-ctc-20241018`](https://huggingface.co/Zengwei/icefall-asr-librispeech-zipformer-large-cr-ctc-20241018) at `cfde898d2a0f` | offline | English | 562 MiB | not stated |
+| `zipformer-transducer-librispeech` | Zipformer (transducer)<br>[`Zengwei/icefall-asr-librispeech-zipformer-2023-05-15`](https://huggingface.co/Zengwei/icefall-asr-librispeech-zipformer-2023-05-15) at `d8bdbc60b27c` | offline | English | 251 MiB | not stated |
+| `zipformer-transducer-librispeech-streaming` | Zipformer (transducer, causal)<br>[`Zengwei/icefall-asr-librispeech-streaming-zipformer-2023-05-17`](https://huggingface.co/Zengwei/icefall-asr-librispeech-streaming-zipformer-2023-05-17) at `37cb5606808f` | streaming, offline | English | 255 MiB | apache-2.0 |
+| `paraformer-zh` | Paraformer (non-autoregressive CIF)<br>[`funasr/paraformer-zh`](https://huggingface.co/funasr/paraformer-zh) at `d7811ee3ac58` | offline | Mandarin, with English words | 848 MiB | apache-2.0 |
+| `nemotron-asr-streaming-0.6b` | Nemotron ASR (FastConformer transducer)<br>[`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) at `1c8deaecc64b` | streaming, offline | multilingual; `language` selects the prompt | 2.4 GiB | other (openmdw-1.1, see the model card) |
+| `qwen2-audio-7b-instruct` | Qwen2-Audio (speech LLM)<br>[`Qwen/Qwen2-Audio-7B-Instruct`](https://huggingface.co/Qwen/Qwen2-Audio-7B-Instruct) at `0a095220c30b` | offline | multilingual; `prompt` is the instruction | 15.6 GiB | apache-2.0 |
+<!-- /generated:models -->
+
+A name is what `--ckpt-dir`, `from_pretrained`, `oasr-convert` and
+`oasr quantize` all take. A repository id that is in the catalogue gets the
+same pin and the same file list: `--ckpt-dir nvidia/nemotron-3.5-asr-streaming-0.6b`
+used to download the whole repository at its default branch, a 2.3 GiB `.nemo`
+archive included that nothing here reads. `oasr pull --revision` and
+`--all-files` (and `revision=` / `allow_patterns=` in Python) override either.
+An entry also carries the architecture a directory cannot state for itself, so
+the icefall transducer releases load without `--architecture transducer`.
+
+Any other repository id is downloaded as it always was: whole, at its default
+branch.
+
+Where a checkpoint is looked for, in order:
+
+1. A **directory that exists** is used as it is.
+2. A **catalogue name**, or a repository id the catalogue lists.
+3. Anything else that *could* be a repository id (`name`, `owner/name`).
+
+A string that is none of these is **refused without asking the Hub**:
+`./models/whispr`, `/srv/x`, `a/b/c`, `final.pt`, and `models/whispr` when a
+`models` directory sits right there. It used to be sent as a repository id,
+which named a directory on your machine to a third party and came back as
+"repository not found".
+
+The licence column is what the publisher's repository says, verbatim, or "not
+stated". It is there so a converted bundle can say where it came from; it is
+not legal advice, and a repository that states no licence grants none here.
+
+Adding an entry means running it. `tests/models/test_catalog.py` loads every
+entry whose checkpoint is present the way the catalogue says to, and holds its
+pins equal to the ones CI downloads by (`ci/modal_assets.py`).
 
 ## Resolution precedence
 
@@ -105,10 +167,13 @@ its model exactly.
 `oasr-convert <src> <dst>` (also `python -m oasr.checkpoints.convert`)
 materializes any supported directory as a round-trippable native bundle:
 
+`<src>` is a directory, a catalogue name or a repository id, as above.
+
 ```
 dst/
 ├── oasr_config.json      # format_version 1: architecture + model config +
-│                         # tokenizer/feature/decoding specs (2: + quantization)
+│                         # tokenizer/feature/decoding specs (2: + quantization),
+│                         # and where it came from (provenance)
 ├── model.safetensors     # post-load_weights state dict — loads via strict
 │                         # load_state_dict, no name mapping
 └── tokenizer/            # tokenizer assets copied verbatim
@@ -128,6 +193,21 @@ Properties worth knowing:
   full-precision export stays version 1; readers accept both.  The load sequence
   that keeps quantized tensors out of fp slots is
   `oasr.models.registry.materialize_model` ([quantization.md](quantization.md)).
+- `oasr_config.json` carries a **`provenance`** section: the OASR version that
+  wrote the bundle and its `source` — the
+  repository, commit and stated licence for a catalogue entry or a Hub cache
+  snapshot, or the source directory's *name* (never its path) for one of your
+  own. A bundle converted or quantized again keeps its first source. A bundle
+  written before the section existed has none; nothing requires it to load.
+
+  ```json
+  "provenance": {
+    "oasr_version": "0.1.0",
+    "source": {"name": "whisper-tiny", "repo": "openai/whisper-tiny",
+               "revision": "169d4a4341b33bc18d8881c4b69c2e104e1cc0af",
+               "license": "apache-2.0"}
+  }
+  ```
 - Bundles load host-side (`map_location="cpu"`) and the engine casts dtype
   **before** the device move — a GPU-mapped bundle would hold a full second
   weight copy resident while the model moves over (an 8.4 B-param checkpoint

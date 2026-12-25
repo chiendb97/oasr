@@ -61,6 +61,7 @@ async fn metrics_endpoint_renders_histograms_and_labels() {
         decode_pool: DecodePool::new(2),
         served_model_names: Vec::new(),
         model_id: "/ckpt/u2pp-conformer".into(),
+        model: oasr_wire::ModelInfo::default(),
     });
     let app = build_router(state, RouterLimits::default());
 

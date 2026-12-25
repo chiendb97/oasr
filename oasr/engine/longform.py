@@ -297,6 +297,15 @@ class LongFormTracker:
         # The file has no speech only if none of its windows has any, so the
         # least of their no-speech probabilities bounds the file's from above.
         no_speech = [o.no_speech_prob for o in ordered if o.no_speech_prob is not None]
+        # Each window names its own language (a model that detects it does so
+        # per window); the file's is the one most of its transcript is in.
+        spoken: Dict[str, int] = {}
+        for out in ordered:
+            if out.language:
+                spoken[out.language] = spoken.get(out.language, 0) + (
+                    len(out.tokens[0]) if out.tokens else 0
+                )
+        language = max(spoken, key=lambda code: spoken[code]) if spoken else None
 
         return RequestOutput(
             request_id=entry.parent_id,
@@ -311,6 +320,7 @@ class LongFormTracker:
             confidence=weighted / weight if weight else None,
             segments=segments if detected else None,
             no_speech_prob=min(no_speech) if no_speech else None,
+            language=language,
             search_overflow=overflow or None,
         )
 
