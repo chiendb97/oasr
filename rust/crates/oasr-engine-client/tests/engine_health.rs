@@ -14,7 +14,11 @@
 //!   A long step that is under the bound is *serving*: it is working.
 //!
 //! These run a real dispatcher thread against a pure-Python engine (no `oasr`,
-//! no GPU).
+//! no GPU).  Requests are opened as streams: a stream is admitted with no
+//! audio, where an offline request's payload is handed to the engine as a
+//! numpy array -- and the interpreter these tests run under need not have
+//! numpy.  They were first written with offline requests, passed here, and
+//! failed in CI for exactly that.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,7 +30,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use tokio_stream::StreamExt;
 
-/// An offline-shaped engine whose next steps are scripted by `mode`.
+/// An engine whose next steps are scripted by `mode`: each step finishes every
+/// request it holds.
 const SCRIPTED_ENGINE: &str = r#"
 import time
 
@@ -133,23 +138,20 @@ fn get_u64(fake: &Py<PyAny>, name: &str) -> u64 {
     Python::with_gil(|py| fake.bind(py).getattr(name).unwrap().extract().unwrap())
 }
 
-/// One second of silence as f32-LE PCM: the dispatcher refuses an empty payload.
-fn audio() -> bytes::Bytes {
-    bytes::Bytes::from(vec![0u8; 16_000 * 4])
-}
-
-/// Submit one request to `client` and wait for whatever ends it.
+/// Open one request on `client` and wait for whatever ends it.
 async fn one_request(client: &EngineClient) -> Event {
     let mut handle = client
-        .submit_offline_streaming(audio(), 16_000, 0, None)
+        .open_streaming(16_000, 0, None)
         .await
-        .expect("the worker refused the submission");
+        .expect("the worker refused the request");
     loop {
         let event = tokio::time::timeout(Duration::from_secs(10), handle.events.next())
             .await
             .expect("no event within 10 s")
             .expect("the event channel closed");
         if event.is_terminal() {
+            // Ended by the engine: there is nothing left to cancel on drop.
+            handle.finish();
             return event;
         }
     }
@@ -212,10 +214,11 @@ async fn a_pool_sends_a_dead_worker_nothing() {
     for _ in 0..8 {
         assert_eq!(pool.pick_least_loaded(), Some(1));
         let handle = pool
-            .submit_offline(audio(), 16_000, 0, None)
+            .open_streaming(16_000, 0, None)
             .await
             .expect("the live worker refused");
-        drop(handle);
+        // Its own step finishes it; dropping the handle must not cancel first.
+        handle.finish();
     }
     until("the live worker took all eight", || {
         get_u64(&live_fake, "admitted") == 8
@@ -239,7 +242,7 @@ async fn a_pool_with_no_worker_that_can_serve_says_why() {
         .not_ready_reason()
         .unwrap()
         .starts_with("engine dead: "));
-    assert!(pool.submit_offline(audio(), 16_000, 0, None).await.is_err());
+    assert!(pool.open_streaming(16_000, 0, None).await.is_err());
     assert!(pool.shutdown(Duration::from_secs(10)).await);
 }
 

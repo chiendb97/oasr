@@ -376,6 +376,11 @@ def test_a_saturated_client_is_flagged(in_process, data_root, tmp_path):
     from benchmarks.asrbench.runners import get_kind
     from benchmarks.asrbench.workloads import WorkloadSpec, load_audio, resolve
 
+    if not in_process:
+        # The client's CPU is read through psutil, which asrbench treats as
+        # optional: without it there is no figure to flag.
+        pytest.importorskip("psutil")
+
     async def go():
         backend = _BusyClient(in_process)
         w = resolve(
@@ -393,8 +398,11 @@ def test_a_saturated_client_is_flagged(in_process, data_root, tmp_path):
     assert result.status == "ok"
     if in_process:
         # The engine is the client there: its CPU is the system under test.
+        # The warning ruled out is the one about the client's own load.  "client
+        # fell behind its schedule" is another, about send lag, which a slow
+        # machine earns honestly and which names the load generator too.
         assert not any(k.startswith("client_") for k in result.summary)
-        assert not any("load generator" in w for w in result.warnings)
+        assert not any("client_procs" in w for w in result.warnings), result.warnings
     else:
         assert result.summary["client_cpu_pct.max"] >= 90
         # 10 ms of CPU per request without an await: the loop runs timers late.
