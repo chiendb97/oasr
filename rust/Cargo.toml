@@ -140,7 +140,7 @@ metrics = "0.25"
 # client is used -- and the latter is what pulled hyper-tls, native-tls and
 # OpenSSL into the build (headers and pkg-config on every build machine, for a
 # library nothing linked).
-metrics-exporter-prometheus = { version = "0.13", default-features = false }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 # The one declaration point for every metric name, kind and bucket set.
 oasr-metrics = { path = "crates/oasr-metrics" }
 
