@@ -322,7 +322,7 @@ Statically linked into `oasr._core` and the `oasr-server` binary
 
 | License | Crates |
 |---|---|
-| Apache License 2.0 | 133 |
+| Apache License 2.0 | 136 |
 | MIT License | 55 |
 | BSD 3-Clause "New" or "Revised" License | 19 |
 | Mozilla Public License 2.0 | 16 |
@@ -2507,6 +2507,7 @@ Used by:
 - [itertools 0.12.1](https://github.com/rust-itertools/itertools)
 - [lazy_static 1.5.0](https://github.com/rust-lang-nursery/lazy-static.rs)
 - [lock_api 0.4.14](https://github.com/Amanieu/parking_lot)
+- [lock_api 0.5.0](https://github.com/Amanieu/parking_lot)
 - [log 0.4.29](https://github.com/rust-lang/log)
 - [matrixmultiply 0.3.10](https://github.com/bluss/matrixmultiply/)
 - [mime 0.3.17](https://github.com/hyperium/mime)
@@ -2517,6 +2518,8 @@ Used by:
 - [num_cpus 1.17.0](https://github.com/seanmonstar/num_cpus)
 - [once_cell 1.21.4](https://github.com/matklad/once_cell)
 - [parking_lot 0.12.5](https://github.com/Amanieu/parking_lot)
+- [parking_lot 0.13.0](https://github.com/Amanieu/parking_lot)
+- [parking_lot_core 0.10.0](https://github.com/Amanieu/parking_lot)
 - [parking_lot_core 0.9.12](https://github.com/Amanieu/parking_lot)
 - [percent-encoding 2.3.2](https://github.com/servo/rust-url/)
 - [prost-derive 0.13.5](https://github.com/tokio-rs/prost)
@@ -2529,7 +2532,7 @@ Used by:
 - [rustc-hash 1.1.0](https://github.com/rust-lang-nursery/rustc-hash)
 - [scopeguard 1.2.0](https://github.com/bluss/scopeguard)
 - [signal-hook-registry 1.4.8](https://github.com/vorner/signal-hook)
-- [smallvec 1.15.1](https://github.com/servo/rust-smallvec)
+- [smallvec 1.16.7](https://github.com/smallvec/smallvec)
 - [socket2 0.5.10](https://github.com/rust-lang/socket2)
 - [socket2 0.6.3](https://github.com/rust-lang/socket2)
 - [thread_local 1.1.9](https://github.com/Amanieu/thread_local-rs)
@@ -3869,7 +3872,7 @@ Used by:
 - [async-trait 0.1.89](https://github.com/dtolnay/async-trait)
 - [indoc 2.0.7](https://github.com/dtolnay/indoc)
 - [itoa 1.0.18](https://github.com/dtolnay/itoa)
-- [libc 0.2.186](https://github.com/rust-lang/libc)
+- [libc 0.2.192](https://github.com/rust-lang/libc)
 - [pin-project-internal 1.1.13](https://github.com/taiki-e/pin-project)
 - [pin-project-lite 0.2.17](https://github.com/taiki-e/pin-project-lite)
 - [pin-project 1.1.13](https://github.com/taiki-e/pin-project)
