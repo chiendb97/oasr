@@ -197,7 +197,7 @@ tune_image = (
         # pynvml: the bench protocol's contention and clock records.
         "nvidia-ml-py",
         # This file imports tests/assets.py, which imports pytest.
-        "pytest==8.1.1",
+        "pytest==9.2.0",
     )
     .env(
         {

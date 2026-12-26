@@ -61,7 +61,8 @@ class ConvNeXt(nn.Module):
         x = self.pointwise_conv1(x)
         x = self.activation(x)
         x = self.pointwise_conv2(x)
-        return bypass + x
+        out: Tensor = bypass + x
+        return out
 
     def streaming_forward(self, x: Tensor, cached_left_pad: Tensor) -> Tuple[Tensor, Tensor]:
         padding = self.padding

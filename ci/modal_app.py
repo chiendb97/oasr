@@ -308,7 +308,7 @@ image = (
         # combination nobody runs.  Floor lives in
         # oasr/jit/attention.py::MIN_CUTEDSL_VERSION.
         "nvidia-cutlass-dsl==4.6.1",
-        "pytest==8.1.1",
+        "pytest==9.2.0",
     )
     # `pip install -e . --no-build-isolation` below needs pyproject's
     # [build-system] requires already present — setup.py must `import torch` to

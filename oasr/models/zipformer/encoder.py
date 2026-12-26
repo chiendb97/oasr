@@ -417,8 +417,8 @@ class FeedforwardModule(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         x = self.in_proj(x)
-        x = self.out_proj(x)
-        return x
+        out: Tensor = self.out_proj(x)
+        return out
 
 
 class NonlinAttention(nn.Module):
@@ -665,8 +665,8 @@ class Zipformer2EncoderLayer(nn.Module):
         src = src + self.feed_forward3(src)
 
         src = self.norm(src)
-        src = self.bypass(src_orig, src)
-        return src
+        out: Tensor = self.bypass(src_orig, src)
+        return out
 
     def streaming_forward(
         self,

@@ -242,11 +242,6 @@ exclude = [
     "third_party",
     "build",
     "dist",
-    # mypy (1.18 *and* 2.3) hits an INTERNAL ERROR on the `np.lexsort` call at
-    # line 41 against numpy >= 2.5's stubs, which aborts the whole run — an
-    # `ignore_errors` override is not enough because the crash happens during
-    # checking.  Drop this entry once the upstream crash is fixed.
-    "oasr/decoder/wfst/lattice.py",
 ]
 
 # CuteDSL kernels are written against `cutlass.cute`, whose decorators rewrite

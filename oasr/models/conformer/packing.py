@@ -204,7 +204,8 @@ def packed_extent(
 
 def _segment_spans(lengths: np.ndarray, outs: np.ndarray, rate: int, gap: int) -> np.ndarray:
     """Input frames each segment takes in the stem's row, whole output slots of them."""
-    return rate * (outs + gap) if gap else -(-lengths // rate) * rate
+    spans: np.ndarray = rate * (outs + gap) if gap else -(-lengths // rate) * rate
+    return spans
 
 
 def segment_input_slack(rate: int, out_frames: Callable[[int], int]) -> int:
