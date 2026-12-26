@@ -555,7 +555,7 @@ pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.12,<2.13"
 pip install -r ci/mypy-requirements.txt -r requirements-dev.txt
 ```
 
-Two settings there are load-bearing:
+One setting there is load-bearing:
 
 - **`[tool.mypy]` sets no `python_version`.** It applies to third-party stubs too,
   so pinning it below the interpreter aborts the run before a line of this repo
@@ -563,10 +563,11 @@ Two settings there are load-bearing:
   numpy's PEP 695 `type` statements). mypy runs at the interpreter's version; CI
   pins that to 3.12. Real 3.10 compatibility is covered by `test-cpu.yml`
   actually running the suite on 3.10.
-- **`oasr/decoder/wfst/lattice.py` is excluded.** mypy hits an INTERNAL ERROR on
-  its `np.lexsort` against recent numpy stubs, which kills the whole run; a
-  per-module `ignore_errors` does not help, because the crash happens during
-  checking rather than reporting.
+
+The mypy pin matters as much as the numpy one. Up to 2.3 mypy hit an INTERNAL
+ERROR on the `np.lexsort` in `oasr/decoder/wfst/lattice.py` against numpy 2.5's
+stubs, which killed the whole run, so that file was excluded; 2.5 checks it, and
+it is in the baseline like any other.
 
 ## Known lint deviations
 
