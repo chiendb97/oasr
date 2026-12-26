@@ -65,7 +65,7 @@ numpy = "0.22"
 # Concurrent containers / ids
 dashmap = "6"
 uuid = { version = "1", features = ["v4"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # HTTP / gRPC
 # `multipart` backs `POST /v1/audio/transcriptions`; `ws` backs the realtime
@@ -122,7 +122,7 @@ symphonia-adapter-libopus = { version = "0.3", default-features = false, feature
 # `default-features = false` drops the optional FFT resampler (and with it the
 # realfft / num-complex / rustfft tree) — the async sinc resampler is the only
 # one we use.
-rubato = { version = "0.16", default-features = false }
+rubato = { version = "5.1", default-features = false }
 # Views a `Vec<f32>` as its bytes without `unsafe`.  Already in the build:
 # symphonia depends on it.
 bytemuck = "1"
@@ -134,13 +134,13 @@ libc = "0.2"
 clap = { version = "4", features = ["derive", "env"] }
 
 # Metrics
-metrics = "0.22"
+metrics = "0.25"
 # Without its default features: the recorder is rendered by this server's own
 # `/metrics` route, so neither the exporter's HTTP listener nor its push-gateway
 # client is used -- and the latter is what pulled hyper-tls, native-tls and
 # OpenSSL into the build (headers and pkg-config on every build machine, for a
 # library nothing linked).
-metrics-exporter-prometheus = { version = "0.13", default-features = false }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 # The one declaration point for every metric name, kind and bucket set.
 oasr-metrics = { path = "crates/oasr-metrics" }
 
