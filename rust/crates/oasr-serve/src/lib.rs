@@ -893,12 +893,13 @@ const METRICS_UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Drain the recorder's histogram samples on a timer.
 ///
-/// metrics-exporter-prometheus 0.13 keeps every raw histogram sample until a
-/// render folds it into its distribution, and nothing renders but a scrape of
+/// The recorder keeps every raw histogram sample until something folds it into
+/// its distribution, and a recorder installed without the exporter's own
+/// listener leaves that to its owner: nothing else does it but a scrape of
 /// `/metrics`.  An unscraped server therefore grew without bound: measured
 /// about 0.38 KB per request (+35 MB over 92,000 U2++ requests), flat once
-/// scraped.  The render runs on a blocking thread, so its cost never lands on
-/// a worker that is serving requests, and its output is discarded.
+/// scraped.  The upkeep runs on a blocking thread, so its cost never lands on
+/// a worker that is serving requests.
 fn spawn_metrics_upkeep(handle: metrics_exporter_prometheus::PrometheusHandle) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(METRICS_UPKEEP_INTERVAL);
@@ -907,11 +908,11 @@ fn spawn_metrics_upkeep(handle: metrics_exporter_prometheus::PrometheusHandle) {
         loop {
             tick.tick().await;
             let h = handle.clone();
-            if tokio::task::spawn_blocking(move || drop(h.render()))
+            if tokio::task::spawn_blocking(move || h.run_upkeep())
                 .await
                 .is_err()
             {
-                debug!("metrics upkeep render panicked");
+                debug!("metrics upkeep panicked");
             }
         }
     });

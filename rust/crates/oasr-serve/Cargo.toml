@@ -45,6 +45,6 @@ tower = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
-# A WebSocket client through the router.  Already in the build: axum's `ws`
-# feature is built on it.
-tokio-tungstenite = "0.24"
+# A WebSocket client through the router.  A later release than the one axum's
+# `ws` feature is built on, so a test build carries both.
+tokio-tungstenite = "0.30"

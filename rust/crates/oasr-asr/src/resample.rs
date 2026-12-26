@@ -20,9 +20,10 @@
 //! simply not in the source.  The honest fix for telephony is an 8 kHz model
 //! variant, which the feature-frontend registry already anticipates.
 
+use rubato::audioadapter_buffers::direct::SequentialSlice;
 use rubato::{
-    calculate_cutoff, Resampler as _, SincFixedIn, SincInterpolationParameters,
-    SincInterpolationType, WindowFunction,
+    Async, FixedAsync, Resampler as _, SincInterpolationParameters, SincInterpolationType,
+    WindowFunction,
 };
 
 use crate::audio::AudioError;
@@ -82,9 +83,9 @@ pub struct Resampler {
 /// The sinc filter and what it has emitted, split from the input side so a
 /// chunk can be read from [`Resampler::pending`] while the filter runs.
 struct Filter {
-    inner: SincFixedIn<f32>,
+    inner: Async<f32>,
     /// Chunk-sized output staging so the steady-state path never allocates.
-    stage_out: Vec<Vec<f32>>,
+    stage_out: Vec<f32>,
     /// Output frames of filter group delay still to be discarded.
     delay_left: usize,
     /// Output frames emitted so far, after the group-delay trim.
@@ -98,21 +99,20 @@ impl Resampler {
         validate_sample_rate(from_hz)?;
         validate_sample_rate(to_hz)?;
         let ratio = f64::from(to_hz) / f64::from(from_hz);
-        let params = SincInterpolationParameters {
-            sinc_len: SINC_LEN,
-            f_cutoff: calculate_cutoff(SINC_LEN, WindowFunction::BlackmanHarris2),
-            oversampling_factor: OVERSAMPLING,
-            interpolation: SincInterpolationType::Linear,
-            window: WindowFunction::BlackmanHarris2,
-        };
-        let inner = SincFixedIn::<f32>::new(ratio, 1.0, params, CHUNK, 1)
+        // The cutoff is left to rubato, which derives it from the filter length
+        // and the window: the highest one that keeps aliasing under the window's
+        // sidelobes, scaled by the ratio when downsampling.
+        let params = SincInterpolationParameters::new(SINC_LEN, WindowFunction::BlackmanHarris2)
+            .oversampling_factor(OVERSAMPLING)
+            .interpolation(SincInterpolationType::Linear);
+        let inner = Async::<f32>::new_sinc(ratio, 1.0, &params, CHUNK, 1, FixedAsync::Input)
             .map_err(|e| AudioError::Resample(e.to_string()))?;
         let out_cap = inner.output_frames_max();
         let delay_left = inner.output_delay();
         Ok(Self {
             filter: Filter {
                 inner,
-                stage_out: vec![vec![0.0; out_cap]],
+                stage_out: vec![0.0; out_cap],
                 delay_left,
                 emitted: 0,
             },
@@ -199,11 +199,17 @@ impl Filter {
     /// Run one `CHUNK`-sized input, appending post-delay-trim output frames to
     /// `out`.
     fn run(&mut self, chunk: &[f32], out: &mut Vec<f32>) -> Result<(), AudioError> {
+        // One channel, so the two layouts rubato reads coincide with the slice.
+        let cap = self.stage_out.len();
+        let input = SequentialSlice::new(chunk, 1, chunk.len())
+            .map_err(|e| AudioError::Resample(e.to_string()))?;
+        let mut staged = SequentialSlice::new_mut(&mut self.stage_out, 1, cap)
+            .map_err(|e| AudioError::Resample(e.to_string()))?;
         let (_, n_out) = self
             .inner
-            .process_into_buffer(std::slice::from_ref(&chunk), &mut self.stage_out, None)
+            .process_into_buffer(&input, &mut staged, None)
             .map_err(|e| AudioError::Resample(e.to_string()))?;
-        let produced = &self.stage_out[0][..n_out];
+        let produced = &self.stage_out[..n_out];
         let skip = self.delay_left.min(produced.len());
         self.delay_left -= skip;
         out.extend_from_slice(&produced[skip..]);
@@ -339,6 +345,50 @@ mod tests {
                 (a - b).abs() < 1e-6,
                 "chunked != one-shot at {i}: {a} vs {b}"
             );
+        }
+    }
+
+    /// A click comes out at its own time, scaled by the rate ratio: near the
+    /// start, in the middle and near the end of a clip.
+    ///
+    /// The filter's start-up delay is trimmed by a count this file keeps, and
+    /// nothing else here notices when that count and the filter disagree --
+    /// lengths, amplitudes and chunking all hold for a waveform that is shifted
+    /// wholesale.  They disagreed by 64 input frames under rubato 0.16, whose
+    /// sinc resampler reported a delay it did not have: every converted clip
+    /// began 64 frames in (8 ms of an 8 kHz call), and the first click below
+    /// was not in the output at all.
+    #[test]
+    fn a_click_comes_out_at_its_own_time() {
+        for (from, to) in [
+            (8_000u32, 16_000u32),
+            (22_050, 16_000),
+            (44_100, 16_000),
+            (48_000, 16_000),
+            (16_000, 8_000),
+            (16_000, 22_050),
+        ] {
+            let n = from as usize;
+            for at in [8usize, n / 2, n - 8] {
+                let mut src = vec![0.0f32; n];
+                src[at] = 1.0;
+                let out = resample_mono(&src, from, to).unwrap();
+                let landed = (0..out.len())
+                    .max_by(|&a, &b| out[a].abs().total_cmp(&out[b].abs()))
+                    .unwrap();
+                let want = at as f64 * f64::from(to) / f64::from(from);
+                // A frame and a half: the delay rubato reports is a whole
+                // number of output frames, and the click's own time is not.
+                assert!(
+                    (landed as f64 - want).abs() <= 1.5,
+                    "{from} -> {to}: a click at input frame {at} came out at {landed}, \
+                     not {want:.1}"
+                );
+                assert!(
+                    out[landed].abs() > 0.25,
+                    "{from} -> {to}: the click at input frame {at} is missing"
+                );
+            }
         }
     }
 
