@@ -1333,3 +1333,165 @@ class TestLoadingAGraphArchive:
         torch.save(torch.zeros(3), archive)
         with pytest.raises(ValueError, match="does not hold a k2 Fsa dict"):
             load_fsa_dict(str(archive))
+
+
+# ---------------------------------------------------------------------------
+# The decoder module in the ahead-of-time / JIT pipeline
+# ---------------------------------------------------------------------------
+
+_DECODE_ELSEWHERE = """
+import json, sys
+import torch
+from oasr.decoder.wfst_decoder import WfstDecoderOptions, WfstDecoderSearch, _get_module
+from oasr.jit import fallback
+from oasr.jit.wfst_decoder import gen_wfst_decoder_module
+
+graph, logp = sys.argv[1], torch.load(sys.argv[2]).cuda()
+opts = WfstDecoderOptions(
+    min_active_states=1, max_active_states=100, blank_skip_thresh=1.0, max_frames=16,
+    max_offline_lanes=2,
+)
+tokens, scores = WfstDecoderSearch(graph, opts).decode_offline(logp)
+spec = gen_wfst_decoder_module()
+try:
+    spec.build_and_load()
+except Exception as exc:
+    spec.origin = type(exc).__name__
+print("RESULT", json.dumps({
+    "words": list(tokens[0]), "score": float(scores[0]), "pinned": spec.origin,
+    "stand_ins": [[f.family, f.chosen, f.note] for f in fallback.fallbacks()],
+}))
+"""
+
+
+class TestTheDecoderModuleAheadOfTime:
+    """``wfst_decoder`` is a kernel module like any other: compiled on first use,
+    or built by ``python -m oasr.aot`` and loaded by a process that may not
+    compile -- from a pinned provider, or from the portable one that carries the
+    same sources for several architectures."""
+
+    @pytest.fixture(scope="class")
+    def reference(self, toy_fst, tmp_path_factory):
+        from oasr.decoder.wfst_decoder import WfstDecoderOptions, WfstDecoderSearch
+
+        opts = WfstDecoderOptions(
+            min_active_states=1,
+            max_active_states=100,
+            blank_skip_thresh=1.0,
+            max_frames=16,
+            max_offline_lanes=2,
+        )
+        logp = _toy_logp([0, 1, 0, 2, 0], "cuda")
+        tokens, scores = WfstDecoderSearch(toy_fst, opts).decode_offline(logp)
+        saved = tmp_path_factory.mktemp("wfst-aot") / "logp.pt"
+        torch.save(logp.cpu(), saved)
+        assert tokens[0] == _TOY_WORDS
+        return {"words": list(tokens[0]), "score": float(scores[0]), "logp": str(saved)}
+
+    def _decode(self, toy_fst, reference, env):
+        import json
+        import os
+        import subprocess
+        import sys
+
+        done = subprocess.run(
+            [sys.executable, "-c", _DECODE_ELSEWHERE, toy_fst, reference["logp"]],
+            capture_output=True,
+            text=True,
+            timeout=1800,
+            env={**os.environ, **env},
+        )
+        assert done.returncode == 0, done.stderr[-3000:]
+        return json.loads(done.stdout.split("RESULT ", 1)[1].splitlines()[0]), done
+
+    def _build(self, out, *flags):
+        import subprocess
+        import sys
+
+        done = subprocess.run(
+            [sys.executable, "-m", "oasr.aot", "--out-dir", str(out), *flags],
+            capture_output=True,
+            text=True,
+            timeout=3600,
+        )
+        assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+
+    def test_it_is_in_the_set_a_server_precompiles(self):
+        from oasr.aot import gen_all_modules
+        from oasr.jit import fallback, portable
+
+        assert "wfst_decoder" in {spec.name for spec in gen_all_modules()}
+        assert fallback.STAND_INS["wfst_decoder"] == "wfst_decoder"
+        assert "wfst_decoder" in portable.PORTABLE_SOURCES
+
+    def test_a_pinned_provider_serves_a_process_that_may_not_compile(
+        self, toy_fst, reference, tmp_path
+    ):
+        self._build(tmp_path / "aot", "--module", "wfst_decoder")
+        result, _done = self._decode(
+            toy_fst,
+            reference,
+            {
+                "OASR_AOT_DIR": str(tmp_path / "aot"),
+                "OASR_JIT_DIR": str(tmp_path / "empty-jit"),
+                "OASR_DISABLE_JIT": "1",
+            },
+        )
+        assert result["words"] == reference["words"]
+        assert result["score"] == pytest.approx(reference["score"], abs=1e-5)
+        assert result["pinned"] == "aot" and result["stand_ins"] == []
+        assert not list((tmp_path / "empty-jit").rglob("*.so"))
+
+    def test_the_portable_build_stands_in_and_decodes_the_same(self, toy_fst, reference, tmp_path):
+        """No pinned module for this architecture: the same sources, built for
+        several, serve -- and the record says nothing was given up."""
+        self._build(tmp_path / "aot", "--no-pinned", "--module", "wfst_decoder_portable")
+        result, done = self._decode(
+            toy_fst,
+            reference,
+            {
+                "OASR_AOT_DIR": str(tmp_path / "aot"),
+                "OASR_JIT_DIR": str(tmp_path / "empty-jit"),
+                "OASR_DISABLE_JIT": "1",
+            },
+        )
+        assert result["words"] == reference["words"]
+        assert result["score"] == pytest.approx(reference["score"], abs=1e-5)
+        assert result["pinned"] == "JitDisabledError"
+        assert result["stand_ins"] == [["wfst_decoder", "the portable module", "the same kernels"]]
+        assert "kernel family 'wfst_decoder'" in done.stderr
+
+    def test_with_nothing_precompiled_the_refusal_names_the_module_and_its_stand_in(
+        self, toy_fst, reference, tmp_path
+    ):
+        import os
+        import subprocess
+        import sys
+
+        done = subprocess.run(
+            [sys.executable, "-c", _DECODE_ELSEWHERE, toy_fst, reference["logp"]],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            env={
+                **os.environ,
+                "OASR_AOT_DIR": str(tmp_path / "none"),
+                "OASR_JIT_DIR": str(tmp_path / "empty-jit"),
+                "OASR_DISABLE_JIT": "1",
+            },
+        )
+        assert done.returncode != 0
+        assert "kernel module 'wfst_decoder' is not precompiled" in done.stderr
+        assert "Its portable stand-in cannot be had either" in done.stderr
+        assert "kernel module 'wfst_decoder_portable'" in done.stderr
+
+    def test_compiled_on_demand_it_decodes_the_same(self, toy_fst, reference, tmp_path):
+        """The other half: an empty cache and a compiler.  The module is built
+        into the cache it was given, and the next process finds it there."""
+        env = {"OASR_JIT_DIR": str(tmp_path / "jit"), "OASR_AOT_DIR": str(tmp_path / "none")}
+        first, _done = self._decode(toy_fst, reference, env)
+        assert first["words"] == reference["words"] and first["stand_ins"] == []
+        assert first["pinned"] in ("built", "cache")
+        assert len(list((tmp_path / "jit").glob("wfst_decoder/*/wfst_decoder.so"))) == 1
+        second, _done = self._decode(toy_fst, reference, env)
+        assert second["words"] == reference["words"] and second["pinned"] == "cache"

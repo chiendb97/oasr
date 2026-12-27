@@ -36,14 +36,13 @@ struct ToCutlassType<__nv_bfloat16> {
 // GroupGemm launcher
 // =============================================================================
 // A:       Concatenated [L, K] buffer on device (L = sum of M_i)
-// B_ptrs:  1D tensor of problem_count device pointers, each to [N, K] col-major
+// B:       [G, N, K], one [N, K] weight per group
 // D:       Concatenated [L, N] buffer on device
-// offsets: 1D int32 tensor of cumulative row offsets (host-accessible)
+// offsets: 1D int32 device tensor of cumulative row counts,
 //          offsets[i] = M_0 + M_1 + ... + M_i
 
 void group_gemm(TensorView output, TensorView A, TensorView B, TensorView offsets) {
-    CHECK_INPUT(A);
-    CHECK_INPUT(output);
+    oasr::CheckGroupGemmOperands(output, A, B, offsets, "group_gemm");
 
     int64_t problem_count = offsets.size(0);
     int64_t K = A.size(1);
@@ -53,8 +52,14 @@ void group_gemm(TensorView output, TensorView A, TensorView B, TensorView offset
 
     // Copy offsets from device to host — GroupedGemmProblemDesc iterates on CPU.
     std::vector<int> offsets_host(problem_count);
-    cudaMemcpy(offsets_host.data(), offsets.data_ptr(),
-               problem_count * sizeof(int), cudaMemcpyDeviceToHost);
+    const cudaError_t copied = cudaMemcpy(offsets_host.data(), offsets.data_ptr(),
+                                          problem_count * sizeof(int), cudaMemcpyDeviceToHost);
+    if (copied != cudaSuccess) {
+        TVM_FFI_THROW(RuntimeError) << "group_gemm: reading offset failed: "
+                                    << cudaGetErrorString(copied);
+    }
+    // The kernel turns these into row pointers, so a bad one is an address.
+    oasr::CheckGroupOffsets(offsets_host.data(), problem_count, A.size(0), "group_gemm");
 
     DISPATCH_DLPACK_HALF_DTYPE(A.dtype(), c_type, [&] {
         using CutlassType = typename ToCutlassType<c_type>::type;
@@ -65,8 +70,7 @@ void group_gemm(TensorView output, TensorView A, TensorView B, TensorView offset
             reinterpret_cast<CutlassType*>(output.data_ptr()),
             static_cast<int>(problem_count), static_cast<int>(K), static_cast<int>(N),
             offsets_host.data(), stream);
-        TVM_FFI_ICHECK(status == cudaSuccess)
-            << "GroupGemm kernel failed: " << cudaGetErrorString(status);
+        CHECK_CUDA_LAUNCH(status, "GroupGemm kernel");
         return true;
     });
 }

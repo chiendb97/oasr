@@ -23,6 +23,7 @@
 #include "oasr/common/arch_dispatch.h"
 #include "oasr/common/types.h"
 #include "oasr/gemm/cutlass_gemm_configs.h"
+#include "oasr/gemm/default_config.h"
 #include "oasr/gemm/gemm_cutlass_template.h"
 #include "oasr/softmax.cuh"
 #if !defined(OASR_TARGET_SM) || OASR_TARGET_SM == 90 || OASR_TARGET_SM == 100
@@ -56,45 +57,45 @@ static GemmStatus dispatchGemmLogSoftmax(const ElementA* A_ptr, const ElementB* 
                                          float alpha, cudaStream_t stream, int split_k_slices) {
     GemmStatus status;
     if constexpr (SM_VERSION == 75) {
-        using Config = CutlassGemmConfig<16, 128, 64, 16, 32, 64, 2, 75>;
+        using Config = DefaultGemmConfig<75>::type;
         status = CutlassGemmKernel<Config, ElementA, ElementB, ElementCD,
                                    ActivationType::IDENTITY>::run(A_ptr, B_ptr, C_ptr, D_ptr, M, N,
                                                                   K, lda, ldb, ldc, alpha, stream,
                                                                   split_k_slices);
     } else if constexpr (SM_VERSION == 80) {
-        using Config = CutlassGemmConfig<16, 128, 64, 16, 32, 64, 3, 80>;
+        using Config = DefaultGemmConfig<80>::type;
         status = CutlassGemmKernel<Config, ElementA, ElementB, ElementCD,
                                    ActivationType::IDENTITY>::run(A_ptr, B_ptr, C_ptr, D_ptr, M, N,
                                                                   K, lda, ldb, ldc, alpha, stream,
                                                                   split_k_slices);
     } else if constexpr (SM_VERSION == 86) {
-        using Config = CutlassGemmConfig<16, 128, 64, 16, 32, 64, 3, 86>;
+        using Config = DefaultGemmConfig<86>::type;
         status = CutlassGemmKernel<Config, ElementA, ElementB, ElementCD,
                                    ActivationType::IDENTITY>::run(A_ptr, B_ptr, C_ptr, D_ptr, M, N,
                                                                   K, lda, ldb, ldc, alpha, stream,
                                                                   split_k_slices);
     } else if constexpr (SM_VERSION == 89) {
-        using Config = CutlassGemmConfig<16, 128, 64, 16, 32, 64, 3, 89>;
+        using Config = DefaultGemmConfig<89>::type;
         status = CutlassGemmKernel<Config, ElementA, ElementB, ElementCD,
                                    ActivationType::IDENTITY>::run(A_ptr, B_ptr, C_ptr, D_ptr, M, N,
                                                                   K, lda, ldb, ldc, alpha, stream,
                                                                   split_k_slices);
 #if !defined(OASR_TARGET_SM) || OASR_TARGET_SM == 90 || OASR_TARGET_SM == 100
     } else if constexpr (SM_VERSION == 90) {
-        using Config = CutlassGemmConfigSm90<128, 128, 64, 1, 1, 1, 3, 90>;
+        using Config = DefaultGemmConfig<90>::type;
         status = CutlassGemmKernelSm90<Config, ElementA, ElementB, ElementCD,
                                        ActivationType::IDENTITY>::run(A_ptr, B_ptr, C_ptr, D_ptr, M,
                                                                       N, K, lda, ldb, ldc, alpha,
                                                                       stream, split_k_slices);
     } else if constexpr (SM_VERSION == 100) {
-        using Config = CutlassGemmConfigSm90<128, 128, 64, 1, 1, 1, 3, 100>;
+        using Config = DefaultGemmConfig<100>::type;
         status = CutlassGemmKernelSm90<Config, ElementA, ElementB, ElementCD,
                                        ActivationType::IDENTITY>::run(A_ptr, B_ptr, C_ptr, D_ptr, M,
                                                                       N, K, lda, ldb, ldc, alpha,
                                                                       stream, split_k_slices);
 #endif
     } else if constexpr (SM_VERSION == 120) {
-        using Config = CutlassGemmConfig<16, 128, 64, 16, 32, 64, 3, 120>;
+        using Config = DefaultGemmConfig<120>::type;
         status = CutlassGemmKernel<Config, ElementA, ElementB, ElementCD,
                                    ActivationType::IDENTITY>::run(A_ptr, B_ptr, C_ptr, D_ptr, M, N,
                                                                   K, lda, ldb, ldc, alpha, stream,

@@ -19,6 +19,11 @@
 //! * `/healthz`, `/readyz` and `/metrics` are answered here too: ready while
 //!   any replica is, and one scrape merges every replica's series, labelled.
 //!
+//! Replicas need not be alike in mode (`--replica-set`): an upload goes to an
+//! offline replica, a realtime session or a gRPC stream to a streaming one
+//! ([`Need`]).  The path alone decides, so nothing is read from a body: the
+//! router does not route by a request's `model` field.
+//!
 //! Bodies stream through in both directions (an upload is never buffered), and
 //! the replicas keep every limit and deadline: the router adds none.
 
@@ -46,11 +51,13 @@ use hyper_util::server::graceful::GracefulShutdown;
 use metrics::Counter;
 use metrics_exporter_prometheus::PrometheusHandle;
 use oasr_metrics::{label, ROUTER_UNROUTED};
+use oasr_wire::request_id;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify};
-use tracing::{debug, warn};
+use tracing::{debug, warn, Instrument};
 
 use super::exposition;
+use super::plan::Mode;
 use super::replica::{BoundAddrs, InFlight, Replica};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -220,6 +227,58 @@ impl Drop for TunnelGuard {
     }
 }
 
+/// What a request needs of the replica it is sent to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// Any replica answers it the same way (`/v1/models`, `/openapi.json`).
+    Any,
+    /// A whole utterance in one request, which an offline engine serves.
+    Unary,
+    /// A session or a stream, which a streaming engine serves live.
+    Stream,
+}
+
+impl Need {
+    /// What an HTTP request to `path` needs.
+    pub fn of_http(path: &str) -> Self {
+        match path {
+            "/v1/audio/transcriptions" | "/v1/audio/translations" | "/v1/speech:recognize" => {
+                Need::Unary
+            }
+            "/v1/realtime" => Need::Stream,
+            _ => Need::Any,
+        }
+    }
+
+    /// What a gRPC call to `path` (`/package.Service/Method`) needs.
+    pub fn of_grpc(path: &str) -> Self {
+        match path.rsplit('/').next() {
+            Some("Recognize") => Need::Unary,
+            Some("StreamingRecognize") => Need::Stream,
+            _ => Need::Any,
+        }
+    }
+
+    /// The mode that serves it, when one does.
+    fn mode(self) -> Option<Mode> {
+        match self {
+            Need::Any => None,
+            Need::Unary => Some(Mode::Offline),
+            Need::Stream => Some(Mode::Streaming),
+        }
+    }
+
+    /// Why nothing could take it, for the 503.
+    fn nothing_ready(self, router: &Router) -> String {
+        match self.mode() {
+            Some(mode) if router.has_mode(mode) => {
+                format!("no {} replica is ready", mode.as_str())
+            }
+            _ => "no replica is ready".into(),
+        }
+    }
+}
+
 pub struct Router {
     replicas: Vec<Arc<Replica>>,
     client: ProxyClient,
@@ -273,15 +332,37 @@ impl Router {
         !self.draining.load(Ordering::Acquire) && self.replicas.iter().any(|r| r.is_ready())
     }
 
-    /// The ready replica with the fewest in flight, skipping `exclude`.
-    pub fn pick(&self, exclude: &[usize]) -> Option<(Arc<Replica>, BoundAddrs)> {
+    /// Whether any replica, ready or not, is known to serve in `mode`.
+    fn has_mode(&self, mode: Mode) -> bool {
+        self.replicas.iter().any(|r| r.mode() == Some(mode))
+    }
+
+    /// Whether `replica` is one a request with this `need` may be sent to.
+    ///
+    /// A request goes to a replica of the mode that serves it whenever the
+    /// server has one, ready or not: with both modes configured, a session
+    /// waits for (or is refused for want of) a streaming replica rather than
+    /// landing on an offline one, which would answer it without partials.  A
+    /// server of one mode is routed as it always was -- every request to any
+    /// replica, which serves it its own way or says why it cannot -- and so is
+    /// a replica whose mode is not known yet.
+    fn serves(&self, replica: &Replica, need: Need) -> bool {
+        match (need.mode(), replica.mode()) {
+            (None, _) | (_, None) => true,
+            (Some(wanted), Some(mode)) => mode == wanted || !self.has_mode(wanted),
+        }
+    }
+
+    /// The ready replica with the fewest in flight that serves `need`,
+    /// skipping `exclude`.
+    pub fn pick(&self, need: Need, exclude: &[usize]) -> Option<(Arc<Replica>, BoundAddrs)> {
         let n = self.replicas.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n.max(1);
         let mut best: Option<(usize, usize, BoundAddrs)> = None;
         for k in 0..n {
             let i = (start + k) % n;
             let r = &self.replicas[i];
-            if exclude.contains(&r.index()) {
+            if exclude.contains(&r.index()) || !self.serves(r, need) {
                 continue;
             }
             let Some(addrs) = r.routable() else { continue };
@@ -295,11 +376,24 @@ impl Router {
 
     // ---- HTTP port ---------------------------------------------------------
 
+    /// One request on the launcher's HTTP port.
+    ///
+    /// Its `x-request-id` is settled here, before a replica is chosen: the
+    /// replica is forwarded the same id and logs under it, so one id finds the
+    /// request in the launcher's log and in the replica's.
     pub async fn serve_http(
         self: Arc<Self>,
-        req: Request<Incoming>,
+        mut req: Request<Incoming>,
     ) -> Result<Response<ProxyBody>, Infallible> {
-        Ok(match (req.method(), req.uri().path()) {
+        let id = request_id::ensure(req.headers_mut());
+        let span = tracing::info_span!("request", request_id = id.to_str().unwrap_or_default());
+        let mut resp = self.answer_http(req).instrument(span).await;
+        resp.headers_mut().insert(request_id::HEADER, id);
+        Ok(resp)
+    }
+
+    async fn answer_http(self: Arc<Self>, req: Request<Incoming>) -> Response<ProxyBody> {
+        match (req.method(), req.uri().path()) {
             (&Method::GET, "/healthz") => text(StatusCode::OK, "ok"),
             (&Method::GET, "/readyz") => {
                 if self.is_ready() {
@@ -323,16 +417,14 @@ impl Router {
             }
             // Everything else is a replica's to answer, key check included.
             _ => self.forward_http(req).await,
-        })
+        }
     }
 
     async fn forward_http(&self, mut req: Request<Incoming>) -> Response<ProxyBody> {
-        let Some((replica, addrs)) = self.pick(&[]) else {
+        let need = Need::of_http(req.uri().path());
+        let Some((replica, addrs)) = self.pick(need, &[]) else {
             self.no_replica.increment(1);
-            return http_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "no replica is ready".into(),
-            );
+            return http_error(StatusCode::SERVICE_UNAVAILABLE, need.nothing_ready(self));
         };
         let load = replica.track();
         let upgrade = wants_upgrade(req.headers());
@@ -615,24 +707,35 @@ impl GrpcConnection {
         })
     }
 
+    /// One RPC on the launcher's gRPC port; its `x-request-id` is settled as
+    /// [`Router::serve_http`] settles a request's.
     pub async fn serve(
         self: Arc<Self>,
-        req: Request<Incoming>,
+        mut req: Request<Incoming>,
     ) -> Result<Response<ProxyBody>, Infallible> {
-        if req.uri().path().starts_with(HEALTH_PREFIX) {
+        let id = request_id::ensure(req.headers_mut());
+        let span = tracing::info_span!("request", request_id = id.to_str().unwrap_or_default());
+        let mut resp = if req.uri().path().starts_with(HEALTH_PREFIX) {
             use tower::ServiceExt;
-            return self.health.clone().oneshot(req).await;
-        }
-        Ok(self.forward(req).await)
+            match self.health.clone().oneshot(req).instrument(span).await {
+                Ok(resp) => resp,
+                Err(never) => match never {},
+            }
+        } else {
+            self.forward(req).instrument(span).await
+        };
+        resp.headers_mut().insert(request_id::HEADER, id);
+        Ok(resp)
     }
 
     async fn forward(&self, req: Request<Incoming>) -> Response<ProxyBody> {
+        let need = Need::of_grpc(req.uri().path());
         let mut refused: Vec<usize> = Vec::new();
         loop {
-            let Some((replica, addrs)) = self.router.pick(&refused) else {
+            let Some((replica, addrs)) = self.router.pick(need, &refused) else {
                 if refused.is_empty() {
                     self.router.no_replica.increment(1);
-                    return grpc_unavailable("no replica is ready");
+                    return grpc_unavailable(&need.nothing_ready(&self.router));
                 }
                 self.router.replica_error.increment(1);
                 return grpc_unavailable("no replica accepted a connection");

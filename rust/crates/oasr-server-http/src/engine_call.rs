@@ -136,6 +136,9 @@ pub async fn submit_offline_and_wait(
     let elapsed = start.elapsed();
     let (result, outcome) = conclude(ev, &rid, elapsed.as_millis() as u64);
     metrics.finished(outcome, elapsed);
+    if outcome == Outcome::Ok {
+        metrics.real_time_factor(audio_seconds, elapsed);
+    }
     result
 }
 

@@ -416,17 +416,98 @@ def _guard(name: str, fn: Callable[[], object]) -> List[Check]:
     return list(result) if isinstance(result, list) else [result]  # type: ignore[list-item]
 
 
+def _unless_jit_disabled(name: str, fn: Callable[[], Check]) -> Callable[[], Check]:
+    """*fn*, or "not needed" when nothing may be compiled anyway.
+
+    A server whose kernels were built ahead of time runs with no compiler in the
+    image.  Reporting its absence there as a failure, at every start, would
+    teach an operator to ignore this report.
+    """
+
+    def check() -> Check:
+        from oasr.jit.core import jit_disabled
+
+        if jit_disabled():
+            return Check(name, OK, "not needed: OASR_DISABLE_JIT forbids compiling")
+        return fn()
+
+    return check
+
+
+def _check_precompiled() -> Check:
+    """What the ahead-of-time providers hold for this device, against what a server loads."""
+    from oasr.jit import artifacts
+    from oasr.jit.core import _headers_digest, jit_disabled
+
+    name = "precompiled kernels"
+    build = "python -m oasr.aot --out-dir DIR, then OASR_AOT_DIR=DIR"
+    found = artifacts.providers()
+    disabled = jit_disabled()
+    if not found:
+        if disabled:
+            return Check(
+                name,
+                FAIL,
+                "OASR_DISABLE_JIT is set and no provider was found: every kernel would be refused",
+                build,
+            )
+        return Check(name, OK, "none found: kernels compile on first use")
+    from oasr.aot import generate_jit_specs
+    from oasr.jit import fallback
+    from oasr.jit.cubin_loader import is_complete_shared_object
+
+    headers = _headers_digest()
+    specs = generate_jit_specs()
+    missing = [
+        spec.name
+        for spec in specs
+        if spec.aot_module(headers)[0] is None
+        and not (disabled and is_complete_shared_object(spec._get_lib_path(headers)))
+    ]
+    held = ", ".join(f"{p.label} ({len(p.modules)})" for p in found)
+    detail = f"{len(specs) - len(missing)} of {len(specs)} modules for this device, from {held}"
+    if not missing:
+        return Check(name, OK, detail)
+
+    def some(names: List[str]) -> str:
+        return ", ".join(names[:4]) + (", ..." if len(names) > 4 else "")
+
+    if not disabled:
+        return Check(
+            name, WARN, f"{detail}; compiled on first use: {some(missing)}", "oasr jit status"
+        )
+    # Compiling is forbidden.  A module with a portable stand-in in reach still
+    # serves, on the default tile (oasr.jit.fallback); one without is refused.
+    stood_in = [m for m in missing if fallback.stand_in_available(m) is not None]
+    refused = [m for m in missing if m not in stood_in]
+    if refused:
+        return Check(
+            name,
+            FAIL,
+            f"{detail}; OASR_DISABLE_JIT is set, so these are refused on first use: "
+            f"{some(refused)}",
+            f"{build} (`oasr jit status` says why each was passed over)",
+        )
+    return Check(
+        name,
+        WARN,
+        f"{detail}; served by a portable stand-in, without shape-aware tiles: {some(stood_in)}",
+        f"{build}, for this architecture's tuned modules",
+    )
+
+
 def run_checks(*, gpu: bool = True) -> List[Check]:
     """Every check, in the order a failure would be met.  ``gpu=False`` leaves the device alone."""
     plan: List = [
         ("oasr-server", _check_package),
         ("python", _check_python),
         ("torch", _check_torch),
-        ("nvcc", _check_nvcc),
-        ("c++", _check_cxx),
-        ("ninja", _check_ninja),
+        ("nvcc", _unless_jit_disabled("nvcc", _check_nvcc)),
+        ("c++", _unless_jit_disabled("c++", _check_cxx)),
+        ("ninja", _unless_jit_disabled("ninja", _check_ninja)),
         ("CUTLASS headers", _check_cutlass),
         ("kernel cache", _check_jit_cache),
+        ("precompiled kernels", _check_precompiled),
         ("extensions", _check_extensions),
         ("dependencies", _check_dependencies),
     ]

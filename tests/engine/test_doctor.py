@@ -153,6 +153,43 @@ def _bare_root_logger():
         root.setLevel(level)
 
 
+class TestKernelsBuiltAheadOfTime:
+    """A server that may not compile has no compiler to report, and must have its kernels."""
+
+    @pytest.fixture
+    def no_providers(self, monkeypatch):
+        from oasr.jit import artifacts
+
+        monkeypatch.setattr(artifacts, "providers", lambda: ())
+
+    def test_without_providers_kernels_compile_and_that_is_fine(self, no_providers, monkeypatch):
+        monkeypatch.delenv("OASR_DISABLE_JIT", raising=False)
+        check = doctor._check_precompiled()
+        assert (check.status, check.detail) == (
+            doctor.OK,
+            "none found: kernels compile on first use",
+        )
+
+    def test_a_disabled_jit_with_nothing_precompiled_is_a_failure(self, no_providers, monkeypatch):
+        monkeypatch.setenv("OASR_DISABLE_JIT", "1")
+        check = doctor._check_precompiled()
+        assert check.status == doctor.FAIL and "every kernel would be refused" in check.detail
+        assert "python -m oasr.aot" in check.fix
+
+    def test_a_disabled_jit_needs_no_compiler(self, monkeypatch):
+        """The image has none; saying so at every start would teach people to skip the report."""
+
+        def probed() -> doctor.Check:
+            raise AssertionError("the compiler was looked for")
+
+        monkeypatch.setenv("OASR_DISABLE_JIT", "1")
+        check = doctor._unless_jit_disabled("nvcc", probed)()
+        assert (check.name, check.status) == ("nvcc", doctor.OK) and "not needed" in check.detail
+        monkeypatch.delenv("OASR_DISABLE_JIT")
+        with pytest.raises(AssertionError):
+            doctor._unless_jit_disabled("nvcc", probed)()
+
+
 class TestTheServersLogBridge:
     """Python's records used to be dropped (INFO) or reach stderr bare (WARNING)."""
 

@@ -40,21 +40,14 @@ struct ToCutlassType<__nv_bfloat16> {
 void {{ func_name }}(TensorView output, TensorView input, TensorView filter, Optional bias_opt,
             int64_t pad_h, int64_t pad_w, int64_t stride_h, int64_t stride_w,
             int64_t dilation_h, int64_t dilation_w) {
-    CHECK_INPUT(input);
-    CHECK_INPUT(output);
-    CHECK_INPUT(filter);
-    CHECK_DIM(4, input);
-    CHECK_DIM(4, filter);
+    const oasr::Conv2dExtent extent = oasr::CheckConv2dOperands(
+        output, input, filter, bias_opt, pad_h, pad_w, stride_h, stride_w, dilation_h, dilation_w,
+        "conv2d");
     CHECK_CONV_LAUNCH_BYTES(input);
     CHECK_CONV_LAUNCH_BYTES(output);
 
-    int N = input.size(0);
-    int H = input.size(1);
-    int W = input.size(2);
-    int IC = input.size(3);
-    int K = filter.size(0);
-    int R = filter.size(1);
-    int S = filter.size(2);
+    const int N = extent.N, H = extent.H, W = extent.W, IC = extent.IC;
+    const int K = extent.K, R = extent.R, S = extent.S;
 
     cudaStream_t stream = get_stream(input.device());
 
@@ -92,21 +85,14 @@ void {{ func_name }}_activation(TensorView output, TensorView input, TensorView 
                      Optional bias_opt, int64_t activation_type,
                      int64_t pad_h, int64_t pad_w, int64_t stride_h, int64_t stride_w,
                      int64_t dilation_h, int64_t dilation_w) {
-    CHECK_INPUT(input);
-    CHECK_INPUT(output);
-    CHECK_INPUT(filter);
-    CHECK_DIM(4, input);
-    CHECK_DIM(4, filter);
+    const oasr::Conv2dExtent extent = oasr::CheckConv2dOperands(
+        output, input, filter, bias_opt, pad_h, pad_w, stride_h, stride_w, dilation_h, dilation_w,
+        "conv2d_activation");
     CHECK_CONV_LAUNCH_BYTES(input);
     CHECK_CONV_LAUNCH_BYTES(output);
 
-    int N = input.size(0);
-    int H = input.size(1);
-    int W = input.size(2);
-    int IC = input.size(3);
-    int K = filter.size(0);
-    int R = filter.size(1);
-    int S = filter.size(2);
+    const int N = extent.N, H = extent.H, W = extent.W, IC = extent.IC;
+    const int K = extent.K, R = extent.R, S = extent.S;
     auto activation = static_cast<ActivationType>(activation_type);
 
     cudaStream_t stream = get_stream(input.device());
@@ -186,8 +172,8 @@ void conv1d_{{ config_name }}(TensorView output, TensorView input, TensorView fi
     CHECK_CONTIGUOUS_INPUT(input);
     CHECK_CONTIGUOUS_INPUT(output);
     CHECK_CONTIGUOUS_INPUT(filter);
-    CHECK_DEVICE(input, output);
-    CHECK_DEVICE(input, filter);
+    oasr::RequireOperandLike(output, input, "conv1d", "out");
+    oasr::RequireOperandLike(filter, input, "conv1d", "filter");
 
     int B = input.size(0);
     int T = input.size(1);
@@ -211,10 +197,7 @@ void conv1d_{{ config_name }}(TensorView output, TensorView input, TensorView fi
         using CutlassType = typename ToCutlassType<c_type>::type;
         const CutlassType* bias_ptr = nullptr;
         if (bias_opt.has_value()) {
-            CHECK_INPUT(bias_opt.value());
-            CHECK_DIM(1, bias_opt.value());
-            CHECK_DEVICE(input, bias_opt.value());
-            TVM_FFI_ICHECK(bias_opt.value().size(0) == K) << "Conv1D bias shape mismatch";
+            oasr::CheckBiasRow(bias_opt, input, output, K, "conv1d");
             bias_ptr = reinterpret_cast<const CutlassType*>(bias_opt.value().data_ptr());
         }
         auto status = oasr::conv::CutlassConv2dFpropKernel<
@@ -247,8 +230,8 @@ void conv1d_{{ config_name }}_activation(TensorView output, TensorView input, Te
     CHECK_CONTIGUOUS_INPUT(input);
     CHECK_CONTIGUOUS_INPUT(output);
     CHECK_CONTIGUOUS_INPUT(filter);
-    CHECK_DEVICE(input, output);
-    CHECK_DEVICE(input, filter);
+    oasr::RequireOperandLike(output, input, "conv1d", "out");
+    oasr::RequireOperandLike(filter, input, "conv1d", "filter");
 
     int B = input.size(0);
     int T = input.size(1);
@@ -273,10 +256,7 @@ void conv1d_{{ config_name }}_activation(TensorView output, TensorView input, Te
         using CutlassType = typename ToCutlassType<c_type>::type;
         const CutlassType* bias_ptr = nullptr;
         if (bias_opt.has_value()) {
-            CHECK_INPUT(bias_opt.value());
-            CHECK_DIM(1, bias_opt.value());
-            CHECK_DEVICE(input, bias_opt.value());
-            TVM_FFI_ICHECK(bias_opt.value().size(0) == K) << "Conv1D bias shape mismatch";
+            oasr::CheckBiasRow(bias_opt, input, output, K, "conv1d");
             bias_ptr = reinterpret_cast<const CutlassType*>(bias_opt.value().data_ptr());
         }
 

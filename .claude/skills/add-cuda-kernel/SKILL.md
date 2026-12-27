@@ -79,7 +79,8 @@ cudaError_t ScaleLauncher(const T* input, T* output, T factor, int n,
 - `include/oasr/activation.cuh` -- `oasr::activation::GLU<T>()`, `oasr::activation::Swish<T>()`
 - `include/oasr/norm.cuh` -- `oasr::norm::LayerNorm<T>()`, `oasr::norm::RMSNorm<T>()`
 - `include/oasr/conv/conv1d.cuh` -- Depthwise/pointwise conv1d kernels
-- `include/oasr/gemm/gemm.cuh` -- CUTLASS GEMM kernels
+- `include/oasr/gemm/bmm.cuh` -- CUTLASS batched GEMM kernels
+- `include/oasr/gemm/gemm.cuh` -- the GEMM entry points that pick a tile per architecture (`OASR_DISPATCH_SM`): one architecture when pinned, all of them when portable
 
 ## Step 2: Create Launcher in `csrc/`
 
@@ -311,83 +312,110 @@ def gen_norm_module() -> JitSpec:
     )
 ```
 
-### (Optional) Specifying Supported CUDA Architectures
+### (Optional) Architectures: pinned and portable modules
 
-Oasr uses `CompilationContext` to manage CUDA architecture targets. This is critical because some kernels only work on specific GPU architectures (e.g., Hopper SM90, Blackwell SM100).
+A module is built in one of two modes (`docs/kernels.md` § Pinned and portable modules).
 
-#### How CompilationContext Works
-
-**Automatic Detection** (default):
-```python
-from oasr.compilation_context import CompilationContext
-
-ctx = CompilationContext()
-# Automatically detects all GPUs in the system
-# For SM90+, adds 'a' suffix (e.g., 9.0a for Hopper)
-# Result: ctx.TARGET_CUDA_ARCHS = {(9, '0a'), (10, '0a'), ...}
-```
-
-**Manual Override** (via environment variable):
-```bash
-export OASR_CUDA_ARCH_LIST="8.0 9.0a 10.0a"
-# Now only these architectures will be compiled
-```
-
-#### Specifying Architectures in Your JIT Module
-
-When creating a JIT module, specify which major SM versions are supported:
+**Pinned** is the default and what `gen_jit_spec()` gives you. The spec carries
+`-DOASR_TARGET_SM=<family>` and one `-gencode` target: the device's, or the single
+entry of `OASR_CUDA_ARCH_LIST` when cross-compiling.
 
 ```python
-from oasr.jit.core import gen_jit_spec
-from oasr.jit import current_compilation_context
-
-def gen_my_hopper_only_module():
-    """Example: Kernel works on SM90 and later supported architectures."""
-    nvcc_flags = current_compilation_context.get_nvcc_flags_list(
-        # Explicitly list supported SM versions -- no automatic future compatibility
-        supported_major_versions=[9, 10, 11, 12]  # SM90, SM100, SM110, SM120
-    )
-
-    return gen_jit_spec(
-        name="my_hopper_kernel",
-        sources=sources,
-        extra_cuda_cflags=nvcc_flags,
-    )
-
-def gen_my_blackwell_only_module():
-    """Example: Kernel only works on SM100 (Blackwell)."""
-    nvcc_flags = current_compilation_context.get_nvcc_flags_list(
-        supported_major_versions=[10]  # SM100 only
-    )
-
-    return gen_jit_spec(
-        name="my_blackwell_kernel",
-        sources=sources,
-        extra_cuda_cflags=nvcc_flags,
-    )
+from oasr.jit.core import _get_target_sm, gen_jit_spec
 
 def gen_my_universal_module():
-    """Example: Kernel works on all architectures (default)."""
-    # No need to call get_nvcc_flags_list -- gen_jit_spec auto-detects
-    return gen_jit_spec(
-        name="my_universal_kernel",
-        sources=sources,
-    )
+    """Works on every architecture: nothing to say."""
+    return gen_jit_spec("my_universal_kernel", sources)
+
+#: The families the Hopper-and-up kernel is written for.
+SUPPORTED_SM = (90, 100)
+
+def gen_my_hopper_modules():
+    """Hopper and up: no module at all elsewhere, so the AOT list skips it."""
+    if _get_target_sm() not in SUPPORTED_SM:
+        return []
+    return [gen_jit_spec("my_hopper_kernel", sources)]
 ```
 
-**What Happens:**
-- If user's GPU is SM90 and they call a Hopper-only module -> Compiles and runs
-- If user's GPU is SM80 and they call a Hopper-only module -> `RuntimeError: No supported CUDA architectures found for major versions [9, 10, 11, 12]`
+An architecture-restricted family is gated **in Python**, not by compiler flags:
+the generator returns nothing on an architecture it does not serve (see
+`oasr/jit/fmha.py::gen_fmha_sm90_modules`), the functional refuses or routes by a
+declared rule, and `oasr.aot.gen_all_modules()` *extends* with the list. Do not
+add `-gencode` flags to a pinned spec: it already has its one.
 
-#### Common Architecture Specifications
+In the kernel, branch on `OASR_TARGET_SM` for what differs by architecture. It is
+always defined in a pinned build.
 
-| Supported Versions | Architectures | Use Case |
-|-------------------|---------------|----------|
-| `None` | All available GPUs | Universal kernels (default) |
-| `[9, 10, 11, 12]` | SM90, SM100, SM110, SM120 | Hopper, Blackwell |
-| `[10, 11, 12]` | SM100, SM110, SM120 | Blackwell only |
-| `[12]` | SM120 | Specific architecture only |
-| `[8, 9, 10, 11, 12]` | SM80, SM90, SM100, SM110, SM120 | Ampere, Hopper, Blackwell |
+**Portable** is for a launcher that should build once for several architectures
+and choose at run time. Write the entry point against `OASR_DISPATCH_SM`
+(`include/oasr/common/arch_dispatch.h`), as `include/oasr/gemm/gemm.cuh` does:
+
+```cpp
+#ifdef OASR_TARGET_SM
+    constexpr int SM_VERSION = OASR_TARGET_SM;
+    status = detail::dispatchScaleWithSmVersion<SM_VERSION, T>(...);
+#else
+    int sm = oasr::getDeviceSmVersion();
+    OASR_DISPATCH_SM(sm, SM_VERSION, {
+        status = detail::dispatchScaleWithSmVersion<SM_VERSION, T>(...);
+    });
+#endif
+```
+
+Then list the launcher in `oasr/jit/portable.py` (`PORTABLE_SOURCES` and
+`PORTABLE_EXPORTS`). `gen_portable_jit_spec()` builds it with no
+`OASR_TARGET_SM` and one `-gencode` per architecture of `OASR_CUDA_ARCH_LIST`
+(or the visible devices). Every architecture's branch is compiled, so a branch
+you cannot run locally is at least built: `tests/kernels/test_aot.py` fails on
+a dispatching header that is in no portable module, and the `aot` workflow
+compiles the portable modules for five architectures on every change.
+
+| | Pinned | Portable |
+|---|---|---|
+| Generator | `gen_jit_spec(name, sources)` | `gen_portable_jit_spec(name, sources)` via `oasr.jit.portable` |
+| `OASR_TARGET_SM` | defined | undefined |
+| Targets | the device's | `OASR_CUDA_ARCH_LIST="8.0 9.0a 12.0a"` |
+| Exports | whatever the binding names | fixed names, one tile per architecture |
+
+**A launcher that picks a GEMM or Conv2D tile per architecture names the shared
+default, never a tile.** `include/oasr/gemm/default_configs.inc` is one table
+that C++ and Python both read (`docs/kernels.md` § One default configuration
+per architecture):
+
+```cpp
+#include <oasr/gemm/default_config.h>
+
+if constexpr (SM_VERSION == 80) {
+    using Config = DefaultGemmConfig<80>::type;     // not CutlassGemmConfig<64, 128, ...>
+    return CutlassGemmKernel<Config, ...>::run(...);
+}
+```
+
+Python's `GEMM_DEFAULT` is the same line, so the fixed-symbol launcher and the
+generated default variant are one kernel. Changing a line means re-running
+`scripts/gemm_default_config.py` on that architecture's measurements; a test
+fails on a line the architecture's generator does not emit.
+
+**A portable module can stand in for its pinned one.** Where the pinned module
+cannot be had -- nothing precompiled for this device and `OASR_DISABLE_JIT`
+set -- `oasr.jit.fallback.load_module` loads the portable build instead and
+records it. Opt a family in by loading its module through that function and
+listing it in `fallback.STAND_INS`:
+
+```python
+@functools.cache
+def _get_scale_module():
+    from oasr.jit import fallback
+    from oasr.jit.scale import gen_scale_module
+
+    return fallback.load_module("scale", gen_scale_module())
+```
+
+Only do so if the portable build computes the same function. If the pinned
+module exports per-configuration names and the portable one a fixed name, pass
+`adapt=lambda m: fallback.PortableVariants(m, {"scale_": "scale"})`. Nothing
+else may be stepped past: the rule engages on `JitDisabledError` alone, so a
+module that fails to compile or to launch stays a failure.
 
 ## Step 5: Create Python API in `oasr/functionals`
 
@@ -732,30 +760,89 @@ def test_hopper_kernel():
 
 ## Step 7: Register in AOT
 
-Register your kernel in `oasr/aot.py` so users with `oasr-jit-cache` can skip JIT compilation.
-
-Edit `oasr/aot.py`:
+Add the generator to `gen_all_modules()` in `oasr/aot.py`. That one list is what
+an ahead-of-time build compiles (`python -m oasr.aot --out-dir DIR`), what
+`oasr jit status` reports on and what `oasr tune prebuild --all` warms, so a
+kernel that is missing from it is compiled on first use even in an image that
+was meant to need no compiler -- and fails outright under `OASR_DISABLE_JIT=1`.
 
 ```python
 def gen_all_modules() -> List:
-    from oasr.jit.activation import gen_activation_module
-    from oasr.jit.norm import gen_norm_module
-    from oasr.jit.conv import gen_conv_module, gen_conv2d_module, gen_cudnn_conv2d_module
-    from oasr.jit.gemm import gen_gemm_module, gen_bmm_module, gen_group_gemm_module
+    ...
     from oasr.jit.scale import gen_scale_module  # NEW
 
-    return [
+    modules = [
         gen_activation_module(),
         gen_norm_module(),
-        gen_conv_module(),
-        gen_conv2d_module(),
-        gen_cudnn_conv2d_module(),
-        gen_gemm_module(),
-        gen_bmm_module(),
-        gen_group_gemm_module(),
+        ...
         gen_scale_module(),  # NEW
     ]
+    # A family with one module per cell, or none on some architectures,
+    # returns a list and extends:
+    modules += gen_fmha_modules()
+    return modules
 ```
+
+Nothing else is needed for AOT: the build runs the same `JitSpec` the JIT does,
+and a precompiled module is recognised by its sources and flags
+(`JitSpec.source_key`), so there is no second set of sources to keep in step.
+Check it:
+
+```bash
+python -m oasr.aot --list | grep scale        # it is in the set
+python -m oasr.aot --out-dir /tmp/aot --module scale
+OASR_AOT_DIR=/tmp/aot oasr jit status | grep scale     # "precompiled"
+```
+
+### A kernel written in the CuTe DSL
+
+A CuTe-DSL kernel (`oasr/kernels/cute/`) is not a `JitSpec` -- the DSL compiles
+it, not `nvcc` -- but it follows the same lifecycle through
+`oasr.jit.cute_dsl.CuteDslJitSpec`: a provider, the JIT cache, a compile whose
+result is exported and kept. The compile site never calls `cute.compile` for
+its result. It describes the kernel and hands over the function that compiles
+it (`oasr/jit/recurrent_cute.py` is the shortest example):
+
+```python
+def _scale_spec(arch, dtype_str, tile):
+    from . import cute_dsl
+
+    return cute_dsl.CuteDslJitSpec(
+        "scale",                                    # family: the cache directory cute_scale/
+        f"scale_{dtype_str}_{'x'.join(map(str, tile))}",   # a label for people
+        {"arch": list(arch), "dtype": dtype_str, "tile": list(tile)},   # the WHOLE specialization
+        functools.partial(_compile_scale, arch, dtype_str, tile),
+        sources=(__file__,),                        # this module is part of what is compiled
+    )
+
+@functools.cache
+def _compiled_scale(arch, dtype_str, tile):
+    return _scale_spec(arch, dtype_str, tile).build_and_load()
+
+def _compile_scale(arch, dtype_str, tile, **compile_options):
+    ...                                             # the kernel object, its descriptors
+    return cute.compile(inst, *args, stream, **compile_options)
+
+cute_dsl.register_family("scale", lambda p: _scale_spec(tuple(p["arch"]), p["dtype"], tuple(p["tile"])))
+```
+
+Three rules, each a way to load a stale or a wrong kernel if broken:
+
+- **`params` is everything the compiled kernel depends on that is not in its
+  sources.** It names the object on disk. A value the compile reads from an
+  environment variable or from a module outside `oasr/kernels/cute` and the
+  compile site is not in the key.
+- **Compile with the `compile_options` you are given.** They carry TVM-FFI and
+  the target; the engine-less compile used for the export produces the same
+  object.
+- **Register the family**, so a recorded kernel can be rebuilt from its
+  identity: that is how `python -m oasr.aot` packages the specializations a
+  warm cache holds, and how `oasr jit status` reports them.
+
+A family with a finite, model-independent set (the recurrent step's tile table)
+also returns it from a function `oasr.aot.gen_cute_dsl_specs` calls. Test the
+key the way `tests/kernels/test_cute_dsl_cache.py` does, and run the kernel in
+two processes: the second must compile nothing and give the same bits.
 
 ## Step 8: Export API
 
@@ -877,9 +964,11 @@ When adding a new kernel, look at these existing families as references:
 | **Norm** | `include/oasr/norm.cuh` | `csrc/norm.cu` | `csrc/norm_jit_binding.cu` | `jit/norm.py` | `functionals/norm.py` |
 | **Conv1D** | `include/oasr/conv/conv1d.cuh` | `csrc/conv.cu` | `csrc/conv_jit_binding.cu` | `jit/conv.py` | `functionals/conv.py` |
 | **Conv2D** | `include/oasr/conv/conv2d.cuh` | `csrc/conv2d.cu` | `csrc/conv2d_jit_binding.cu` | `jit/conv.py` | `functionals/conv.py` |
-| **GEMM** | `include/oasr/gemm/gemm.cuh` | `csrc/gemm.cu` | `csrc/gemm_jit_binding.cu` | `jit/gemm.py` | `functionals/gemm.py` |
+| **GEMM** (tuned tiles) | `include/oasr/gemm/gemm_cutlass_template.h` | `csrc/templates/gemm_cutlass_template.cu.jinja`, rendered once per config (launcher and binding in one file) | -- | `jit/gemm.py` | `functionals/gemm.py` |
+| **GEMM** (dispatching entry, portable) | `include/oasr/gemm/gemm.cuh` | `csrc/gemm.cu` | `csrc/gemm_jit_binding.cu` | `jit/portable.py` | `oasr.jit.portable.load("gemm")` |
 | **BMM** | `include/oasr/gemm/bmm.cuh` | `csrc/bmm.cu` | `csrc/bmm_jit_binding.cu` | `jit/gemm.py` | `functionals/gemm.py` |
-| **Group GEMM** | `include/oasr/gemm/group_gemm.cuh` | `csrc/group_gemm.cu` | `csrc/group_gemm_jit_binding.cu` | `jit/gemm.py` | `functionals/gemm.py` |
+| **Group GEMM** (tuned tiles) | `include/oasr/gemm/gemm_cutlass_template.h` | `csrc/templates/group_gemm_cutlass_template.cu.jinja`, rendered once per config | -- | `jit/gemm.py` | `functionals/gemm.py` |
+| **Group GEMM** (dispatching entry, portable) | `include/oasr/gemm/group_gemm.cuh` | `csrc/group_gemm.cu` | `csrc/group_gemm_jit_binding.cu` | `jit/portable.py` | `oasr.jit.portable.load("group_gemm")` |
 
 ## Summary of Files Created/Modified
 

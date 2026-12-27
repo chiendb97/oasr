@@ -905,6 +905,8 @@ fn turn_detection(value: &Value, param: &str) -> Result<Option<TurnDetection>, S
 struct SessionMetrics {
     started: Instant,
     first_audio_at: Option<Instant>,
+    /// When the session last sent audio: what its next final is timed from.
+    last_audio_at: Option<Instant>,
     partial_recorded: bool,
     /// Accumulated so the per-request duration can be recorded at the end.
     /// A live stream has no total until it closes, while the RTFx denominator
@@ -918,6 +920,7 @@ impl SessionMetrics {
         Self {
             started: Instant::now(),
             first_audio_at: None,
+            last_audio_at: None,
             partial_recorded: false,
             audio_seconds: 0.0,
         }
@@ -925,7 +928,9 @@ impl SessionMetrics {
 
     /// Note `bytes` of engine-rate f32 PCM arriving from the client.
     fn audio(&mut self, bytes: usize, sample_rate: u32) {
-        self.first_audio_at.get_or_insert_with(Instant::now);
+        let now = Instant::now();
+        self.first_audio_at.get_or_insert(now);
+        self.last_audio_at = Some(now);
         let seconds = om::f32_pcm_seconds(bytes, sample_rate);
         self.audio_seconds += seconds;
         realtime_streaming().audio_ingested(seconds);
@@ -939,6 +944,14 @@ impl SessionMetrics {
         if let Some(t0) = self.first_audio_at {
             self.partial_recorded = true;
             realtime_streaming().first_partial(t0.elapsed());
+        }
+    }
+
+    /// Record a final transcript: how long after the audio it is of.  Taken,
+    /// so a turn that ends without new audio is not timed from an older one.
+    fn final_transcript(&mut self) {
+        if let Some(last) = self.last_audio_at.take() {
+            realtime_streaming().final_transcript(last.elapsed());
         }
     }
 
@@ -992,6 +1005,9 @@ async fn run_session(
     idle: Option<Duration>,
     dialect: Dialect,
 ) -> Result<(), SessionEnd> {
+    // Counted as open (`oasr_sessions_active`) for the life of the socket, not
+    // of a turn: a session holds its place while its caller says nothing.
+    let _open = realtime_streaming().session();
     let mut config = SessionConfig::initial(&s, dialect);
     // On connect, before the client has said anything: OpenAI's clients wait
     // for it, and it says what audio the session will take if they send none
@@ -1452,6 +1468,7 @@ async fn chunked_turn(
                             let _ = send_json(socket, error_event(&message, "server_error")).await;
                             break Err(message);
                         }
+                        metrics.final_transcript();
                         // A turn the endpointer closed is committed here: the
                         // buffer became an item without the client asking.  One
                         // the client committed was acknowledged when it did.
@@ -1713,6 +1730,7 @@ async fn buffered_turn(
                         let _ = send_json(socket, error_event(&message, "server_error")).await;
                         break Err(message);
                     }
+                    metrics.final_transcript();
                     send_json(
                         socket,
                         completed_event(&text, finish_reason.as_deref(), &turn.item_id),

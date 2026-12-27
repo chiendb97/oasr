@@ -22,9 +22,21 @@ logger = logging.getLogger("oasr.functionals.gemm")
 
 @functools.cache
 def _get_gemm_module():
+    """The GEMM variants: the pinned module, else the portable one under their names.
+
+    The portable module has one launcher per operation, with a variant's
+    signature, running the architecture's default configuration; it stands in
+    only where the pinned module cannot be had (:mod:`oasr.jit.fallback`).
+    """
+    from oasr.jit import fallback
     from oasr.jit.gemm import gen_gemm_module
 
-    return gen_gemm_module().build_and_load()
+    return fallback.load_module(
+        "gemm",
+        gen_gemm_module(),
+        # Their last argument is a split-K count: the default kernel does not split.
+        adapt=lambda module: fallback.PortableVariants(module, {"gemm_": "gemm"}, one_slice=True),
+    )
 
 
 @functools.cache
@@ -36,9 +48,14 @@ def _get_bmm_module():
 
 @functools.cache
 def _get_group_gemm_module():
+    from oasr.jit import fallback
     from oasr.jit.gemm import gen_group_gemm_module
 
-    return gen_group_gemm_module().build_and_load()
+    return fallback.load_module(
+        "group_gemm",
+        gen_group_gemm_module(),
+        adapt=lambda module: fallback.PortableVariants(module, {"group_gemm_": "group_gemm"}),
+    )
 
 
 def _mark_tune_loaded() -> None:
@@ -100,9 +117,12 @@ def _get_group_gemm_tune_module():
 
 @functools.cache
 def _get_gemm_log_softmax_module():
+    from oasr.jit import fallback
     from oasr.jit.gemm import gen_gemm_log_softmax_module
 
-    return gen_gemm_log_softmax_module().build_and_load()
+    # The same launcher either way: the portable build is this source without
+    # an architecture pinned.
+    return fallback.load_module("gemm_log_softmax", gen_gemm_log_softmax_module())
 
 
 def _default_gemm_fn():
@@ -482,6 +502,32 @@ def _dispatch_gemm_activation_pinned(out, A, B, C, activation_type, N, K, M) -> 
 #: nothing for it to win that the selector does not already pick from.
 
 
+def _check_runner_operands(
+    out: torch.Tensor, A: torch.Tensor, C: Optional[torch.Tensor], M: int, N: int
+) -> None:
+    """What the launchers check (``CheckGemmOperands``), for the torch lane.
+
+    A shape is routed to a kernel or to cuBLAS by a table the caller does not
+    see, so both must refuse the same operands with the same exception.  Torch
+    would take two of them: an ``[M, N]`` bias, which ``addmm`` adds whole where
+    a kernel reads one row of N, and an ``out`` of another dtype, which it
+    converts into.  Only this lane pays for the check; it is the rare one, at
+    shapes where the product dwarfs it.
+    """
+    if out.dtype != A.dtype or out.device != A.device:
+        raise TypeError("out must have the input's dtype and device")
+    if out.shape[-1] != N or out.numel() != M * N:
+        raise ValueError(
+            f"out must hold {M} rows of {N} (A's leading dimensions, then N); "
+            f"got shape {tuple(out.shape)}"
+        )
+    if C is not None and C.numel() != N:
+        raise ValueError(
+            f"bias must hold {N} elements, one per output channel (it is added to every "
+            f"row); got shape {tuple(C.shape)}"
+        )
+
+
 def _dispatch_gemm(out, A, B, C, N, K, M) -> None:
     """Shape-aware non-tuning dispatch for ``gemm``.
 
@@ -510,6 +556,7 @@ def _dispatch_gemm(out, A, B, C, N, K, M) -> None:
         except VariantUnsupportedError as exc:
             _downgrade(("gemm", False, M, N, K, A.dtype), (plan[0], _PLAN_DEFAULT, None, 1), exc)
     elif kind == _PLAN_RUNNER:
+        _check_runner_operands(out, A, C, M, N)
         fn(out.view(M, N), A.view(M, K), B, C, 1)
         return
     _default_gemm_fn()(out, A, B, C, 1)
@@ -527,6 +574,7 @@ def _dispatch_gemm_activation(out, A, B, C, activation_type, N, K, M) -> None:
             key = ("gemm_activation", True, M, N, K, A.dtype)
             _downgrade(key, (plan[0], _PLAN_DEFAULT, None, 1), exc)
     elif kind == _PLAN_RUNNER:
+        _check_runner_operands(out, A, C, M, N)
         fn(out.view(M, N), A.view(M, K), B, C, activation_type, 1)
         return
     _default_gemm_activation_fn()(out, A, B, C, activation_type, 1)
@@ -631,12 +679,13 @@ def _dispatch_gemm_log_softmax(out, A, B, C, N, K, M) -> None:
     An unaligned ``N``/``K`` used to be quietly rerouted to cuBLAS here, which
     made this the one GEMM entry point with a different contract from the rest
     of the family — ``gemm`` failed on the same input.  The launchers now all
-    raise the same actionable error (``CHECK_GEMM_ALIGNMENT``), and the fix is
+    raise the same actionable error (``CheckGemmOperands``), and the fix is
     to pad the projection at the model layer, which every in-tree caller does.
     """
     plan = _plan("gemm_log_softmax", False, M, N, K, A.dtype)
     _, kind, fn, split_k = plan
     if kind == _PLAN_RUNNER:
+        _check_runner_operands(out, A, C, M, N)
         fn(out.view(M, N), A.view(M, K), B, C, 1)
         return
     if kind == _PLAN_CUTLASS:
@@ -662,13 +711,15 @@ def gemm(
     *,
     batch_invariant: bool = False,
 ) -> torch.Tensor:
-    """General matrix multiplication: D = A @ B + C.
+    """A linear projection: ``D = A @ B.T + C``.
 
     Args:
         A: Input tensor [M, K] or [batch, M', K].
         B: Input tensor [N, K].
-        C: Optional bias tensor [M, N].
-        out: Optional pre-allocated output tensor.
+        C: Optional bias row [N], added to every output row.
+        out: Optional pre-allocated output tensor: A's leading dimensions,
+            then N.  A wrong shape, dtype or device is refused (``ValueError``
+            / ``TypeError``), never written past.
         batch_invariant: Pin the result: every output row is bitwise
             independent of M (how many rows share the launch), at any M
             including below the layer's row floor.  Runs only CUTLASS 2.x
@@ -856,7 +907,7 @@ def gemm_activation(
     Args:
         A: Input tensor [M, K] or [batch, M', K].
         B: Input tensor [N, K].
-        C: Optional bias tensor.
+        C: Optional bias row [N], added to every output row.
         activation_type: Activation type (0=RELU, 1=tanh-GELU, 2=SWISH,
             4=exact-erf GELU).
         out: Optional pre-allocated output tensor.

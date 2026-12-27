@@ -9,6 +9,7 @@
 #include <oasr/common/epilogue_functors.h>
 #include <oasr/common/types.h>
 #include <oasr/conv/conv2d_cutlass_template.h>
+#include <oasr/conv/default_config.h>
 #include <oasr/conv/grouped_conv2d.cuh>
 #include <oasr/gemm/cutlass_gemm_configs.h>
 // SM120 falls back to the CUTLASS 2.x Conv2D path (Sm80 tensor ops are
@@ -34,7 +35,7 @@ static gemm::GemmStatus dispatchConv2dWithSmVersion(
     ElementCD* output_ptr, int N, int H, int W, int IC, int K, int R, int S, int pad_h, int pad_w,
     int stride_h, int stride_w, int dilation_h, int dilation_w, cudaStream_t stream) {
     if constexpr (SM_VERSION == 75) {
-        using Config = conv::CutlassConv2dConfig<16, 128, 64, 16, 32, 64, 3, 75>;
+        using Config = conv::DefaultConv2dConfig<75>::type;
         return conv::CutlassConv2dFpropKernel<Config, ElementA, ElementB, ElementCD,
                                               activation_type>::run(input_ptr, filter_ptr, bias_ptr,
                                                                     output_ptr, N, H, W, IC, K, R,
@@ -42,7 +43,7 @@ static gemm::GemmStatus dispatchConv2dWithSmVersion(
                                                                     stride_w, dilation_h,
                                                                     dilation_w, 1.0f, stream);
     } else if constexpr (SM_VERSION == 80) {
-        using Config = conv::CutlassConv2dConfig<16, 128, 64, 16, 32, 64, 3, 80>;
+        using Config = conv::DefaultConv2dConfig<80>::type;
         return conv::CutlassConv2dFpropKernel<Config, ElementA, ElementB, ElementCD,
                                               activation_type>::run(input_ptr, filter_ptr, bias_ptr,
                                                                     output_ptr, N, H, W, IC, K, R,
@@ -50,7 +51,7 @@ static gemm::GemmStatus dispatchConv2dWithSmVersion(
                                                                     stride_w, dilation_h,
                                                                     dilation_w, 1.0f, stream);
     } else if constexpr (SM_VERSION == 86) {
-        using Config = conv::CutlassConv2dConfig<16, 128, 64, 16, 32, 64, 3, 86>;
+        using Config = conv::DefaultConv2dConfig<86>::type;
         return conv::CutlassConv2dFpropKernel<Config, ElementA, ElementB, ElementCD,
                                               activation_type>::run(input_ptr, filter_ptr, bias_ptr,
                                                                     output_ptr, N, H, W, IC, K, R,
@@ -58,7 +59,7 @@ static gemm::GemmStatus dispatchConv2dWithSmVersion(
                                                                     stride_w, dilation_h,
                                                                     dilation_w, 1.0f, stream);
     } else if constexpr (SM_VERSION == 89) {
-        using Config = conv::CutlassConv2dConfig<16, 128, 64, 16, 32, 64, 3, 89>;
+        using Config = conv::DefaultConv2dConfig<89>::type;
         return conv::CutlassConv2dFpropKernel<Config, ElementA, ElementB, ElementCD,
                                               activation_type>::run(input_ptr, filter_ptr, bias_ptr,
                                                                     output_ptr, N, H, W, IC, K, R,
@@ -67,7 +68,7 @@ static gemm::GemmStatus dispatchConv2dWithSmVersion(
                                                                     dilation_w, 1.0f, stream);
 #if !defined(OASR_TARGET_SM) || OASR_TARGET_SM == 90 || OASR_TARGET_SM == 100
     } else if constexpr (SM_VERSION == 90) {
-        using Config = conv::CutlassConv2dConfigSm90<128, 128, 128, 1, 1, 3, 90>;
+        using Config = conv::DefaultConv2dConfig<90>::type;
         return conv::CutlassConv2dFpropKernelSm90<Config, ElementA, ElementB, ElementCD,
                                                   activation_type>::run(input_ptr, filter_ptr,
                                                                         bias_ptr, output_ptr, N, H,
@@ -76,7 +77,7 @@ static gemm::GemmStatus dispatchConv2dWithSmVersion(
                                                                         dilation_h, dilation_w,
                                                                         1.0f, stream);
     } else if constexpr (SM_VERSION == 100) {
-        using Config = conv::CutlassConv2dConfigSm90<128, 128, 64, 1, 1, 3, 100>;
+        using Config = conv::DefaultConv2dConfig<100>::type;
         return conv::CutlassConv2dFpropKernelSm90<Config, ElementA, ElementB, ElementCD,
                                                   activation_type>::run(input_ptr, filter_ptr,
                                                                         bias_ptr, output_ptr, N, H,
@@ -88,7 +89,7 @@ static gemm::GemmStatus dispatchConv2dWithSmVersion(
     } else if constexpr (SM_VERSION == 120) {
         // SM120 TMA warp-specialised builder supports only F8/F6/F4 MMA; fall
         // back to the CUTLASS 2.x path (Sm80 tensor op is forward-compatible).
-        using Config = conv::CutlassConv2dConfig<16, 128, 64, 16, 32, 64, 3, 120>;
+        using Config = conv::DefaultConv2dConfig<120>::type;
         return conv::CutlassConv2dFpropKernel<Config, ElementA, ElementB, ElementCD,
                                               activation_type>::run(input_ptr, filter_ptr, bias_ptr,
                                                                     output_ptr, N, H, W, IC, K, R,

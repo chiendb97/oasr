@@ -1,0 +1,20 @@
+# An offline server behind a key, scraped and scaled on its queue.
+model: whisper-large-v3-turbo
+replicas: 2
+config:
+  service-mode: offline
+  max-batch-size: 48
+  request-timeout-secs: 120
+  log-transcripts: false
+  decode-option: beam_size=4
+apiKey:
+  existingSecret: oasr-key
+metrics:
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: prometheus
+autoscaling:
+  enabled: true
+  metric: queue
+  threshold: 16

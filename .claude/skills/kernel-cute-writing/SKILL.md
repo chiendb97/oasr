@@ -224,6 +224,17 @@ For wrapping CuTe DSL kernels as PyTorch/JAX custom operators.
    ```
 4. **For deployment**: Use AOT compilation → export to `.o` → load at runtime
 
+**In this repository** a kernel is not handed to its caller straight from
+`cute.compile`. Its compile site goes through
+`oasr.jit.cute_dsl.CuteDslJitSpec`, which exports the compiled kernel as an
+object, keeps it in the JIT cache under a key of its sources, parameters,
+target and compiler, and reloads it in later processes (and from an
+ahead-of-time provider). Put the kernel under `oasr/kernels/cute/`, compile
+with `--enable-tvm-ffi` through the `compile_options` the spec passes, and give
+the spec the kernel's whole specialization as `params`. The `add-cuda-kernel`
+skill, § "A kernel written in the CuTe DSL", has the pattern;
+`docs/kernels.md` § CuteDSL kernels has the rules.
+
 ### Workflow 4: Debugging & Profiling
 
 1. **Set environment**: `CUTE_DSL_PRINT_IR=1`, `CUTE_DSL_KEEP_PTX=1`

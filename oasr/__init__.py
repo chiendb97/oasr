@@ -196,16 +196,32 @@ from .cache import (
 # =============================================================================
 from .decode import Decoder, DecoderConfig, DecoderResult
 
+#: The names resolved on first use: ``name -> (module, attribute)``.  The
+#: engine and the model loader are what a user of this package imports it for
+#: (``oasr.ASREngine``, ``oasr.EngineConfig``); they are lazy so ``import oasr``
+#: does not pull in every architecture package, which self-register on first
+#: use, nor the engine, which imports this package.
+_LAZY = {
+    "from_pretrained": ("oasr.models", "from_pretrained"),
+    "ASREngine": ("oasr.engine", "ASREngine"),
+    "EngineConfig": ("oasr.engine", "EngineConfig"),
+    "DecodingOptions": ("oasr.engine", "DecodingOptions"),
+    "RequestOutput": ("oasr.engine", "RequestOutput"),
+    "EngineDeadError": ("oasr.engine", "EngineDeadError"),
+}
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY))
+
 
 def __getattr__(name: str):
-    """Lazily expose C extension symbols (kernels, enums, synchronize, ...)."""
-    # Model loader — lazy so ``import oasr`` doesn't eagerly pull in every
-    # architecture package (they self-register on first use).
-    if name == "from_pretrained":
-        from oasr.models import from_pretrained as _fp
-
-        globals()["from_pretrained"] = _fp
-        return _fp
+    """Resolve the lazy names, then C extension symbols (kernels, enums, ...)."""
+    if name in _LAZY:
+        module_name, attribute = _LAZY[name]
+        value = getattr(_importlib.import_module(module_name), attribute)
+        globals()[name] = value
+        return value
 
     _C = globals().get("_C")
     if _C is None:
@@ -226,6 +242,12 @@ def __getattr__(name: str):
 
 __all__ = [
     "__version__",
+    # The engine and what goes in and out of it: the stable tier (oasr/_api.py)
+    "ASREngine",
+    "EngineConfig",
+    "DecodingOptions",
+    "RequestOutput",
+    "EngineDeadError",
     # Model loading
     "from_pretrained",
     # Activation constants

@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "oasr.fullname" . }}
+  labels:
+    {{- include "oasr.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "oasr.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.http }}
+      targetPort: http
+    - name: grpc
+      port: {{ .Values.service.grpc }}
+      targetPort: grpc
+---
+# The StatefulSet's governing Service: a name per replica, no load balancing.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "oasr.fullname" . }}-headless
+  labels:
+    {{- include "oasr.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "oasr.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

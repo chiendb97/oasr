@@ -133,6 +133,7 @@ set -a; source .env; set +a          # cp .env.example .env first, and edit the 
 | Format Python | `black oasr/ tests/ benchmarks/ scripts/ ci/` then `isort` the same paths |
 | Lint Python | `ruff check oasr/ tests/ benchmarks/ scripts/ ci/` |
 | Type check (ratchet) | `python scripts/mypy_ratchet.py` |
+| Stable Python API agrees with its record | `python scripts/public_api.py` (`--update` records a change that is meant; a removal needs a `Deprecation` in `oasr/_api.py`) — see [`docs/api_stability.md`](docs/api_stability.md) |
 | Release metadata agrees (version, CUDA archs, Python classifiers) | `python scripts/check_release_metadata.py` |
 | Third-party licenses | `cd rust && cargo deny check licenses` · `python scripts/third_party_licenses.py` regenerates `THIRD_PARTY_LICENSES.md` |
 | Release wheels (manylinux, as CI builds them) | `python -m build --sdist` then `ci/wheels/build.sh` in the manylinux image · `python ci/wheels/check_wheel.py dist/*.whl` — see [`docs/releasing.md`](docs/releasing.md) |
@@ -148,6 +149,10 @@ set -a; source .env; set +a          # cp .env.example .env first, and edit the 
 | An fp8 KV cache for an AR decoder | `oasr-server --ckpt-dir <dir> --quantization-option kv_cache=fp8_e4m3` · `EngineConfig(quantization={"kv_cache": "fp8_e4m3"})` |
 | Transcribe (server / in-process) | `oasr transcribe audio.mp3` · `oasr transcribe audio.mp3 --ckpt-dir <dir>` |
 | Word timestamps | `oasr transcribe audio.mp3 --response-format verbose_json --timestamp-granularity word` |
+| Compile kernels ahead of time (the `nvcc` modules need no GPU) | `python -m oasr.aot --out-dir <dir> --arch "9.0a 12.0a"` (`--portable` adds the multi-architecture modules, `--list` prints the set; the CuTe-DSL kernels are added on a GPU of the architecture being built for, `--no-cute-dsl` leaves them out) · run on it with `OASR_AOT_DIR=<dir>`, and `OASR_DISABLE_JIT=1` to forbid compiling |
+| Rank an architecture's candidate default GEMM configs from tuner measurements | `python scripts/gemm_default_config.py rank <measurements.jsonl>` (`measure` re-measures named candidates on every cell on this GPU) -- the line it argues for goes in `include/oasr/gemm/default_configs.inc` |
+| Where each kernel module would be loaded from | `oasr jit status` (`--require-prebuilt` exits 1 if anything would compile) |
+| Helm chart (`charts/oasr`) lints, renders and matches the Kubernetes schemas | `ci/check_chart.sh` (needs `helm` and `kubeconform`) |
 | Docs site (a new `docs/` page must be added to the `mkdocs.yml` nav) | `pip install -r requirements-docs.txt && mkdocs build --strict` · `mkdocs serve` to preview |
 | Any benchmark | `python benchmarks/run.py --list` (kernels, decoders, engine, service, accuracy) |
 | Engine / service / accuracy benchmark | `python benchmarks/run.py --family {engine,service,accuracy}` — flags default from `.env` |
@@ -183,6 +188,21 @@ site-packages.
 CUDA kernels are **not** built here: they JIT-compile on first *call* via TVM-FFI
 and cache in `~/.cache/oasr/jit/`. That is why `import oasr` works on a machine
 with no compiled extension, and why `test-cpu.yml` builds nothing.
+
+They can be built beforehand instead. `python -m oasr.aot` runs the same
+`JitSpec`s into *provider* directories, one per architecture, that the JIT
+loads before it compiles anything (`OASR_AOT_DIR`, the package's `_data/aot`,
+or a package in the `oasr.jit_cache` entry-point group). A precompiled module
+is used only when its sources, flags and architecture are the ones this process
+would build, and `OASR_DISABLE_JIT=1` turns a miss into an error instead of a
+compile -- or, where another backend computes the same function, into a step
+down to it that is logged and counted (`oasr/jit/fallback.py`). See
+[`docs/kernels.md`](docs/kernels.md) § Ahead-of-time compilation.
+
+The CuTe-DSL kernels (`oasr/kernels/cute`) follow the same lifecycle: each is
+exported as an object into the JIT cache the first time it is compiled, loaded
+from there by later processes, and carried by a provider
+(`oasr/jit/cute_dsl.py`).
 
 The JIT reads `csrc/`, `include/` and CUTLASS's include roots **at run time**.
 An editable install reads them from the checkout; a wheel or `pip install .`
@@ -276,6 +296,11 @@ Each is a registry. Adding a variant means subclass + register — no engine edi
 | Speech detector | `oasr.vad.SpeechDetector` / `VadSpec` | `VadConfig.backend`; `None` = the decode family's own |
 | Quantization scheme | `oasr.quantization.QuantMethod` (+ `ScaledMMLane`, `QuantAlgorithm`) | the checkpoint's `QuantizationSpec` (native v2), else `EngineConfig.quantization`; per layer by module path |
 
+A package outside the repository registers on an axis through its entry-point
+group: `oasr/_plugins.py` lists them, and
+[`docs/architecture.md`](docs/architecture.md) § From a package of your own
+has the recipe.
+
 Orthogonal to all nine is the **layer waist**: `oasr.layers` is what every
 architecture is built from, so a kernel improvement, CUDA-graph capture or a
 quantized path applies to all of them (`Linear`, `LinearActivation` and
@@ -315,7 +340,13 @@ extension cookbook for each axis.
 | `oasr/quantization/` | The ninth axis: `spec` (formats, `QuantizationSpec`), `layout` (what a model declares), `methods/` + `kernels/lanes.py` (runtime), `calibration/` + `algorithms/` (offline), `export.py` / `cli.py` (`oasr quantize`) |
 | `oasr/functionals/{quant,scaled_mm}.py`, `include/oasr/{quant,scaled_mm}/`, `oasr/jit/scaled_mm.py` | Per-token / static 8-bit quantize (int8, fp8 e4m3) and the 8-bit GEMM with its EVT dequant epilogue: CUTLASS 2.x `mma.sync` (int8 Sm80, e4m3 Sm89) everywhere, plus small-M int8 GEMV variants (`scaled_gemv.cuh`, the same bits), and the native CUTLASS 3.x lanes on sm90 (wgmma, ping-pong / cooperative) and sm100 (tcgen05) -- a *lane* is a kernel generation with its own config space, JIT module and tuning entries |
 | `oasr/functionals/scaled_conv.py`, `include/oasr/scaled_conv/`, `oasr/jit/scaled_conv.py` | The int8 implicit-GEMM convolution of a quantized `Conv1d` / `Conv2d` (broadcast epilogue: per-channel scale vector, zero-stride bias) |
-| `oasr/jit/core.py`, `oasr/jit/env.py` | JIT specs, nvcc flags, the cache key |
+| `oasr/jit/core.py`, `oasr/jit/env.py` | JIT specs, nvcc flags, the two keys (the JIT cache's and the source key a precompiled module is matched on) and the lifecycle: `try_load` (precompiled, then cached) → `build` → `load` |
+| `oasr/aot.py`, `oasr/jit/artifacts.py` | `gen_all_modules()` -- every module a server loads, and the one list a new kernel is registered in -- and the ahead-of-time builder; providers, their manifest and the lookup |
+| `oasr/jit/portable.py` | The portable modules: the dispatching launchers (`csrc/{gemm,group_gemm,gemm_log_softmax,conv2d,recurrent}.cu`) built without `OASR_TARGET_SM`, one binary for several architectures |
+| `oasr/compilation_context.py` | Which architectures to compile for: the device (asked of the driver, so no CUDA context at import) and the list of a portable or ahead-of-time build |
+| `oasr/jit/cute_dsl.py` | `CuteDslJitSpec`: a CuTe-DSL kernel as a module with the lifecycle of the others -- compiled once, exported as an object, kept in the JIT cache under a key of its sources, parameters, target and compiler, found in a provider |
+| `oasr/jit/fallback.py` | Which backend serves a kernel family when its first choice cannot be had (`JitDisabledError` only), the pinned-to-portable table (`STAND_INS`) and the record of every step |
+| `include/oasr/gemm/default_configs.inc`, `oasr/jit/default_configs.py`, `scripts/gemm_default_config.py` | The one table of default GEMM / Conv2D configurations per architecture, its Python reader (`GEMM_DEFAULT`, `CONV2D_DEFAULT`; C++ reads it through `DefaultGemmConfig<SM>`), and the ranking a line is chosen by |
 | `oasr/functionals/gemm.py`, `oasr/functionals/attention.py` | The two families with shape-aware routing |
 | `include/oasr/common/{cute_sm80,tile_rules}.h`, `oasr/jit/arch_facts.py` | The Ampere-class CuTe toolkit and tile rules the three C++ CuTe families (attention, gated MLP, recurrent step) share, and their Python mirror |
 | `include/oasr/attention/`, `oasr/jit/fmha.py` | The C++ CUTLASS/CuTe fused attention and its lane -- with a warp-specialized wgmma/TMA kernel on sm_90 (`fmha_*_sm90.h`, tile chosen per call by `sm90_tile_for`, or by the sm_90 `fmha` tuning file) and a CUDA-core single-query decode kernel (`fmha_decode.h`, cluster-merged splits, sm_90+) serving `T_q == 1` where measured -- on sm_90 only what TMA cannot address, the Hopper kernel running the rest as a prefill of the step's query heads packed per KV head; `oasr/jit/attention.py` is the arbiter between it, the CuTeDSL one and SDPA |
@@ -323,11 +354,11 @@ extension cookbook for each axis.
 | `oasr/functionals/attention_external.py` | cuDNN, FlashAttention-3 and FlashInfer as opt-in `fmha` lanes: each serves only the calls it computes exactly (top-left causal, per-row `[start, len)`), never a dependency; named per call or by an `--allow-external` tuning file |
 | `include/oasr/mlp/`, `oasr/jit/gated_mlp.py` | The C++ CUTLASS/CuTe fused gated MLP and its lane; `oasr/jit/mlp.py` is the arbiter between it and the CuTeDSL one |
 | `include/oasr/recurrent/recurrent_step_*.h`, `oasr/jit/recurrent_step.py` | The C++ CUTLASS/CuTe fused recurrent step and its lane; `oasr/jit/recurrent_cute.py` is the arbiter between it and the CuTeDSL one |
-| `csrc/tvm_ffi_utils.h` | DLPack dispatch + the validation macros every launcher uses |
+| `csrc/tvm_ffi_utils.h` | DLPack dispatch + the validation macros every launcher uses, and the GEMM / convolution operand checks (`CheckGemmOperands`, ...) |
 | `csrc/alignment/` | The post-decode alignment pass and the beam read-back, in C++ (`_C.alignment`) |
 | `rust/crates/oasr-engine-client/` | The GIL-owning dispatcher thread |
 | `rust/crates/oasr-serve/` | Mode-agnostic serving core shared by binary and extension |
-| `rust/crates/oasr-serve/src/launcher/` | `--gpus`: one replica process per GPU behind the server's ports -- supervisor, per-request router, merged `/metrics` |
+| `rust/crates/oasr-serve/src/launcher/` | `--gpus`: one replica process per GPU behind the server's ports -- supervisor, per-request router, merged `/metrics`; `--replica-set` (`sets.rs`): replicas that differ in mode, each request sent to the mode that serves its kind |
 | `rust/crates/oasr-server-http/src/{openai,realtime}.rs` | The OpenAI-compatible routes and the `/v1/realtime` WebSocket |
 | `rust/crates/oasr-asr/src/{codec,encoding}.rs` | Container decoding (symphonia, and libopus for Opus: the one C library in the Rust build, behind the `opus` feature) + the one `encoding=` parser both front-ends share |
 | `rust/crates/oasr-asr/src/{pool,budget}.rs` | `DecodePool` (unary decodes off the async workers) and `AudioBudget`, the bound on audio held across all requests |
@@ -348,6 +379,11 @@ extension cookbook for each axis.
 | Narrow waist | `oasr/layers` | Every architecture composes the same layers; each layer owns a kernel path **and** a torch path |
 | Config / template / dispatch split | `include/oasr/<family>/` | `cutlass_*_configs.h`, `*_cutlass_template.h`, `*_cutlass.h`; the CuTe families split the template into mainloop + epilogue collectives and dispatch from `*_launch_template.h` — one file layout for all three (`docs/kernels.md` § The C++ CuTe families) |
 | JIT on first call | `oasr/jit/` | Cache key covers sources, `include/`, nvcc flags and the CUTLASS version stamp |
+| One spec, two build times | `oasr/aot.py`, `oasr/jit/artifacts.py` | An ahead-of-time build runs the JIT's own specs; its output is loaded first, and only when its source key and architectures match |
+| Pinned and portable | `OASR_TARGET_SM`, `OASR_DISPATCH_SM`, `oasr/jit/portable.py` | Every module can be pinned to one architecture; the dispatching launchers also build portable, choosing the architecture at run time |
+| One lifecycle, two compilers | `KernelSpec` → `JitSpec` (nvcc), `CuteDslJitSpec` (CuTe DSL) | `try_load` (provider, then cache) → `build` → `load`, the same for a shared library and for a DSL kernel's object |
+| One table, two readers | `include/oasr/gemm/default_configs.inc` | C++ includes it, Python parses it: a default tile is spelled once, and chosen from measurements |
+| Declared fallback | `oasr/jit/fallback.py` | A backend is passed over only when it cannot be had (`JitDisabledError`); the stand-in computes the same function, and every step is logged and listed |
 | Checkpoint-derived specs | `TokenizerSpec`, `FeatureSpec`, `DecodingDefaults` | Converters emit them; the engine materializes config from them |
 | Declared capability | `CAPABILITIES` + `require_capability` | An unserviceable checkpoint fails at engine construction, naming the missing members |
 | Declared cache | `streaming_state_specs`, `fixed_attention_window`, `streaming_geometry`, `ExtractorSpec.framing` | A new streaming cache is data, not a new manager |
@@ -365,6 +401,44 @@ extension cookbook for each axis.
   the cache short-circuiting on an old `.so`. `rm -rf ~/.cache/oasr/jit`, and confirm a fresh
   hash directory before trusting a kernel benchmark. The key omits the checkout path, so
   worktrees share the cache; give an experiment on vendored headers its own `OASR_JIT_DIR`.
+- **A launcher branch only the portable build compiles.** A pinned build instantiates one
+  architecture's branch of a dispatching header (`gemm.cuh`, `group_gemm.cuh`,
+  `gemm_log_softmax.cuh`, `conv2d.cuh`), so on any one machine the others are text
+  nothing compiles. The grouped GEMM's Hopper and Blackwell branches named a config with a
+  ninth template argument for months. The portable build compiles every branch:
+  `tests/kernels/test_aot.py` runs it on the test GPU, the `aot` workflow compiles it for
+  five architectures, and a new `OASR_DISPATCH_SM` launcher must be added to
+  `oasr.jit.portable.PORTABLE_SOURCES` (a test fails on one that is not).
+- **A `torch.cuda` device query at import.** `get_device_capability` and its siblings
+  initialize CUDA, and the JIT resolves an architecture at import (a family's default
+  tile), so `import oasr` used to create a context on the first GPU of every process:
+  a client, a forking data loader. Ask `oasr.compilation_context.current_device_capability()`,
+  which asks the driver first. Pinned by
+  `test_aot.py::test_importing_the_package_creates_no_cuda_context`.
+- **A second set of sources for an ahead-of-time build.** There is one: `oasr.aot` builds
+  the `JitSpec`s the JIT builds, and a precompiled module is recognised by its source key.
+  A kernel outside `gen_all_modules()` is not precompiled, and under `OASR_DISABLE_JIT=1`
+  its first call raises `JitDisabledError`.
+- **Stepping past a backend that failed.** `oasr.jit.fallback` gives way to the next
+  backend on `JitDisabledError` and on nothing else: a compile error, a launch that faults or
+  a missing symbol behind a stand-in is a defect turned into a slowdown and a green test
+  run, which is rule 3 again. A new family's stand-in goes in `fallback.STAND_INS` (and must
+  compute the same function); a new except clause that widens what counts as "cannot be
+  had" does not. Nor is a caller that *named* a backend stepped past.
+- **A default GEMM tile spelled outside the table.** `GEMM_DEFAULT` and the dispatching
+  headers read `include/oasr/gemm/default_configs.inc`; they were two literals for months
+  (`16x128x64` in C++, `128x128x64` in Python), so "the default kernel" was two kernels and
+  neither was the measured one. A line must be a variant the architecture's generator emits
+  -- the Turing Conv2D default was not, and an untuned Conv2D there asked its module for a
+  function that was never compiled. `tests/kernels/test_default_configs.py` checks both.
+- **A CuTe-DSL kernel parameter that is not in its spec.** A compile site hands
+  `CuteDslJitSpec` the kernel's *whole* specialization as `params` -- they name the object on
+  disk -- and compiles with `cute_dsl.compile_options()`. A value the compile reads from
+  anywhere else (an environment variable, a module global that is not in
+  `oasr/kernels/cute` or the compile site's own file) is not in the key, and the next
+  process loads the kernel built for the old value. Same for calling `cute.compile`
+  directly: the kernel is then compiled at every start, and under `OASR_DISABLE_JIT=1` it is
+  compiled where compiling was forbidden.
 - **Changing `[tool.isort]` without `[tool.ruff.lint.isort]`** (or vice versa). Both sort
   imports and mirror `known_first_party` / `combine_as_imports` /
   `force_sort_within_sections`; change them together or the two tools fight and CI flaps.
@@ -769,6 +843,7 @@ Workflows in `.github/workflows/`:
 | `test-cpu.yml` | GitHub-hosted | push to `main`, every PR (Python 3.10 + 3.12, no GPU) |
 | `test-gpu.yml` | self-hosted `oasr-gpu` | manual (the nightly schedule is off while no runner is registered) — **do not add a `pull_request` trigger** |
 | `test-gpu-modal.yml` | Modal: sm_120 by default, `gpus=all` for one GPU per arch (sm_80/89/90/100/120) | manual only (`pr=<n>` tests a PR and posts a commit status; `sha=` pins the reviewed commit) |
+| `aot.yml` | GitHub-hosted (the CUDA devel image, no GPU) | PRs and pushes touching the kernel sources or the JIT: compiles each portable module for five architectures through `python -m oasr.aot` |
 | `docs.yml` | GitHub-hosted | PRs and pushes touching `docs/` or `mkdocs.yml`; deploys the site to GitHub Pages from `main` |
 | `release.yml` | GitHub-hosted (manylinux container) | a `v*` tag + manual — builds the sdist, the wheels, the container image and the source tarball, checks them, drafts the GitHub Release, publishes to TestPyPI, then PyPI, GHCR and the release on approval ([`docs/releasing.md`](docs/releasing.md)) |
 | `security.yml` | GitHub-hosted | weekly + manual, and PRs touching `rust/Cargo.lock` or `rust/deny.toml` — RustSec advisories and gitleaks over the history, the release's `audit` job on a schedule |
@@ -838,36 +913,89 @@ directory. Recipes: [`docs/benchmarks.md`](docs/benchmarks.md) and the
 
 Engine configuration is `EngineConfig` ([`docs/engine.md`](docs/engine.md) §6);
 serving flags are on `oasr-server --help` ([`docs/serving.md`](docs/serving.md)).
-Environment variables:
+Environment variables. Every `oasr-server` flag is also a variable named after
+it (`--max-batch-size` is `OASR_MAX_BATCH_SIZE`); the ones below have no flag.
+The table is generated from `oasr/_switches.py` (`python scripts/gen_docs.py`),
+which is where a new variable is declared: `tests/engine/test_switches.py`
+fails on one the code reads and the table lacks.
+
+<!-- generated:switches -->
+**What the JIT compiles, and with what**
 
 | Variable | Purpose |
 |---|---|
 | `CUDA_ARCHITECTURES` | SM targets for the build (e.g. `80` or `80;86`) |
-| `OASR_CUDA_ARCH_LIST` | Manual override for JIT arch detection |
+| `OASR_CUDA_ARCH_LIST` | The architecture(s) to compile for, instead of the visible devices'. One entry (`9.0a`) is the JIT's target: cross-compiling on a machine without that GPU. Several (`8.0 9.0a 12.0a`) are the list of a portable module and of an ahead-of-time build (`python -m oasr.aot`); the JIT ignores a list |
+| `OASR_EXTRA_CFLAGS` | Extra flags for the host compiler of a JIT build, shell-quoted. They are part of the cache key |
+| `OASR_EXTRA_CUDAFLAGS` | Extra flags for `nvcc` in a JIT build, shell-quoted. They are part of the cache key |
+| `OASR_EXTRA_LDFLAGS` | Extra flags for the link of a JIT build, shell-quoted. They are part of the cache key |
+| `OASR_NVCC` | The `nvcc` to compile kernels with, when it is not the one in the CUDA toolkit found |
+| `OASR_GEMM_COMPILE_SET` | Which GEMM configs the JIT compiles: `tuned` (default: the ones the tuning tables, the untuned default and the coverage basis name) or `all` (the whole tuning space) |
+| `OASR_GEMM_STREAMK` | `0` skips compiling the Stream-K GEMM variants |
+| `OASR_GEMM_SPLITK_PARALLEL` | `0` skips compiling the parallel split-K GEMM variants |
+| `OASR_DISABLE_JIT` | `1` forbids compiling: a kernel module that is neither precompiled (`OASR_AOT_DIR`) nor in the JIT cache raises `JitDisabledError` naming it, instead of starting a compiler. For an image whose kernels were built ahead of time (`python -m oasr.aot`) |
+| `OASR_USE_K2` | `1` builds the k2-backed WFST decoder (needs `pip install k2` + `K2_SOURCE_DIR`) |
+
+**Where things are kept**
+
+| Variable | Purpose |
+|---|---|
+| `OASR_JIT_DIR` | Where compiled kernels are cached (default `~/.cache/oasr/jit`). The container image sets it inside its `/cache` volume |
+| `OASR_AOT_DIR` | Where precompiled kernel modules are looked for before the JIT cache: one or more directories written by `python -m oasr.aot` (a provider, or a directory of them), separated like `PATH`. Read-only. A module is loaded from one only when its sources, flags and architecture are this process's |
+| `OASR_JIT_CACHE_DIR` | The older name of `OASR_JIT_DIR`, read when that is unset |
+| `OASR_TUNE_USER_DB` | The user tier of the tuning database (default `~/.cache/oasr/tune`): a path moves it, `off` disables it. The test suite disables it, so a developer's own tuning never changes what a test observes |
+| `OASR_RS_BIN` | Path to an `oasr-server` executable, for `bench_service.py` |
+
+**Which lane or back-end runs**
+
+| Variable | Purpose |
+|---|---|
 | `OASR_ATTN_BACKEND` | `auto` (default: the `fmha` tuning file's lane and tile for a covered shape, else the CuTeDSL kernel -- except a single-query decode step on sm120, which takes the C++ lane, the one that splits its keys) / `cxx` (the C++ CUTLASS/CuTe kernel) / `cute` (the CuTeDSL one) / `sdpa` (force fallback). Naming one **requires** it: a shape it cannot serve raises rather than falling back, and the tuning file is not consulted. Aliases: `cpp`/`cutlass`→`cxx`, `cutedsl`→`cute`. The library lanes (`cudnn`, `fa3`, `flashinfer`) are not process-wide: name one per call (`fmha(backend=...)`) or let a tuning file built with `oasr tune build --allow-external` pick it per shape |
-| `OASR_FMHA_SM90` | `auto` (default: on sm_90 the C++ lane runs its warp-specialized wgmma/TMA kernel for every call TMA can address, and the CuTeDSL lane its own for head dims 64 / 128) / `0` (keep both lanes on sm_90 on their Ampere-class mainloops: the A/B arm) |
-| `OASR_RELPOS_FOLD` | `0` builds the Conformer's offline rel-pos term as the `(B, H, T, T)` `matrix_bd` bias rather than folding it into the keys plus one per-key bias row (`RelPositionMultiHeadedAttention._forward_offline_folded`). Not bit-identical: the two round differently (A/B, rollback) |
-| `OASR_ATTN_WINDOW` | `0` keeps a model's trained key window off the C++ attention lane, so Nemotron attends by blocks of queries under a materialized mask, as it does on a GPU without that lane. Not bit-identical: the two round differently (A/B, rollback) |
-| `OASR_PACKING_NATIVE` | `0` plans the packed offline layout in numpy instead of the C++ planner (`_C.packing`, which a build without `_C` lacks anyway). The same layout either way (A/B, rollback) |
 | `OASR_LAYERS_BACKEND` | `oasr` (default) or `torch` (parity oracles, and the "is this the kernels' fault" A/B). There is no `auto`. |
-| `OASR_GEMM_HEURISTIC` | `0` disables shape-aware GEMM selection (A/B, rollback) |
-| `OASR_GEMM_STREAMK`, `OASR_GEMM_SPLITK_PARALLEL` | `0` skips compiling those GEMM variants |
-| `OASR_GEMM_WS_CACHE` | `0` disables the persistent split-K/Stream-K workspace cache |
-| `OASR_CTC_FUSED` | `0` forces the legacy multi-kernel CTC beam-search step (A/B, rollback) |
+| `OASR_FEATURE_BACKEND` | `torch` forces the reference feature frontend (A/B, parity oracle) |
 | `OASR_GATED_MLP_CUTE` | `auto` (default: the `gated_mlp` tuning file's path and tile for a covered shape, else the one-m-tile band) / `1` (take the fused gated MLP wherever it fits) / `0` (never). `1` / `0` bypass the tuning file |
 | `OASR_GATED_MLP_BACKEND` | Which fused gated-MLP lane: `auto` (default, prefers `cxx`) / `cxx` (the C++ CUTLASS/CuTe kernel) / `cute` (the CuTeDSL one). Separate from the switch above, which decides whether to fuse at all |
 | `OASR_RECURRENT_CUTE` | `auto` (default: the `recurrent` tuning file's path -- scalar, GEMM and its tactic, or a fused lane and tile -- for a covered shape, else the hand-timed bands) / `1` / `0` for the fused recurrent step — whether to fuse at all. `1` / `0`, and a pinned `OASR_RECURRENT_BACKEND`, bypass the tuning file |
 | `OASR_RECURRENT_BACKEND` | Which fused recurrent-step lane: `auto` (default, prefers `cxx`) / `cxx` (the C++ CUTLASS/CuTe kernel) / `cute` (the CuTeDSL one). Separate from the switch above, which decides whether to fuse at all |
-| `OASR_FEATURE_BACKEND` | `torch` forces the reference feature frontend (A/B, parity oracle) |
 | `OASR_SCALED_MM_BACKEND` | Quantized-GEMM lane: `auto` (default: the CUTLASS lanes only, native 3.x first on sm90/sm100 -- what they cannot serve is a declared gap or a refusal, never the torch lane) / `cutlass` (the int8 and fp8 CUTLASS kernels) / `mma_sync` (the CUTLASS 2.x kernels only: the A/B arm for the native lanes) / `torch` (`torch._int_mm` / `torch._scaled_mm` + a torch epilogue). Naming one **requires** it; an unknown value is refused at the first quantized layer's bind |
-| `OASR_SCALED_MM_GEMV` | `0` keeps the int8 shape heuristic off the small-M GEMV variants (`scaled_gemv.cuh`): every M takes a tiled kernel. Bit-identical either way (A/B, rollback) |
-| `OASR_QUANT_FUSION` | `0` disarms the fused quantize producers (a norm emitting int8, a GEMM quantizing for its chained consumer): every quantized layer quantizes its own input again. Bit-identical either way (A/B, rollback) |
-| `OASR_USE_K2` | `1` builds the k2-backed WFST decoder (needs `pip install k2` + `K2_SOURCE_DIR`) |
-| `OASR_METRICS` | `0` binds the engine-side metric collector to a no-op (front-end metrics are unaffected) |
-| `OASR_RS_BIN` | Path to an `oasr-server` executable, for `bench_service.py` |
+| `OASR_TUNE_MODEL_FALLBACK` | `auto` (default) ranks a GEMM shape no tuning entry covers with the cost model the architecture's tuning file ships, when it ships one; `0` keeps every such shape on the default config (A/B, rollback) |
 
-These `OASR_*` A/B switches exist so a regression can be attributed. Set them
-before process start.
+**An old path kept beside its replacement**
+
+| Variable | Purpose |
+|---|---|
+| `OASR_FMHA_SM90` | `auto` (default: on sm_90 the C++ lane runs its warp-specialized wgmma/TMA kernel for every call TMA can address, and the CuTeDSL lane its own for head dims 64 / 128) / `0` (keep both lanes on sm_90 on their Ampere-class mainloops: the A/B arm). Goes in 0.3.0 |
+| `OASR_RELPOS_FOLD` | `0` builds the Conformer's offline rel-pos term as the `(B, H, T, T)` `matrix_bd` bias rather than folding it into the keys plus one per-key bias row (`RelPositionMultiHeadedAttention._forward_offline_folded`). Not bit-identical: the two round differently (A/B, rollback). Goes in 0.3.0 |
+| `OASR_ATTN_WINDOW` | `0` keeps a model's trained key window off the C++ attention lane, so Nemotron attends by blocks of queries under a materialized mask, as it does on a GPU without that lane. Not bit-identical: the two round differently (A/B, rollback). Goes in 0.3.0 |
+| `OASR_PACKING_NATIVE` | `0` plans the packed offline layout in numpy instead of the C++ planner (`_C.packing`, which a build without `_C` lacks anyway). The same layout either way (A/B, rollback). Goes in 0.3.0 |
+| `OASR_GEMM_HEURISTIC` | `0` disables shape-aware GEMM selection (A/B, rollback). Goes in 0.3.0 |
+| `OASR_GEMM_WS_CACHE` | `0` disables the persistent split-K/Stream-K workspace cache. Goes in 0.3.0 |
+| `OASR_CTC_FUSED` | `0` forces the legacy multi-kernel CTC beam-search step (A/B, rollback). Goes in 0.3.0 |
+| `OASR_SCALED_MM_GEMV` | `0` keeps the int8 shape heuristic off the small-M GEMV variants (`scaled_gemv.cuh`): every M takes a tiled kernel. Bit-identical either way (A/B, rollback). Goes in 0.3.0 |
+| `OASR_QUANT_FUSION` | `0` disarms the fused quantize producers (a norm emitting int8, a GEMM quantizing for its chained consumer): every quantized layer quantizes its own input again. Bit- identical either way (A/B, rollback). Goes in 0.3.0 |
+| `OASR_CUTE_PERSIST` | `0` compiles every CuTe-DSL kernel in the process that needs it and keeps none, as before: nothing is read from or written to the JIT cache or a provider for them. Bit-identical either way (A/B, rollback). Goes in 0.3.0 |
+| `OASR_FUSED_ADDNORM` | `0` builds the Conformer's residual adds as separate kernels instead of folding each into the layer norm that follows it (`oasr.add_layer_norm_residual`). Decode-identical either way (A/B, rollback). Goes in 0.3.0 |
+| `OASR_STREAMING_NATIVE` | `0` appends to a stream's feature ring in the Python loop instead of the C++ one (`_C.streaming`, which a build without `_C` lacks anyway). The same ring either way (A/B, rollback). Goes in 0.3.0 |
+| `OASR_CUDNN_CONV_FUSED` | `0` runs the cuDNN `Conv2d` lane as convolution, bias add and activation in three passes rather than one fused call (A/B, rollback). Goes in 0.3.0 |
+
+**Diagnostics**
+
+| Variable | Purpose |
+|---|---|
+| `OASR_CAPTURE_GEMM` | A path: record the shape, dtype and call count of every GEMM the process runs, and write them there at exit. CUDA-graph replays are not seen, so turn graphs off when the counts matter |
+| `OASR_NVTX` | `1` emits NVTX ranges around the engine's step stages, for Nsight Systems |
+| `OASR_METRICS` | `0` binds the engine-side metric collector to a no-op (front-end metrics are unaffected) |
+
+**Credentials**
+
+| Variable | Purpose |
+|---|---|
+| `OASR_API_KEY` | The key `oasr.client` and the `oasr` command present, and the one `oasr-server` asks for (its `--api-key`) |
+<!-- /generated:switches -->
+
+The rollback switches exist so a regression can be attributed, and each has a
+release it goes in: by then the old path is deleted, or the table says why it
+stays. Set a variable before process start; most are read once, at import.
 
 ---
 
@@ -882,7 +1010,9 @@ before process start.
 | Cargo fails on autocfg probes (bogus generic-argument errors in `tower` / `indexmap`) | The target dir is on a filesystem rustc's probes cannot use. Set `CARGO_TARGET_DIR` to a local path. |
 | Cargo fails on conflicting pyo3 features | You used `--workspace`. Don't. |
 | Green tests but no real coverage | The external assets are absent — read the `external assets:` table, or use `--strict-assets`. |
-| A cold start looks hung | It is compiling kernels: the log names each module (`compiling CUDA kernel module ...`). `oasr doctor` checks the toolchain first. |
+| A cold start looks hung | It is compiling kernels: the log names each module (`compiling CUDA kernel module ...`). `oasr doctor` checks the toolchain first. `python -m oasr.aot` compiles them beforehand. |
+| `JitDisabledError: kernel module ... is not precompiled` | `OASR_DISABLE_JIT=1` and a module no provider holds for this device. The message says why each candidate was passed over; `oasr jit status` lists every module. Rebuild the provider (`python -m oasr.aot`) after any kernel-source change, or unset the variable. |
+| `kernel family '...': ... is not available (...); using the portable module` in the log | The same situation for a family that has a stand-in: the server runs, on the default tile for every shape. `oasr.jit.fallback.fallbacks()` and `oasr doctor` list them; build the pinned provider to get the tuned kernels back. |
 | The server or the tests behave like an older build | `oasr/_C*.so` / `oasr/_core*.so` are older than their sources after a `git pull`: `oasr doctor` says so, and `pip install -e .` rebuilds them. |
 | `BlockPool exhausted` mid-stream | Size `max_num_blocks`, or set it to `None` and let the engine derive it from free VRAM. |
 
@@ -894,6 +1024,7 @@ before process start.
 |---|---|
 | [`docs/README.md`](docs/README.md) | Documentation index |
 | [`docs/faq.md`](docs/faq.md) | Short user-facing answers: supported GPUs and models, the OpenAI-compatible API, alternatives |
+| [`docs/api_stability.md`](docs/api_stability.md) | The stable, provisional and internal tiers, and the deprecation policy |
 | [`docs/architecture.md`](docs/architecture.md) | The seven seams, the layer waist, the extension cookbook |
 | [`docs/engine.md`](docs/engine.md) | `ASREngine` step loop, executors, `EngineConfig`, VRAM sizing |
 | [`docs/scheduler.md`](docs/scheduler.md) | Batching and partition policies, starvation bounds |

@@ -1,0 +1,139 @@
+{{- $model := required "set `model`: a name from `oasr models --available`, a Hugging Face repository, or a path in the container" .Values.model -}}
+{{- $reserved := list "ckpt-dir" "http-bind" "grpc-bind" "api-key" "gpus" "processes-per-gpu" -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "oasr.fullname" . }}
+  labels:
+    {{- include "oasr.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "oasr.fullname" . }}-headless
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicas }}
+  {{- end }}
+  # Replicas do not depend on each other, and each start is slow.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "oasr.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "oasr.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.runtimeClassName }}
+      runtimeClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      containers:
+        - name: oasr
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            - name: OASR_CKPT_DIR
+              value: {{ $model | quote }}
+            {{- range $flag, $value := .Values.config }}
+            {{- if has $flag $reserved }}
+            {{- fail (printf "config.%s is set by the chart (model, service, apiKey, resources); remove it from `config`" $flag) }}
+            {{- end }}
+            - name: {{ include "oasr.flagEnv" $flag }}
+              value: {{ $value | toString | quote }}
+            {{- end }}
+            {{- with (include "oasr.apiKeySecret" .) }}
+            - name: OASR_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.apiKey.key }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: grpc
+              containerPort: 50051
+          # /readyz is 503 while the engine loads and compiles; nothing
+          # restarts the pod for that.  /healthz is 503 only once the engine
+          # can never serve again, which is when a restart helps.
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: {{ .Values.startup.periodSeconds }}
+            failureThreshold: {{ .Values.startup.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          {{- if gt (int .Values.preStopSeconds) 0 }}
+          # `exec` rather than the `sleep` action, which needs Kubernetes 1.30.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", {{ .Values.preStopSeconds | quote }}]
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: cache
+              mountPath: /cache
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        {{- if not .Values.cache.enabled }}
+        - name: cache
+          emptyDir: {}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+  {{- if .Values.cache.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: cache
+      spec:
+        accessModes:
+          {{- toYaml .Values.cache.accessModes | nindent 10 }}
+        {{- with .Values.cache.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.cache.size }}
+  {{- end }}

@@ -23,7 +23,7 @@ use hyper_util::server::conn::auto;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Semaphore};
 
-use super::plan::ReplicaSpec;
+use super::plan::{Mode, ReplicaSpec};
 use super::replica::{BoundAddrs, Replica};
 use super::router::{self, full, get_text, GrpcConnection, ProxyClient, Router};
 use super::supervisor::{self, FirstStarts, LaunchContext, LogSinks};
@@ -40,14 +40,12 @@ async fn wait_until(what: &str, within: Duration, mut cond: impl FnMut() -> bool
 }
 
 fn ready_replica(index: usize, http: SocketAddr, grpc: SocketAddr) -> Arc<Replica> {
-    let r = Replica::new(ReplicaSpec {
-        index,
-        device: index.to_string(),
-    });
+    let r = Replica::new(ReplicaSpec::on(index, index.to_string()));
     r.set_addrs(Some(BoundAddrs {
         pid: 1000 + index as u32,
         http,
         grpc,
+        mode: None,
     }));
     r.set_ready(true);
     r
@@ -70,6 +68,32 @@ async fn http_replica(id: usize, gate: Arc<Semaphore>) -> SocketAddr {
     let app = axum::Router::new()
         .route("/readyz", get(|| async { "ready" }))
         .route("/who", get(move || async move { id.to_string() }))
+        // The API's own paths, which the router tells apart: each names the
+        // replica that answered.
+        .route(
+            "/v1/audio/transcriptions",
+            post(move || async move { id.to_string() }),
+        )
+        .route(
+            "/v1/audio/translations",
+            post(move || async move { id.to_string() }),
+        )
+        .route(
+            "/v1/speech:recognize",
+            post(move || async move { id.to_string() }),
+        )
+        .route("/v1/realtime", get(move || async move { id.to_string() }))
+        .route("/v1/models", get(move || async move { id.to_string() }))
+        .route(
+            "/rid",
+            get(|headers: HeaderMap| async move {
+                headers
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("none")
+                    .to_string()
+            }),
+        )
         .route(
             "/hold",
             get(move || async move {
@@ -128,10 +152,14 @@ async fn grpc_replica(id: usize) -> SocketAddr {
             let (stream, _) = listener.accept().await.unwrap();
             tokio::spawn(async move {
                 let svc = hyper::service::service_fn(move |req: Request<Incoming>| async move {
+                    let seen = req.headers().get("x-request-id").cloned();
                     let body = req.into_body().collect().await.unwrap().to_bytes();
                     let mut trailers = HeaderMap::new();
                     trailers.insert("grpc-status", HeaderValue::from_static("0"));
                     trailers.insert("x-replica", HeaderValue::from(id));
+                    if let Some(seen) = seen {
+                        trailers.insert("x-seen-request-id", seen);
+                    }
                     let frames = futures::stream::iter([
                         Ok::<_, Infallible>(Frame::data(body)),
                         Ok(Frame::trailers(trailers)),
@@ -210,6 +238,29 @@ async fn fetch(
         parts.headers,
         String::from_utf8_lossy(&body).into(),
     )
+}
+
+async fn post_to(client: &ProxyClient, addr: SocketAddr, path: &str) -> (StatusCode, String) {
+    let req = Request::post(format!("http://{addr}{path}"))
+        .body(full("audio"))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into())
+}
+
+/// A ready replica that has reported the mode it serves in.
+fn ready_replica_in(mode: Mode, index: usize, http: SocketAddr, grpc: SocketAddr) -> Arc<Replica> {
+    let r = Replica::new(ReplicaSpec::on(index, index.to_string()));
+    r.set_addrs(Some(BoundAddrs {
+        pid: 1000 + index as u32,
+        http,
+        grpc,
+        mode: Some(mode),
+    }));
+    r.set_ready(true);
+    r
 }
 
 fn total_inflight(replicas: &[Arc<Replica>]) -> usize {
@@ -336,6 +387,40 @@ async fn a_large_body_streams_through_intact() {
     assert!(got == payload, "echo differs ({} bytes back)", got.len());
 }
 
+/// One id names a request on both sides of the launcher: the caller's own if
+/// it sent one, else one the launcher makes before it picks a replica.  The
+/// replica is sent that id, so its log and the launcher's agree; and what the
+/// launcher answers itself carries one too.
+#[tokio::test]
+async fn a_request_id_crosses_the_launcher_in_both_directions() {
+    let gate = Arc::new(Semaphore::new(0));
+    let replica = ready_replica(0, http_replica(0, gate).await, closed_port().await);
+    let router = Arc::new(Router::new(vec![replica], router::proxy_client(), None));
+    let (addr, _stop) = serve_http_port(router).await;
+    let client = router::proxy_client();
+
+    // None sent: the launcher's id is the one the replica saw.
+    let (status, headers, seen) = fetch(&client, addr, "/rid").await;
+    assert_eq!(status, StatusCode::OK);
+    let made = headers["x-request-id"].to_str().unwrap();
+    assert_eq!(made.len(), 32, "{made}");
+    assert_eq!(seen, made);
+
+    // One sent: it goes through and comes back.
+    let req = Request::get(format!("http://{addr}/rid"))
+        .header("x-request-id", "call-42")
+        .body(router::empty())
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.headers()["x-request-id"], "call-42");
+    let seen = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&seen[..], b"call-42");
+
+    // Answered by the launcher itself.
+    let (_, headers, _) = fetch(&client, addr, "/healthz").await;
+    assert_eq!(headers["x-request-id"].len(), 32);
+}
+
 #[tokio::test]
 async fn a_websocket_session_is_spliced_and_counted_for_its_life() {
     let gate = Arc::new(Semaphore::new(0));
@@ -366,6 +451,170 @@ async fn a_websocket_session_is_spliced_and_counted_for_its_life() {
         router.tunnels.open() == 0 && replicas[0].inflight() == 0
     })
     .await;
+}
+
+// ---- replicas of two modes --------------------------------------------------
+
+#[tokio::test]
+async fn with_both_modes_an_upload_and_a_session_go_to_their_own_replicas() {
+    let gate = Arc::new(Semaphore::new(0));
+    let grpc = closed_port().await;
+    let mut replicas = vec![ready_replica_in(
+        Mode::Offline,
+        0,
+        http_replica(0, Arc::clone(&gate)).await,
+        grpc,
+    )];
+    for i in [1, 2] {
+        replicas.push(ready_replica_in(
+            Mode::Streaming,
+            i,
+            http_replica(i, Arc::clone(&gate)).await,
+            grpc,
+        ));
+    }
+    let client = router::proxy_client();
+    let router = Arc::new(Router::new(replicas.clone(), client.clone(), None));
+    let (addr, _stop) = serve_http_port(router).await;
+
+    let mut sessions = HashSet::new();
+    let mut anything = HashSet::new();
+    for _ in 0..6 {
+        for upload in [
+            "/v1/audio/transcriptions",
+            "/v1/audio/translations",
+            "/v1/speech:recognize",
+        ] {
+            let (status, who) = post_to(&client, addr, upload).await;
+            assert_eq!((status, who.as_str()), (StatusCode::OK, "0"), "{upload}");
+        }
+        // The query is not part of the decision.
+        let (status, _, who) = fetch(&client, addr, "/v1/realtime?model=any").await;
+        assert_eq!(status, StatusCode::OK);
+        sessions.insert(who);
+        anything.insert(fetch(&client, addr, "/v1/models").await.2);
+    }
+    assert_eq!(
+        sessions,
+        HashSet::from(["1".to_string(), "2".to_string()]),
+        "sessions reach every streaming replica, and only those"
+    );
+    assert_eq!(
+        anything.len(),
+        3,
+        "a request of no kind goes to any replica"
+    );
+    assert_eq!(total_inflight(&replicas), 0);
+}
+
+#[tokio::test]
+async fn with_both_modes_a_session_is_not_sent_to_an_offline_replica() {
+    let gate = Arc::new(Semaphore::new(0));
+    let grpc = closed_port().await;
+    let offline = ready_replica_in(
+        Mode::Offline,
+        0,
+        http_replica(0, Arc::clone(&gate)).await,
+        grpc,
+    );
+    // Named by its set, and not up yet: the router knows what it will serve.
+    let mut spec = ReplicaSpec::on(1, "1");
+    spec.declared_mode = Some(Mode::Streaming);
+    let streaming = Replica::new(spec);
+    let client = router::proxy_client();
+    let router = Arc::new(Router::new(
+        vec![offline, Arc::clone(&streaming)],
+        client.clone(),
+        None,
+    ));
+    let (addr, _stop) = serve_http_port(router).await;
+
+    let (status, _, body) = fetch(&client, addr, "/v1/realtime").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("no streaming replica is ready"), "{body}");
+    // Uploads are served meanwhile.
+    let (status, who) = post_to(&client, addr, "/v1/audio/transcriptions").await;
+    assert_eq!((status, who.as_str()), (StatusCode::OK, "0"));
+
+    streaming.set_addrs(Some(BoundAddrs {
+        pid: 7,
+        http: http_replica(1, gate).await,
+        grpc,
+        // It reports what its engine was built for.
+        mode: Some(Mode::Streaming),
+    }));
+    streaming.set_ready(true);
+    for _ in 0..4 {
+        let (status, _, who) = fetch(&client, addr, "/v1/realtime").await;
+        assert_eq!((status, who.as_str()), (StatusCode::OK, "1"));
+    }
+    // A restart forgets where it listens, not what it serves.
+    streaming.set_addrs(None);
+    assert_eq!(streaming.mode(), Some(Mode::Streaming));
+    let (status, _, _) = fetch(&client, addr, "/v1/realtime").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a_server_of_one_mode_sends_every_request_to_it() {
+    // Offline replicas serve a session their own way, and a streaming-only
+    // server answers an upload with its own refusal: neither is the router's
+    // to turn away.
+    for mode in [Mode::Offline, Mode::Streaming] {
+        let gate = Arc::new(Semaphore::new(0));
+        let grpc = closed_port().await;
+        let replicas = vec![
+            ready_replica_in(mode, 0, http_replica(0, Arc::clone(&gate)).await, grpc),
+            ready_replica_in(mode, 1, http_replica(1, gate).await, grpc),
+        ];
+        let client = router::proxy_client();
+        let router = Arc::new(Router::new(replicas, client.clone(), None));
+        let (addr, _stop) = serve_http_port(router).await;
+        // One kind at a time: alternating them would hand each kind the same
+        // replica on every turn, which says nothing about where it may go.
+        let mut uploads = HashSet::new();
+        for _ in 0..4 {
+            let (status, who) = post_to(&client, addr, "/v1/audio/transcriptions").await;
+            assert_eq!(status, StatusCode::OK);
+            uploads.insert(who);
+        }
+        let mut sessions = HashSet::new();
+        for _ in 0..4 {
+            let (status, _, who) = fetch(&client, addr, "/v1/realtime").await;
+            assert_eq!(status, StatusCode::OK);
+            sessions.insert(who);
+        }
+        assert_eq!((uploads.len(), sessions.len()), (2, 2), "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn with_both_modes_an_rpc_is_routed_by_its_method() {
+    let http = closed_port().await;
+    let replicas = vec![
+        ready_replica_in(Mode::Offline, 0, http, grpc_replica(0).await),
+        ready_replica_in(Mode::Streaming, 1, http, grpc_replica(1).await),
+    ];
+    let router = Arc::new(Router::new(replicas.clone(), router::proxy_client(), None));
+    let (addr, _reporter) = serve_grpc_port(router).await;
+    let mut send = h2_client(addr).await;
+    for _ in 0..4 {
+        for (method, replica) in [("Recognize", "0"), ("StreamingRecognize", "1")] {
+            let (_, _, trailers) = rpc_to(&mut send, addr, method, b"\0\0\0\0\x01a").await;
+            let trailers = trailers.expect("trailers came through");
+            assert_eq!(trailers.get("x-replica").unwrap(), replica, "{method}");
+        }
+    }
+    // The streaming replica goes away: a stream is refused, not rerouted.
+    replicas[1].set_ready(false);
+    let (headers, _, _) = rpc_to(&mut send, addr, "StreamingRecognize", b"x").await;
+    assert_eq!(headers.get("grpc-status").unwrap(), "14");
+    assert_eq!(
+        headers.get("grpc-message").unwrap(),
+        "no streaming replica is ready"
+    );
+    let (_, _, trailers) = rpc_to(&mut send, addr, "Recognize", b"\0\0\0\0\x01a").await;
+    assert_eq!(trailers.unwrap().get("x-replica").unwrap(), "0");
 }
 
 #[tokio::test]
@@ -409,6 +658,8 @@ async fn without_a_ready_replica_the_router_answers_503_and_is_not_ready() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(headers.get(header::RETRY_AFTER).unwrap(), "1");
     assert!(body.contains("\"UNAVAILABLE\""), "{body}");
+    // A refusal the launcher makes is still a request with an id.
+    assert_eq!(headers["x-request-id"].len(), 32);
     assert_eq!(
         fetch(&client, addr, "/readyz").await.0,
         StatusCode::SERVICE_UNAVAILABLE
@@ -446,7 +697,16 @@ async fn rpc(
     addr: SocketAddr,
     payload: &'static [u8],
 ) -> (HeaderMap, Bytes, Option<HeaderMap>) {
-    let req = Request::post(format!("http://{addr}/oasr.speech.v1.Speech/Recognize"))
+    rpc_to(send, addr, "Recognize", payload).await
+}
+
+async fn rpc_to(
+    send: &mut hyper::client::conn::http2::SendRequest<router::ProxyBody>,
+    addr: SocketAddr,
+    method: &str,
+    payload: &'static [u8],
+) -> (HeaderMap, Bytes, Option<HeaderMap>) {
+    let req = Request::post(format!("http://{addr}/oasr.speech.v1.Speech/{method}"))
         .header(header::CONTENT_TYPE, "application/grpc")
         .header(header::TE, "trailers")
         .body(full(payload))
@@ -488,6 +748,10 @@ async fn rpcs_on_one_connection_spread_and_keep_their_trailers() {
         assert_eq!(&body[..], b"\0\0\0\0\x03abc");
         let trailers = trailers.expect("trailers came through");
         assert_eq!(trailers.get("grpc-status").unwrap(), "0");
+        // The RPC's id: made here, sent to the replica, returned to the caller.
+        let id = headers.get("x-request-id").expect("an id on the response");
+        assert_eq!(id.len(), 32);
+        assert_eq!(trailers.get("x-seen-request-id"), Some(id));
         seen.insert(
             trailers
                 .get("x-replica")
@@ -527,10 +791,7 @@ async fn an_unreachable_replica_is_skipped_before_the_rpc_is_sent() {
 
 #[tokio::test]
 async fn without_a_replica_an_rpc_is_unavailable_and_health_is_answered_here() {
-    let dead = Replica::new(ReplicaSpec {
-        index: 0,
-        device: "0".into(),
-    });
+    let dead = Replica::new(ReplicaSpec::on(0, "0"));
     let router = Arc::new(Router::new(vec![dead], router::proxy_client(), None));
     let (addr, mut reporter) = serve_grpc_port(router).await;
     let mut send = h2_client(addr).await;
@@ -664,10 +925,7 @@ fn alive(pid: u32) -> bool {
 #[tokio::test]
 async fn a_replica_that_exits_or_wedges_is_restarted_and_stopped_on_request() {
     let h = harness(1, &fake_replica("", 0.0), Duration::from_millis(600));
-    let replica = Replica::new(ReplicaSpec {
-        index: 0,
-        device: "0".into(),
-    });
+    let replica = Replica::new(ReplicaSpec::on(0, "0"));
     let (stop_tx, stop_rx) = watch::channel(false);
     let task = tokio::spawn(supervisor::supervise(
         Arc::clone(&replica),
@@ -729,10 +987,7 @@ async fn when_every_first_start_fails_the_launcher_is_told_to_stop() {
     let tasks: Vec<_> = (0..2)
         .map(|i| {
             tokio::spawn(supervisor::supervise(
-                Replica::new(ReplicaSpec {
-                    index: i,
-                    device: i.to_string(),
-                }),
+                Replica::new(ReplicaSpec::on(i, i.to_string())),
                 Arc::clone(&h.ctx),
                 stop_rx.clone(),
             ))
@@ -761,15 +1016,12 @@ async fn replicas_sharing_a_gpu_start_one_after_another() {
     let h = harness(3, &script, supervisor::WEDGED_AFTER);
     let (stop_tx, stop_rx) = watch::channel(false);
     // Two on device 7, one on device 8.
-    let replicas: Vec<_> = [(0, "7"), (1, "7"), (2, "8")]
+    let mut specs: Vec<_> = [(0, "7"), (1, "7"), (2, "8")]
         .into_iter()
-        .map(|(index, device)| {
-            Replica::new(ReplicaSpec {
-                index,
-                device: device.into(),
-            })
-        })
+        .map(|(index, device)| ReplicaSpec::on(index, device))
         .collect();
+    super::plan::rank_by_device(&mut specs);
+    let replicas: Vec<_> = specs.into_iter().map(Replica::new).collect();
     let tasks: Vec<_> = replicas
         .iter()
         .map(|r| {
@@ -819,4 +1071,55 @@ async fn replicas_sharing_a_gpu_start_one_after_another() {
     );
     // A different GPU does not wait: device 8 started before 7's second.
     assert!(on("8", "start")[0] < starts7[1], "{events:?}");
+}
+
+#[tokio::test]
+async fn first_starts_on_one_gpu_go_in_replica_order() {
+    let log = std::env::temp_dir().join(format!("oasr-launcher-rank-{}.log", uuid_like()));
+    let _ = std::fs::remove_file(&log);
+    let script = fake_replica(log.to_str().unwrap(), 0.15);
+    let h = harness(4, &script, supervisor::WEDGED_AFTER);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut specs: Vec<_> = (0..4).map(|i| ReplicaSpec::on(i, "7")).collect();
+    super::plan::rank_by_device(&mut specs);
+    let replicas: Vec<_> = specs.into_iter().map(Replica::new).collect();
+    // Supervised last to first, with a pause: whoever asks for the GPU first
+    // would start first, were the order left to the tasks.
+    let mut tasks = Vec::new();
+    for r in replicas.iter().rev() {
+        tasks.push(tokio::spawn(supervisor::supervise(
+            Arc::clone(r),
+            Arc::clone(&h.ctx),
+            stop_rx.clone(),
+        )));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    wait_until("all four ready", Duration::from_secs(30), || {
+        replicas.iter().all(|r| r.routable().is_some())
+    })
+    .await;
+    let pids: Vec<u32> = replicas.iter().map(|r| r.addrs().unwrap().pid).collect();
+    stop_tx.send(true).unwrap();
+    for t in tasks {
+        tokio::time::timeout(Duration::from_secs(10), t)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // "start <pid> <device> <time>" per process.
+    let text = std::fs::read_to_string(&log).unwrap();
+    let _ = std::fs::remove_file(&log);
+    let started = |pid: u32| -> f64 {
+        text.lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>())
+            .find(|f| f[0] == "start" && f[1] == pid.to_string())
+            .map(|f| f[3].parse().unwrap())
+            .unwrap_or_else(|| panic!("replica process {pid} never started: {text}"))
+    };
+    let times: Vec<f64> = pids.iter().map(|pid| started(*pid)).collect();
+    assert!(
+        times.windows(2).all(|pair| pair[0] < pair[1]),
+        "replicas 0..4 on one GPU started at {times:?}"
+    );
 }

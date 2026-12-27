@@ -117,5 +117,7 @@ EXPOSE 8080 50051
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15m --retries=3 \
     CMD ["sh", "-c", "curl -fsS http://127.0.0.1:8080/readyz || exit 1"]
 
+# No default arguments: every flag is also an `OASR_*` variable, so a container
+# given only `-e OASR_CKPT_DIR=...` (or a chart's `env:`) serves.  One given
+# neither a flag nor a variable says which is missing, and exits.
 ENTRYPOINT ["tini", "--", "oasr-server"]
-CMD ["--help"]

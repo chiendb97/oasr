@@ -66,9 +66,31 @@ def _get(url: str, timeout: float = 5.0, *, key: Optional[str] = None) -> Tuple[
         return exc.code, exc.read()
 
 
+def _exchange(url: str, *, headers: Optional[dict] = None) -> Tuple[int, dict, bytes]:
+    """A GET that also returns the response's headers, lower-cased."""
+    request = urllib.request.Request(url, headers=headers or {})
+    try:
+        with _OPENER.open(request, timeout=10.0) as r:
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+
+
 def _post_audio(
     url: str, path: str, *, key: Optional[str] = None, **fields: Any
 ) -> Tuple[int, bytes]:
+    return _post_audio_as(url, path, key=key, **fields)[::2]
+
+
+def _post_audio_as(
+    url: str,
+    path: str,
+    *,
+    key: Optional[str] = None,
+    request_id: Optional[str] = None,
+    **fields: Any,
+) -> Tuple[int, dict, bytes]:
+    """An upload, returning the response's headers (lower-cased) as well."""
     boundary = uuid.uuid4().hex
     parts = []
     for name, value in {"model": "whisper-1", **fields}.items():
@@ -88,16 +110,21 @@ def _post_audio(
         + Path(path).read_bytes()
         + f"\r\n--{boundary}--\r\n".encode()
     )
+    named = {"x-request-id": request_id} if request_id else {}
     request = urllib.request.Request(
         url,
         data=b"".join(parts),
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}", **_bearer(key)},
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            **_bearer(key),
+            **named,
+        },
     )
     try:
         with _OPENER.open(request, timeout=120.0) as resp:
-            return resp.status, resp.read()
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read()
+        return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
 
 
 def _quietly(call, *args) -> None:
@@ -203,31 +230,39 @@ def _start_server(
     program: Optional[Path] = None,
     env: Optional[dict] = None,
     ckpt_asset: str = "WHISPER_CKPT",
+    from_environment: bool = False,
 ) -> _Server:
-    """Start a server (on Whisper tiny unless told otherwise) and wait until it is ready."""
+    """Start a server (on Whisper tiny unless told otherwise) and wait until it is ready.
+
+    With *from_environment* the checkpoint and the two addresses are given as
+    ``OASR_*`` variables and the command line carries no flag of its own.
+    """
     ckpt = assets.require(ckpt_asset)
     http_port, grpc_port = _free_port(), _free_port()
     log = workdir / "server.log"
     launcher = [str(program)] if program else ["-m", "oasr._server_cli"]
+    # No --service-mode and no --long-form: the defaults are what a first-time
+    # user runs, and with them Whisper used to exit at start-up (the default
+    # mode was streaming, which it cannot do).
+    settings = {
+        "ckpt-dir": str(ckpt),
+        "http-bind": f"127.0.0.1:{http_port}",
+        "grpc-bind": f"127.0.0.1:{grpc_port}",
+    }
+    if from_environment:
+        argv: List[str] = []
+        named = {
+            "OASR_" + name.upper().replace("-", "_"): value for name, value in settings.items()
+        }
+    else:
+        argv = [part for name, value in settings.items() for part in (f"--{name}", value)]
+        named = {}
     with open(log, "wb") as sink:
         proc = subprocess.Popen(
-            [
-                sys.executable,
-                *launcher,
-                # No --service-mode and no --long-form: the defaults are what a
-                # first-time user runs, and with them Whisper used to exit at
-                # start-up (the default mode was streaming, which it cannot do).
-                "--ckpt-dir",
-                str(ckpt),
-                "--http-bind",
-                f"127.0.0.1:{http_port}",
-                "--grpc-bind",
-                f"127.0.0.1:{grpc_port}",
-                *flags,
-            ],
+            [sys.executable, *launcher, *argv, *flags],
             stdout=sink,
             stderr=subprocess.STDOUT,
-            env={**os.environ, **(env or {})},
+            env={**os.environ, **named, **(env or {})},
         )
     srv = _Server(proc, http_port, grpc_port, log)
     deadline = time.monotonic() + READY_TIMEOUT_S
@@ -696,6 +731,92 @@ class TestOneEngineBehindThreeFrontDoors:
         assert len(set(items)) == 3, "turns share an item id"
         assert [t["previous_item_id"] for t in turns] == [None, items[0], items[1]]
 
+    def test_every_answer_names_its_request(
+        self, server: _Server, audio: str, pcm: Tuple[bytes, int]
+    ) -> None:
+        """``x-request-id``: the caller's own comes back, one is made otherwise,
+        and the server's log has it on the lines written for that request.  No
+        header named a request before, so a caller's report of a failure could
+        not be matched to anything in the log."""
+        # A caller's id is returned, on a success and on a refusal.
+        status, headers, _ = _post_audio_as(
+            f"{server.http}/v1/audio/transcriptions", audio, request_id="e2e-upload-7f3a"
+        )
+        assert status == 200
+        assert headers["x-request-id"] == "e2e-upload-7f3a"
+        status, headers, _ = _exchange(
+            f"{server.http}/v1/nothing", headers={"x-request-id": "e2e-lost"}
+        )
+        assert (status, headers["x-request-id"]) == (404, "e2e-lost")
+
+        # None sent: the server makes one.
+        status, headers, _ = _exchange(f"{server.http}/v1/models")
+        made = headers["x-request-id"]
+        assert status == 200 and re.fullmatch(r"[0-9a-f]{32}", made), made
+
+        # The line that reports the upload is under its id.
+        reported = [line for line in server.log_text().splitlines() if "e2e-upload-7f3a" in line]
+        assert any("transcript_chars=" in line for line in reported), server.log_tail()
+
+        # gRPC: metadata in, metadata out.
+        grpc = pytest.importorskip("grpc")
+        pytest.importorskip("grpc_tools")
+        from benchmarks.asrbench.backends import grpc_speech
+
+        pb, pb_grpc = grpc_speech.stubs()
+        samples, rate = pcm
+        request = pb.RecognizeRequest(
+            config=grpc_speech.recognition_config(pb, "LINEAR16", rate),
+            audio=pb.RecognitionAudio(content=samples),
+        )
+        with grpc.insecure_channel(server.grpc, options=grpc_speech.CHANNEL_OPTIONS) as channel:
+            _, call = pb_grpc.SpeechStub(channel).Recognize.with_call(
+                request, timeout=120.0, metadata=(("x-request-id", "e2e-rpc-42"),)
+            )
+            assert dict(call.initial_metadata())["x-request-id"] == "e2e-rpc-42"
+            _, call = pb_grpc.SpeechStub(channel).Recognize.with_call(request, timeout=120.0)
+            assert re.fullmatch(r"[0-9a-f]{32}", dict(call.initial_metadata())["x-request-id"])
+        assert any("e2e-rpc-42" in line for line in server.log_text().splitlines())
+
+    def test_the_metrics_say_how_fast_a_final_is_and_how_many_sessions_are_open(
+        self, server: _Server
+    ) -> None:
+        """What a deployment is watched and scaled by, and that nothing exported:
+        how an upload's wall time compares with its audio, how long a final took
+        once the caller stopped, and how many sessions are open now.  By this
+        point the server has answered uploads and realtime sessions."""
+        import asyncio
+
+        def scrape() -> dict:
+            status, body = _get(f"{server.http}/metrics")
+            assert status == 200
+            series = {}
+            for line in body.decode().splitlines():
+                if line and not line.startswith("#"):
+                    name, _, value = line.rpartition(" ")
+                    series[name] = float(value)
+            return series
+
+        seen = scrape()
+        assert seen['oasr_request_real_time_factor_count{api="openai",mode="offline"}'] >= 1
+        # Whisper tiny on a GPU transcribes far faster than it is spoken.
+        assert seen['oasr_request_real_time_factor_bucket{api="openai",mode="offline",le="1"}'] >= 1
+        assert seen['oasr_time_to_final_seconds_count{api="realtime"}'] >= 1
+        assert seen['oasr_sessions_active{api="realtime"}'] == 0
+        assert seen["oasr_decodes_running"] == 0 and seen["oasr_decodes_waiting"] == 0
+
+        async def one_open_session() -> float:
+            async with _Realtime(server.ws) as session:
+                assert (await session.event())["type"].endswith("session.created")
+                return scrape()['oasr_sessions_active{api="realtime"}']
+
+        assert asyncio.run(one_open_session()) == 1
+        # Closed again: the count follows the socket, not a request.
+        deadline = time.monotonic() + 10.0
+        while scrape()['oasr_sessions_active{api="realtime"}'] != 0:
+            assert time.monotonic() < deadline, "the closed session is still counted"
+            time.sleep(0.05)
+
     def test_the_log_says_how_long_a_transcript_was_not_what_was_said(
         self, server: _Server, audio: str
     ) -> None:
@@ -903,6 +1024,211 @@ class TestAHungEngineTakesTheServerDown:
                 request.join(timeout=10)
         finally:
             _stop(srv)
+
+
+def _server_processes_under(pid: int) -> List[int]:
+    """The ``oasr._server_cli`` processes descended from *pid*, nearest first."""
+    parents: dict = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+            command = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            continue  # it exited while we looked
+        # The command name is in parentheses and may hold spaces; the parent
+        # pid is the second field after it.
+        parents[int(entry.name)] = (int(stat.rsplit(")", 1)[1].split()[1]), command)
+    found, frontier = [], [pid]
+    while frontier:
+        parent = frontier.pop(0)
+        for child, (ppid, command) in parents.items():
+            if ppid == parent:
+                frontier.append(child)
+                if "oasr._server_cli" in command:
+                    found.append(child)
+    return found
+
+
+@pytest.fixture(scope="class")
+def from_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Server]:
+    """A launcher with one replica, told everything through ``OASR_*`` variables."""
+    srv = _start_server(
+        tmp_path_factory.mktemp("oasr-env"), from_environment=True, env={"OASR_GPUS": "0"}
+    )
+    try:
+        yield srv
+    finally:
+        srv.proc.send_signal(signal.SIGTERM)
+        try:
+            srv.proc.wait(timeout=EXIT_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            pass
+        _stop(srv)
+
+
+class TestAServerConfiguredByItsEnvironment:
+    """Every flag is an environment variable too; this server has no flag at all.
+
+    It is also a launcher (``OASR_GPUS``), which is the case with a trap in it:
+    a replica inherits its launcher's environment, and one that read
+    ``OASR_GPUS`` there would start replicas of its own.
+    """
+
+    def test_it_serves_without_a_single_flag(self, from_env: _Server, audio: str) -> None:
+        status, body = _get(f"{from_env.http}/v1/models")
+        assert status == 200, body
+        (model,) = json.loads(body)["data"]
+        assert model["id"] == Path(assets.require("WHISPER_CKPT")).name
+        assert len(from_env.reference(audio)) >= 3, from_env.transcript
+
+    def test_its_replica_is_not_a_launcher_too(self, from_env: _Server) -> None:
+        replicas = _server_processes_under(from_env.proc.pid)
+        assert len(replicas) == 1, f"{len(replicas)} server processes under the launcher"
+
+    def test_one_request_id_names_the_request_in_both_processes(
+        self, from_env: _Server, audio: str
+    ) -> None:
+        status, headers, _ = _post_audio_as(
+            f"{from_env.http}/v1/audio/transcriptions", audio, request_id="e2e-through-launcher"
+        )
+        assert status == 200
+        assert headers["x-request-id"] == "e2e-through-launcher"
+        # The launcher's log carries its replica's lines; the replica's report
+        # of the upload is under the id the launcher forwarded.
+        reported = [
+            line for line in from_env.log_text().splitlines() if "e2e-through-launcher" in line
+        ]
+        assert any("transcript_chars=" in line for line in reported), from_env.log_tail()
+        # One made by the launcher is the one that comes back.
+        _, headers, _ = _exchange(f"{from_env.http}/v1/models")
+        assert re.fullmatch(r"[0-9a-f]{32}", headers["x-request-id"])
+
+
+@pytest.fixture(scope="class")
+def both_modes(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Server]:
+    """A launcher with an offline and a streaming replica of one checkpoint."""
+    srv = _start_server(
+        tmp_path_factory.mktemp("oasr-both-modes"),
+        "--replica-set",
+        "service-mode=offline",
+        # Sized by hand, as the streaming fixture is: the two share a GPU.
+        "--replica-set",
+        "service-mode=streaming vad-mode=endpoint max-batch-size=4 max-num-blocks=2048",
+        ckpt_asset="CKPT_DIR",
+    )
+    try:
+        # The launcher is ready with its first replica; these tests want both.
+        deadline = time.monotonic() + READY_TIMEOUT_S
+        while True:
+            ready = re.findall(
+                r"^oasr_router_replica_ready\{[^}]*\} 1$",
+                _get(f"{srv.http}/metrics")[1].decode(),
+                re.M,
+            )
+            if len(ready) == 2:
+                break
+            if srv.proc.poll() is not None or time.monotonic() > deadline:
+                pytest.fail(f"the two replicas were not both ready:\n{srv.log_tail()}")
+            time.sleep(0.2)
+        yield srv
+    finally:
+        srv.proc.send_signal(signal.SIGTERM)
+        try:
+            srv.proc.wait(timeout=EXIT_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            pass
+        _stop(srv)
+
+
+@pytest.mark.requires_assets("CKPT_DIR")
+class TestBothModesBehindOnePort:
+    """Two replica sets, one address: uploads to the offline one, sessions to the other.
+
+    Each half is something only one of the two replicas can do, so a request
+    sent to the wrong one fails: a streaming server refuses an upload, and an
+    offline one refuses a session that asks it to end turns.  Sent to either at
+    random, about half of each would be refused.
+    """
+
+    ROUNDS = 6
+
+    def test_the_launcher_started_one_replica_of_each_mode(self, both_modes: _Server) -> None:
+        assert len(_server_processes_under(both_modes.proc.pid)) == 2
+        bound = [line for line in both_modes.log_text().splitlines() if "replica bound" in line]
+        # In the order the sets were written: they share a GPU, and the first
+        # to start sizes itself from what is free.
+        assert [re.search(r"replica=(\d) .*mode=(\w+)", line).groups() for line in bound] == [
+            ("0", "offline"),
+            ("1", "streaming"),
+        ], bound
+
+    def test_every_upload_is_transcribed(self, both_modes: _Server, audio: str) -> None:
+        reference = both_modes.reference(audio)
+        assert len(reference) >= 3, both_modes.transcript
+        for _ in range(self.ROUNDS):
+            status, body = _post_audio(f"{both_modes.http}/v1/audio/transcriptions", audio)
+            assert status == 200, body
+            assert _words(json.loads(body)["text"]) == reference
+
+    def test_every_session_is_a_live_one(self, both_modes: _Server, pcm24: bytes) -> None:
+        import asyncio
+
+        server_vad = {"type": "server_vad", "silence_duration_ms": 800}
+
+        async def session() -> dict:
+            async with _Realtime(f"{both_modes.ws}?intent=transcription") as live:
+                created = await live.event()
+                assert created["type"].endswith("session.created"), created
+                # Only a streaming engine ends turns itself.
+                await live.send(_openai_session_update(server_vad, language=None))
+                updated = await live.event()
+                assert updated["type"].endswith("session.updated"), updated
+                await live.append(pcm24)
+                await live.append(b"\x00\x00" * 24000 * 2)
+                turn = await live.turn()
+                turn["mode"] = created["session"]["mode"]
+                return turn
+
+        for _ in range(self.ROUNDS):
+            turn = asyncio.run(session())
+            assert turn["mode"] == "streaming"
+            assert len(_words(turn["transcript"])) >= 3, turn
+
+    def test_an_rpc_goes_where_its_method_is_served(
+        self, both_modes: _Server, audio: str, pcm: Tuple[bytes, int]
+    ) -> None:
+        grpc = pytest.importorskip("grpc")
+        pytest.importorskip("grpc_tools")
+        from benchmarks.asrbench.backends import grpc_speech
+
+        pb, pb_grpc = grpc_speech.stubs()
+        samples, rate = pcm
+        config = grpc_speech.recognition_config(pb, "LINEAR16", rate)
+        unary = pb.RecognizeRequest(config=config, audio=pb.RecognitionAudio(content=samples))
+
+        def stream():
+            yield pb.StreamingRecognizeRequest(
+                streaming_config=pb.StreamingRecognitionConfig(config=config, interim_results=True)
+            )
+            step = rate // 5 * 2  # 200 ms of 16-bit samples
+            for start in range(0, len(samples), step):
+                yield pb.StreamingRecognizeRequest(audio_content=samples[start : start + step])
+
+        with grpc.insecure_channel(both_modes.grpc, options=grpc_speech.CHANNEL_OPTIONS) as channel:
+            stub = pb_grpc.SpeechStub(channel)
+            for _ in range(self.ROUNDS):
+                # One client connection carries both kinds.
+                response = stub.Recognize(unary, timeout=120.0)
+                text = " ".join(r.alternatives[0].transcript for r in response.results)
+                assert _words(text) == both_modes.reference(audio)
+                responses = list(stub.StreamingRecognize(stream(), timeout=120.0))
+                finals = [r for resp in responses for r in resp.results if r.is_final]
+                interim = [r for resp in responses for r in resp.results if not r.is_final]
+                assert finals, responses
+                # An offline engine answers a stream with its final alone.
+                assert interim, "no interim result: the stream was not served live"
 
 
 KEY = "e2e-s3cret-key"

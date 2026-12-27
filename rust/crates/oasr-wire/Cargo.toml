@@ -7,6 +7,12 @@ description = "Shared type definitions for the OASR engine boundary (Cmd/Event/E
 
 [dependencies]
 serde = { workspace = true }
+# `request_id`: the header, the layer both front-ends wear, and the span.
+http = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+tokio = { workspace = true }

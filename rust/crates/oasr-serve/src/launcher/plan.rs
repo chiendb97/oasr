@@ -6,6 +6,37 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// The mode a replica serves in, which decides the requests it is sent: an
+/// offline engine answers uploads, a streaming one sessions and streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Offline,
+    Streaming,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Offline => "offline",
+            Mode::Streaming => "streaming",
+        }
+    }
+}
+
+impl std::str::FromStr for Mode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s {
+            "offline" => Ok(Mode::Offline),
+            "streaming" => Ok(Mode::Streaming),
+            other => Err(format!("{other:?} is not `offline` or `streaming`")),
+        }
+    }
+}
 
 /// One replica process the launcher keeps running.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +46,31 @@ pub struct ReplicaSpec {
     /// What the replica's `CUDA_VISIBLE_DEVICES` is set to: the physical
     /// device (an ordinal or a UUID), and its `gpu` label.
     pub device: String,
+    /// Its place among the replicas on its device, 0 first: the order they
+    /// are first started in ([`rank_by_device`]).
+    pub device_rank: usize,
+    /// The `--replica-set` it belongs to; 0 when there are none.
+    pub set: usize,
+    /// Its set's flags, as the variables the replica reads them from.
+    pub env: Vec<(String, String)>,
+    /// The mode its set names, when it names one.  What the replica reports
+    /// once it is up is the authority; this is what the router assumes until
+    /// then, so a mixed set of replicas is routed as one from the first request.
+    pub declared_mode: Option<Mode>,
+}
+
+impl ReplicaSpec {
+    /// A replica of no set: started with the launcher's own flags alone.
+    pub fn on(index: usize, device: impl Into<String>) -> Self {
+        Self {
+            index,
+            device: device.into(),
+            device_rank: 0,
+            set: 0,
+            env: Vec::new(),
+            declared_mode: None,
+        }
+    }
 }
 
 /// The replicas for `--gpus` and `--processes-per-gpu`, GPU-major.
@@ -86,13 +142,25 @@ pub fn plan_replicas(
             None => ordinal.to_string(),
         };
         for _ in 0..per_gpu {
-            replicas.push(ReplicaSpec {
-                index: replicas.len(),
-                device: device.clone(),
-            });
+            replicas.push(ReplicaSpec::on(replicas.len(), device.clone()));
         }
     }
     Ok(replicas)
+}
+
+/// Number each replica among those sharing its device, in replica order.
+///
+/// Replicas on one GPU start one after another, each sizing its pools from the
+/// memory then free, so the order decides who gets what.  With sets that
+/// differ it has to be the order they were written in, not whichever
+/// supervisor task ran first.
+pub fn rank_by_device(replicas: &mut [ReplicaSpec]) {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for replica in replicas {
+        let rank = seen.entry(replica.device.clone()).or_insert(0);
+        replica.device_rank = *rank;
+        *rank += 1;
+    }
 }
 
 /// The number of GPUs `nvidia-smi` lists (MIG instances are listed indented
@@ -120,10 +188,22 @@ pub fn count_gpus_with_nvidia_smi() -> Result<usize> {
 const LAUNCHER_FLAGS: &[&str] = &[
     "--gpus",
     "--processes-per-gpu",
+    "--replica-set",
     "--http-bind",
     "--grpc-bind",
     "--report-bound-addrs",
 ];
+
+/// The variables of the launcher's flags that a replica would otherwise
+/// inherit, since every flag can also be set through the environment.  A
+/// replica that read `OASR_GPUS` would be a launcher itself, and start replicas
+/// of its own.  The two binds need no entry: a replica is given both on its
+/// command line, which wins over the variable.
+pub fn launcher_env() -> impl Iterator<Item = String> {
+    ["--gpus", "--processes-per-gpu", "--replica-set"]
+        .into_iter()
+        .map(crate::config::env_name)
+}
 
 /// A replica's arguments: the launcher's own (`argv` less the program name)
 /// without the launcher's flags, then a loopback bind on port 0 for both
@@ -268,6 +348,50 @@ mod tests {
         assert!(!cli.launches_replicas());
         assert_eq!(cli.http_bind, "127.0.0.1:0".parse().unwrap());
         assert_eq!(cli.max_batch_size, Some(64));
+    }
+
+    #[test]
+    fn replicas_are_ranked_among_those_on_their_device() {
+        let mut replicas: Vec<ReplicaSpec> = ["0", "1", "0", "0", "1"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, device)| ReplicaSpec::on(i, device))
+            .collect();
+        rank_by_device(&mut replicas);
+        let ranks: Vec<usize> = replicas.iter().map(|r| r.device_rank).collect();
+        assert_eq!(ranks, [0, 0, 1, 2, 1]);
+    }
+
+    #[test]
+    fn a_replica_is_not_given_the_sets() {
+        let argv = os(&[
+            "oasr-server",
+            "--replica-set",
+            "gpus=0 service-mode=offline",
+            "--replica-set=gpus=1 service-mode=streaming",
+            "--dtype",
+            "float16",
+        ]);
+        let args = replica_args(&argv, std::path::Path::new("/run/r.json"));
+        assert!(!args
+            .iter()
+            .any(|a| a.to_string_lossy().contains("replica-set")));
+        assert!(!args
+            .iter()
+            .any(|a| a.to_string_lossy().contains("service-mode")));
+        assert_eq!(args[..2], os(&["--dtype", "float16"])[..]);
+        assert!(launcher_env().any(|name| name == "OASR_REPLICA_SET"));
+    }
+
+    #[test]
+    fn a_mode_is_one_of_two_words() {
+        assert_eq!("offline".parse::<Mode>(), Ok(Mode::Offline));
+        assert_eq!("streaming".parse::<Mode>(), Ok(Mode::Streaming));
+        assert!("auto".parse::<Mode>().is_err());
+        assert_eq!(
+            serde_json::to_string(&Mode::Streaming).unwrap(),
+            "\"streaming\""
+        );
     }
 
     #[test]

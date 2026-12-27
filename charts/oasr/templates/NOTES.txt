@@ -1,0 +1,17 @@
+OASR is starting with the model {{ .Values.model }}.
+
+The first start downloads the checkpoint and compiles kernels for the GPU, for
+several minutes.  The pod is Running and not Ready until that is done:
+
+  kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "oasr.fullname" . }} --timeout=20m
+
+Then, from a machine with kubectl:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "oasr.fullname" . }} 8080:{{ .Values.service.http }}
+  curl http://127.0.0.1:8080/v1/audio/transcriptions -F file=@audio.wav -F model=default{{ if (include "oasr.apiKeySecret" .) }} \
+    -H "Authorization: Bearer $(kubectl -n {{ .Release.Namespace }} get secret {{ include "oasr.apiKeySecret" . }} -o jsonpath='{.data.{{ .Values.apiKey.key }}}' | base64 -d)"{{ end }}
+{{- if not (include "oasr.apiKeySecret" .) }}
+
+This server has no API key: anyone who reaches the Service can use it.  Set
+apiKey.existingSecret before exposing it beyond the cluster.
+{{- end }}

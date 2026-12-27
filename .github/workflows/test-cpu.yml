@@ -79,6 +79,18 @@ jobs:
       # import guard, with this job still green.  Re-derive it the same way when
       # the suite's size changes deliberately (the count is this step's
       # "coverage floor:" line), and never to make a red run green.
+      # The stable Python API against the record of the branch this merges
+      # into: a break needs a deprecation in oasr/_api.py whose release has
+      # come.  The suite below compares the code with this branch's own record,
+      # which a pull request can edit; it cannot edit the base's.
+      - name: Stable API against the base branch
+        if: github.event_name == 'pull_request'
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+          python scripts/public_api.py --base FETCH_HEAD
+
       - name: pytest
         env:
           PYTHONPATH: ${{ github.workspace }}

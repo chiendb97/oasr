@@ -13,7 +13,7 @@ use oasr_metrics::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::plan::ReplicaSpec;
+use super::plan::{Mode, ReplicaSpec};
 
 /// What a replica reports once both its listeners are bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,11 +23,18 @@ pub struct BoundAddrs {
     pub pid: u32,
     pub http: SocketAddr,
     pub grpc: SocketAddr,
+    /// The mode its engine was built for: the engine's answer, which can
+    /// differ from the flag (`auto`, or a decode family with one mode).
+    #[serde(default)]
+    pub mode: Option<Mode>,
 }
 
 pub struct Replica {
     pub spec: ReplicaSpec,
     addrs: Mutex<Option<BoundAddrs>>,
+    /// The last mode known for it: what its set names until it reports, and
+    /// what it reported from then on, across restarts.
+    mode: Mutex<Option<Mode>>,
     ready: AtomicBool,
     inflight: AtomicUsize,
     ready_gauge: Gauge,
@@ -46,6 +53,7 @@ impl Replica {
             ready_gauge: metrics::gauge!(ROUTER_REPLICA_READY, &labels),
             inflight_gauge: metrics::gauge!(ROUTER_REPLICA_IN_FLIGHT, &labels),
             restarts: metrics::counter!(ROUTER_REPLICA_RESTARTS, &labels),
+            mode: Mutex::new(spec.declared_mode),
             spec,
             addrs: Mutex::new(None),
             ready: AtomicBool::new(false),
@@ -63,9 +71,23 @@ impl Replica {
 
     pub fn set_addrs(&self, addrs: Option<BoundAddrs>) {
         *self.addrs.lock().unwrap_or_else(|e| e.into_inner()) = addrs;
-        if addrs.is_none() {
-            self.set_ready(false);
+        match addrs {
+            Some(BoundAddrs {
+                mode: Some(mode), ..
+            }) => {
+                *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = Some(mode);
+            }
+            Some(_) => {}
+            None => {
+                self.set_ready(false);
+            }
         }
+    }
+
+    /// The mode this replica serves in, as far as it is known: reported, else
+    /// named by its set, else unknown.  A restart does not forget it.
+    pub fn mode(&self) -> Option<Mode> {
+        *self.mode.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Where to send a request, if this replica takes requests now.
@@ -116,10 +138,7 @@ mod tests {
     use super::*;
 
     pub fn spec(index: usize) -> ReplicaSpec {
-        ReplicaSpec {
-            index,
-            device: index.to_string(),
-        }
+        ReplicaSpec::on(index, index.to_string())
     }
 
     #[test]
@@ -141,6 +160,7 @@ mod tests {
             pid: 1,
             http: "127.0.0.1:1".parse().unwrap(),
             grpc: "127.0.0.1:2".parse().unwrap(),
+            mode: None,
         };
         assert!(r.set_ready(true));
         assert_eq!(r.routable(), None, "ready but not bound");

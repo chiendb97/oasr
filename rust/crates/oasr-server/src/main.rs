@@ -12,11 +12,11 @@
 //! dependency below).
 
 use anyhow::Result;
-use clap::Parser;
 use oasr_serve::{Cli, SelfCommand};
 
 fn main() -> Result<()> {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let cli = Cli::parse_from(&argv);
+    // `--help`, `--version` and a parse error print and end the process.
+    let cli = Cli::try_from_argv(&argv).unwrap_or_else(|e| e.exit());
     oasr_serve::run(cli, argv, SelfCommand::current_exe()?)
 }

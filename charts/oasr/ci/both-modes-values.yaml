@@ -1,0 +1,14 @@
+# Both modes of one model in one pod, on its one GPU: the server becomes a
+# launcher with an offline and a streaming replica behind the pod's ports.
+model: /models/conformer
+config:
+  replica-set: "service-mode=offline; service-mode=streaming max-num-blocks=2048"
+extraVolumes:
+  - name: models
+    persistentVolumeClaim:
+      claimName: models
+      readOnly: true
+extraVolumeMounts:
+  - name: models
+    mountPath: /models
+    readOnly: true

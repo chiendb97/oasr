@@ -13,6 +13,8 @@ from __future__ import annotations
 import logging
 from typing import Callable, Dict, List
 
+from oasr import _plugins
+
 from .base import Tokenizer, TokenizerSpec
 
 logger = logging.getLogger(__name__)
@@ -42,6 +44,9 @@ def _ensure_builtins() -> None:
         import oasr.tokenizers.whisper  # noqa: F401
     if "funasr_char" not in _REGISTRY:
         import oasr.tokenizers.funasr_char  # noqa: F401
+    # After the built-ins, so a plugin that registers a built-in's kind is the
+    # last write and wins, as `register_tokenizer` says.
+    _plugins.load(_plugins.AXES["tokenizer"].group)
 
 
 def list_tokenizers() -> List[str]:

@@ -40,6 +40,8 @@ class _Stub(BaseHTTPRequestHandler):
     last = {}
     #: Set by a test to force an error response.
     fail_with = None
+    #: Set by a test: the ``x-request-id`` every response carries.
+    request_id = None
 
     def log_message(self, *args):  # noqa: D102 - silence the default stderr spam
         pass
@@ -48,6 +50,8 @@ class _Stub(BaseHTTPRequestHandler):
         payload = body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        if _Stub.request_id is not None:
+            self.send_header("x-request-id", _Stub.request_id)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -129,6 +133,7 @@ def _multipart_fields(raw: bytes) -> dict:
 def server():
     _Stub.last = {}
     _Stub.fail_with = None
+    _Stub.request_id = None
     httpd = HTTPServer(("127.0.0.1", 0), _Stub)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -267,6 +272,31 @@ class TestResponseHandling:
         )
         with pytest.raises(OASRClientError, match="busy"):
             OASRClient(server).transcribe(wav)
+
+    def test_a_failure_names_its_request(self, server, wav):
+        """The id is the one thing the caller and the server's log both hold."""
+        _Stub.fail_with = (500, json.dumps({"error": {"message": "the engine failed"}}))
+        _Stub.request_id = "5f2c9d0e1a3b4c6d8e7f001122334455"
+        with pytest.raises(OASRClientError, match="the engine failed") as exc:
+            OASRClient(server).transcribe(wav)
+        assert exc.value.request_id == "5f2c9d0e1a3b4c6d8e7f001122334455"
+        assert "request id 5f2c9d0e1a3b4c6d8e7f001122334455" in str(exc.value)
+
+    def test_a_transcription_names_its_request(self, server, wav):
+        _Stub.request_id = "from-the-header"
+        client = OASRClient(server)
+        # A document has no field to carry an id in: the header is the only place.
+        assert client.transcribe(wav, response_format="text").request_id == "from-the-header"
+        assert client.transcribe(wav).request_id == "from-the-header"
+        # A body that names the request is the route's own answer.
+        assert client.transcribe(wav, response_format="verbose_json").request_id == "rid-1"
+
+    def test_a_server_without_request_ids_changes_nothing(self, server, wav):
+        _Stub.fail_with = (400, json.dumps({"error": {"message": "no"}}))
+        with pytest.raises(OASRClientError) as exc:
+            OASRClient(server).transcribe(wav)
+        assert exc.value.request_id is None
+        assert "request id" not in str(exc.value)
 
     def test_an_unreachable_server_says_so_without_a_status(self, wav):
         with pytest.raises(OASRClientError, match="could not reach") as exc:

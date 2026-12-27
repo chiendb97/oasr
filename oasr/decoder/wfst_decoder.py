@@ -69,10 +69,17 @@ _RESCUABLE = OVERFLOW_CAND | OVERFLOW_HASH | OVERFLOW_ARENA | OVERFLOW_CLAIMS | 
 
 @functools.cache
 def _get_module():
-    """Return the JIT-compiled WFST decoder module (compiled on first use)."""
+    """Return the WFST decoder module: precompiled, cached, or compiled on first use.
+
+    The pinned module, through the lifecycle every kernel module follows; where
+    it cannot be had -- nothing precompiled for this architecture and
+    ``OASR_DISABLE_JIT`` set -- its portable build, which is the same sources
+    and the same kernels for several architectures (:mod:`oasr.jit.fallback`).
+    """
+    from oasr.jit import fallback
     from oasr.jit.wfst_decoder import gen_wfst_decoder_module
 
-    return gen_wfst_decoder_module().build_and_load()
+    return fallback.load_module("wfst_decoder", gen_wfst_decoder_module())
 
 
 def _resolve_graph_image(fst: str) -> str:

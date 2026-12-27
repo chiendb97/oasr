@@ -5,12 +5,20 @@
 //! One engine per process, one process per GPU: the engine config is read like
 //! `engine_worker.py` did (optional JSON file + flag overrides), and `--gpus`
 //! has this same command line start one replica per GPU (`crate::launcher`).
+//!
+//! Every flag is also an environment variable, named after it: `--max-batch-size`
+//! is `OASR_MAX_BATCH_SIZE`.  A flag on the command line wins over its variable,
+//! and the variable over the default, so a container or a chart configures the
+//! server without composing an argv.  [`Cli::try_from_argv`] is the parser both
+//! entry points use; a test holds every flag to the naming rule.
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Context, Result};
-use clap::Parser;
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use oasr_asr::DecodePool;
 use serde_json::{Map, Number, Value};
 
@@ -23,10 +31,10 @@ use serde_json::{Map, Number, Value};
 pub struct Cli {
     // ---- Engine config (mirror EngineConfig essentials) ----
     /// Required: WeNet checkpoint directory.
-    #[arg(long)]
+    #[arg(long, env = "OASR_CKPT_DIR")]
     pub ckpt_dir: Option<PathBuf>,
     /// torch.dtype string ("float16" | "bfloat16" | "float32").
-    #[arg(long, default_value = "bfloat16")]
+    #[arg(long, env = "OASR_DTYPE", default_value = "bfloat16")]
     pub dtype: String,
     /// Service mode — the engine runs in exactly one mode per lifecycle.
     /// "streaming" accepts chunk-by-chunk requests via the gRPC
@@ -36,10 +44,10 @@ pub struct Cli {
     /// "auto" (default) lets the checkpoint decide: streaming when its encoder
     /// and the decode family can stream, offline otherwise (Whisper, Paraformer,
     /// a speech-LLM, attention rescoring).  The mode chosen is logged at start-up.
-    #[arg(long, default_value = "auto")]
+    #[arg(long, env = "OASR_SERVICE_MODE", default_value = "auto")]
     pub service_mode: String,
     /// Optional: max batch size override.
-    #[arg(long)]
+    #[arg(long, env = "OASR_MAX_BATCH_SIZE")]
     pub max_batch_size: Option<u32>,
     /// Number of engine workers to run behind the request router — each a full
     /// `ASREngine` with its own scheduler, KV pool and CUDA graphs.  Requests are
@@ -53,10 +61,10 @@ pub struct Cli {
     /// for **one** worker's `--max-batch-size`; it is not divided for you, and a
     /// pool too small for its batch truncates every stream (see the engine's
     /// startup warning).
-    #[arg(long, default_value = "1")]
+    #[arg(long, env = "OASR_ENGINE_WORKERS", default_value = "1")]
     pub engine_workers: u32,
     /// Encoder chunk size (frames).
-    #[arg(long)]
+    #[arg(long, env = "OASR_CHUNK_SIZE")]
     pub chunk_size: Option<u32>,
     /// Streaming: physical blocks in the shared paged KV pool.  Unset (or `0`)
     /// **derives it from free VRAM** at startup (the engine's default,
@@ -70,7 +78,7 @@ pub struct Cli {
     /// ~41 s at a batch of 32.  An oversized pool OOMs at startup, so deriving is
     /// how one config moves between a 24 GB and an 80 GB card.  Inert in
     /// `--service-mode offline`, which allocates no pool.
-    #[arg(long)]
+    #[arg(long, env = "OASR_MAX_NUM_BLOCKS")]
     pub max_num_blocks: Option<u32>,
     /// Share of the device the engine may occupy in total — weights, caches and
     /// activations together — when it derives a capacity from VRAM
@@ -78,36 +86,36 @@ pub struct Cli {
     /// `--decode-kv-budget-gib`).  Engine default 0.90; the unspent remainder is
     /// headroom for CUDA-graph pools, AR prefill transients and allocator
     /// fragmentation.
-    #[arg(long)]
+    #[arg(long, env = "OASR_GPU_MEMORY_UTILIZATION")]
     pub gpu_memory_utilization: Option<f64>,
     /// Decoder type: `ctc_cuda` (GPU CTC beam, engine default) or `ctc_wfst`
     /// (in-tree GPU WFST beam search). Forwarded verbatim to the Python
     /// `EngineConfig.decoder_type`.
-    #[arg(long)]
+    #[arg(long, env = "OASR_DECODER_TYPE")]
     pub decoder_type: Option<String>,
     /// WFST decoding graph for `--decoder-type ctc_wfst`: a prebuilt `.img`
     /// image or a k2 `HLG.pt` (exported + cached on first use). Forwarded to
     /// `EngineConfig.fst_path`.
-    #[arg(long)]
+    #[arg(long, env = "OASR_FST_PATH")]
     pub fst_path: Option<String>,
     /// Decode-method selection among the checkpoint's capabilities (e.g.
     /// `ctc_aed_rescoring` on a U2++ hybrid, `llm` on a speech-LLM).  Unset
     /// runs the model's default decode family.  Forwarded to
     /// `EngineConfig.decode_method`; the engine validates the name against
     /// `model.capabilities` at startup.
-    #[arg(long)]
+    #[arg(long, env = "OASR_DECODE_METHOD")]
     pub decode_method: Option<String>,
     /// Speech-LLM only: the user prompt placed in the checkpoint's chat
     /// template next to the audio.  Unset uses the checkpoint's default ASR
     /// prompt.  Forwarded to `EngineConfig.llm_prompt`; per-request `prompt`
     /// decoding options override it.
-    #[arg(long)]
+    #[arg(long, env = "OASR_LLM_PROMPT")]
     pub llm_prompt: Option<String>,
     /// AR generation length cap per request (AED / LLM decode families).
     /// Engine default 448.  Per-request `max_new_tokens` decoding options can
     /// lower it, not raise it: the decoder-KV pool and the admission budget
     /// are sized for this value.
-    #[arg(long)]
+    #[arg(long, env = "OASR_MAX_NEW_TOKENS")]
     pub max_new_tokens: Option<u32>,
     /// Ceiling on total decoder-KV bytes across in-flight AR requests, in GiB.
     ///
@@ -117,7 +125,7 @@ pub struct Cli {
     /// preallocates all of it.  Unset **derives** the ceiling from free device memory
     /// (see `--gpu-memory-utilization`); pass `0` to turn the byte budget off
     /// and leave the slot cap as the only limit.
-    #[arg(long)]
+    #[arg(long, env = "OASR_DECODE_KV_BUDGET_GIB")]
     pub decode_kv_budget_gib: Option<f64>,
     /// Streaming: recycle the oldest KV block when a stream reaches its cache
     /// ceiling, instead of finalising it with `finish_reason="length"`.
@@ -125,7 +133,7 @@ pub struct Cli {
     /// Makes streaming memory bounded by construction and lets a stream run
     /// indefinitely.  Off by default because it changes the attention span of
     /// long streams.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, env = "OASR_RECYCLE_STREAMING_HISTORY", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new())]
     pub recycle_streaming_history: bool,
     /// Decode audio longer than a fixed-window frontend supports by splitting
     /// it into windows and stitching the transcripts instead of rejecting it.
@@ -138,16 +146,20 @@ pub struct Cli {
     /// On by default for a model with a fixed window (Whisper, Qwen2-Audio),
     /// where a longer file used to be refused; `--long-form false` restores
     /// the refusal.  `--long-form` alone means `true`.
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(long, env = "OASR_LONG_FORM", num_args = 0..=1, default_missing_value = "true", value_parser = clap::builder::BoolishValueParser::new())]
     pub long_form: Option<bool>,
     /// Deprecated and ignored: long-form windows are cut in pauses and share
     /// no audio.  Still accepted, so an existing command line keeps working;
     /// the engine logs a warning when it is given.
-    #[arg(long)]
+    #[arg(long, env = "OASR_LONG_FORM_OVERLAP_SECONDS")]
     pub long_form_overlap_seconds: Option<f64>,
     /// Repeatable `--decode-option k=v`, typed and validated against the active
     /// family's declared options during engine construction.
-    #[arg(long = "decode-option", value_name = "KEY=VALUE")]
+    #[arg(
+        long = "decode-option",
+        env = "OASR_DECODE_OPTION",
+        value_name = "KEY=VALUE"
+    )]
     pub decode_option: Vec<String>,
     /// Voice activity: `off` (default), `observe`, `endpoint` or `segment`.
     ///
@@ -160,37 +172,37 @@ pub struct Cli {
     /// run ahead of the encoder (`--vad-backend silero` or `energy`); the engine
     /// refuses the combination at construction otherwise rather than silently
     /// labelling.
-    #[arg(long)]
+    #[arg(long, env = "OASR_VAD_MODE")]
     pub vad_mode: Option<String>,
     /// Which detector to run.  Unset means "the running decode family's own"
     /// — a CTC head already produces a per-frame blank posterior, so the common
     /// case needs no second model.  Named detectors are registry keys:
     /// `silero` (the neural one, needs `--vad-model-dir`), `energy` (the
     /// dependency-free baseline), `ctc_blank`, ...
-    #[arg(long)]
+    #[arg(long, env = "OASR_VAD_BACKEND")]
     pub vad_backend: Option<String>,
     /// Checkpoint directory for a detector that has weights — `silero` is the
     /// one that has them, and it is refused at construction without this rather
     /// than run with an uninitialised network.
-    #[arg(long)]
+    #[arg(long, env = "OASR_VAD_MODEL_DIR")]
     pub vad_model_dir: Option<String>,
     /// Where the detector runs; unset follows the engine, except for the offline
     /// splitter, which stays on the CPU so it does not synchronise the device on
     /// the admitting thread.
-    #[arg(long)]
+    #[arg(long, env = "OASR_VAD_DEVICE")]
     pub vad_device: Option<String>,
     /// Repeatable `--vad-option k=v` for the tuning knobs (`threshold`,
     /// `min_silence_ms`, `speech_pad_ms`, ...), typed by the engine from the
     /// declared field.  Same split as `--decode-method` / `--decode-option`:
     /// flags select, options tune, so a new knob never adds a flag.
-    #[arg(long = "vad-option", value_name = "KEY=VALUE")]
+    #[arg(long = "vad-option", env = "OASR_VAD_OPTION", value_name = "KEY=VALUE")]
     pub vad_option: Vec<String>,
     /// Quantize the model's GEMMs at load: a scheme name such as `int8_w8a8`
     /// or `fp8_w8a8` (online round-to-nearest W8A8 on an fp checkpoint; fp8
     /// needs sm89+). Omit to follow the
     /// checkpoint: a checkpoint written by `oasr quantize` is served quantized
     /// without this flag.
-    #[arg(long)]
+    #[arg(long, env = "OASR_QUANTIZATION")]
     pub quantization: Option<String>,
     /// Extra quantization setting, `key=value`, repeatable (e.g.
     /// `ignore=ctc.*`, `module_types=linear,pointwise_conv`,
@@ -200,10 +212,14 @@ pub struct Cli {
     /// full-precision checkpoint; `kv_cache` stands alone. Convolutions
     /// (`conv1d` / `conv2d`) need a calibrated checkpoint from
     /// `oasr quantize --module-types`.
-    #[arg(long = "quantization-option", value_name = "KEY=VALUE")]
+    #[arg(
+        long = "quantization-option",
+        env = "OASR_QUANTIZATION_OPTION",
+        value_name = "KEY=VALUE"
+    )]
     pub quantization_option: Vec<String>,
     /// Maximum incremental decoder steps per tick; bounds dispatcher starvation.
-    #[arg(long)]
+    #[arg(long, env = "OASR_DECODE_STEPS_PER_TICK")]
     pub decode_steps_per_tick: Option<u32>,
     /// Incremental (AED / LLM) decode: wall-clock cap on one tick's decode phase,
     /// in milliseconds.  The step cap above bounds work, not time, and step cost
@@ -211,32 +227,32 @@ pub struct Cli {
     /// cancel latency, admission latency and the streaming-partial interval —
     /// the dispatcher holds the GIL for a whole tick.  Engine default 25;
     /// 0 disables (step cap only).
-    #[arg(long)]
+    #[arg(long, env = "OASR_MAX_TICK_MS")]
     pub max_tick_ms: Option<f64>,
     /// Incremental (AED / LLM) decode: hold a thin waiting queue this many
     /// milliseconds so near-simultaneous arrivals prefill as **one** decode
     /// batch.  Groups can merge after prefill, so this window primarily avoids
     /// the merge copy and an extra encoder/prefill pass.  Trades first-token
     /// latency for throughput; engine default 0 (off).
-    #[arg(long)]
+    #[arg(long, env = "OASR_DECODE_ADMIT_WINDOW_MS")]
     pub decode_admit_window_ms: Option<f64>,
     /// Incremental (AED / LLM) decode: max AR requests in flight before
     /// new-batch admission pauses.  Unset defaults to the engine's
     /// max_batch_size.
-    #[arg(long)]
+    #[arg(long, env = "OASR_MAX_DECODE_SLOTS")]
     pub max_decode_slots: Option<u32>,
     /// Offline only: overlap per-request admission prep (waveform load, scale,
     /// frame stamp) with the GPU ``step()`` on a daemon prep thread.  Helps at
     /// high concurrency (a deep backlog to pipeline); can slightly regress at
     /// low concurrency due to GIL contention, so it is opt-in.  No effect in
     /// streaming mode.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, env = "OASR_OVERLAP_ADMIT", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new())]
     pub overlap_admit: bool,
     /// Preferred batch sizes (comma-separated, e.g. `1,4,16,32,64`).  Drives
     /// the encoder CUDA-Graph pre-warm so the first request at each B value
     /// replays a captured graph instead of triggering capture mid-traffic.
     /// Values must be <= max_batch_size; the engine dedupes/sorts internally.
-    #[arg(long, value_delimiter = ',', num_args = 1..)]
+    #[arg(long, env = "OASR_PREFERRED_BATCH_SIZES", value_delimiter = ',', num_args = 1..)]
     pub preferred_batch_sizes: Option<Vec<u32>>,
     /// Offline scheduling policy.  ``"window"`` (engine default) length-sorts
     /// batches within the oldest ``max_batch_size * 4`` requests, always
@@ -244,7 +260,7 @@ pub struct Cli {
     /// ``max_offline_pad_ratio`` as the safety cap; ``"fcfs"`` is strict FIFO
     /// with no bucketing (bigger batches under HTTP-trickle admission but more
     /// padded compute waste); ``"sjf"`` is shortest-job-first.
-    #[arg(long)]
+    #[arg(long, env = "OASR_SCHEDULE_POLICY")]
     pub schedule_policy: Option<String>,
     /// Padded-waste ratio cap for the length-aware policies (window, bucket,
     /// sjf): a candidate is rejected if adding it would push
@@ -252,41 +268,41 @@ pub struct Cli {
     /// is 4.0; raise to 8-16 for service workloads where the per-batch padding
     /// cost is much smaller than the per-batch dispatch overhead — directly
     /// grows per-step batches from 10-20 to 30-60 on mixed-length traffic.
-    #[arg(long)]
+    #[arg(long, env = "OASR_MAX_OFFLINE_PAD_RATIO")]
     pub max_offline_pad_ratio: Option<f64>,
     /// Offline length-aware batching: hard cap on **padded** input frames per
     /// micro-batch (``max_len * batch_size`` in pre-subsampling frames).  Unset
     /// bounds each micro-batch solely by ``max_batch_size``.  Exact-equivalent
     /// to the padded forward — only batch composition changes — so it trims
     /// padded GPU waste on mixed-length offline traffic without accuracy drift.
-    #[arg(long)]
+    #[arg(long, env = "OASR_MAX_BATCH_FRAMES")]
     pub max_batch_frames: Option<u32>,
     /// Offline length-bucket tolerance: group requests so ``min_len/max_len >=
     /// this`` within a batch.  ``0`` disables (engine default), relying solely
     /// on ``max_offline_pad_ratio``.
-    #[arg(long)]
+    #[arg(long, env = "OASR_LENGTH_BUCKET_RATIO")]
     pub length_bucket_ratio: Option<f64>,
     /// Max seconds a waiting request may sit before it is force-admitted even
     /// without an ideal length-bucket peer (starvation bound).  Engine default
     /// 0.2.
-    #[arg(long)]
+    #[arg(long, env = "OASR_MAX_WAIT_TIME")]
     pub max_wait_time: Option<f64>,
     /// Streaming: when true (engine default) admission length-sorts the waiting
     /// queue so each batched paged forward is length-similar.  Pass ``false``
     /// for ``schedule_policy``-ordered admission (lower per-stream latency, more
     /// padded compute).
-    #[arg(long)]
+    #[arg(long, env = "OASR_STREAMING_COHORT_ADMIT", value_parser = clap::builder::BoolishValueParser::new())]
     pub streaming_cohort_admit: Option<bool>,
     /// Streaming: capture the CTC decode step into a per-state CUDA graph.
     /// Engine default false (the per-non-blank D2H of log-prob slices outweighs
     /// the launch saving at production scale); enable for small-B / many-short-
     /// utterance deployments.
-    #[arg(long)]
+    #[arg(long, env = "OASR_USE_CTC_CUDA_GRAPHS", value_parser = clap::builder::BoolishValueParser::new())]
     pub use_ctc_cuda_graphs: Option<bool>,
     /// Streaming: capture the batched fbank/mfcc feature extraction into a CUDA
     /// graph per B bucket.  Engine default false; enable for fixed preferred-B
     /// deployments where the launch saving beats the per-replay copy.
-    #[arg(long)]
+    #[arg(long, env = "OASR_USE_FEATURE_CUDA_GRAPHS", value_parser = clap::builder::BoolishValueParser::new())]
     pub use_feature_cuda_graphs: Option<bool>,
     /// Offline: when the encoder forward is captured into CUDA graphs.
     /// `startup` (the server's default in offline mode) captures the whole plan
@@ -294,49 +310,49 @@ pub struct Cli {
     /// to 32 and lengths to 35 s -- before serving and never while serving: a
     /// batch pads up to the nearest captured shape, or runs eager when none
     /// holds it.  `lazy` captures a shape the first time traffic brings it.
-    #[arg(long, value_parser = ["lazy", "startup"])]
+    #[arg(long, env = "OASR_OFFLINE_GRAPH_CAPTURE", value_parser = ["lazy", "startup"])]
     pub offline_graph_capture: Option<String>,
     /// Offline graph batch widths (comma-separated, e.g. `1,2,4,8,16,32`).  A
     /// batch pads up to the next one; a wider batch runs eager.  Engine
     /// default: `--preferred-batch-sizes`, else powers of two up to
     /// max_batch_size (under `startup` capture, also the widths half-way
     /// between, `1, 2, 3, 4, 6, 8, ... 48, 64`, and at most 64).
-    #[arg(long, value_delimiter = ',', num_args = 1..)]
+    #[arg(long, env = "OASR_OFFLINE_GRAPH_BATCH_SIZES", value_delimiter = ',', num_args = 1..)]
     pub offline_graph_batch_sizes: Option<Vec<u32>>,
     /// Offline graph lengths in feature frames, 100 per second at the usual
     /// 10 ms hop (comma-separated, e.g. `500,1000,2000,3500`).  A batch pads up
     /// to the smallest that holds its longest row; a longer one runs eager.
     /// Engine default: every 64 frames, up to `--offline-graph-max-frames`
     /// (lazy) or 35 s of audio (startup).
-    #[arg(long, value_delimiter = ',', num_args = 1..)]
+    #[arg(long, env = "OASR_OFFLINE_GRAPH_FRAME_BUCKETS", value_delimiter = ',', num_args = 1..)]
     pub offline_graph_frame_buckets: Option<Vec<u32>>,
     /// Longest offline graph, in feature frames, for the default 64-frame
     /// ladder of lengths (engine default 4096; the startup plan also stops at
     /// 35 s of audio).
-    #[arg(long)]
+    #[arg(long, env = "OASR_OFFLINE_GRAPH_MAX_FRAMES")]
     pub offline_graph_max_frames: Option<u32>,
     /// Streaming interim-partial cadence: ``1`` (engine default) emits a partial
     /// every step (one batched D2H read-back), ``N>1`` every N-th step, ``<=0``
     /// disables interim partials (final transcript only) for throughput.
-    #[arg(long)]
+    #[arg(long, env = "OASR_PARTIAL_DECODE_INTERVAL")]
     pub partial_decode_interval: Option<i64>,
     /// Streaming: issue the interim-partial read-back non-blocking and emit the
     /// previous step's partial (one-chunk lag) so the blocking sync leaves the
     /// critical path.  Engine default false (lowest first-token latency).
-    #[arg(long)]
+    #[arg(long, env = "OASR_OVERLAP_PARTIAL_READBACK", value_parser = clap::builder::BoolishValueParser::new())]
     pub overlap_partial_readback: Option<bool>,
     /// Streaming: extract the next step's features after issuing this step's
     /// encoder forward, so the host-side feature pack runs against the GPU
     /// instead of ahead of it.  Engine default true; costs one step of pipeline
     /// depth (~10 ms per 640 ms chunk).  Pass `false` to get the strictly
     /// serial order back.
-    #[arg(long)]
+    #[arg(long, env = "OASR_STREAMING_FEATURE_LOOKAHEAD", value_parser = clap::builder::BoolishValueParser::new())]
     pub streaming_feature_lookahead: Option<bool>,
     /// Offline: collate the next micro-batch on a side CUDA stream while the
     /// current one's encoder forward runs, so batch selection and the fbank stop
     /// sitting in front of an idle GPU.  Engine default true; one extra
     /// micro-batch of features is in flight.  Pass `false` for the serial tick.
-    #[arg(long)]
+    #[arg(long, env = "OASR_OFFLINE_COLLATE_PREFETCH", value_parser = clap::builder::BoolishValueParser::new())]
     pub offline_collate_prefetch: Option<bool>,
     /// Offline: longest single request the front-end may hand over in
     /// **page-locked** host memory, in seconds of audio.  Engine default 300.
@@ -348,28 +364,28 @@ pub struct Cli {
     /// is pinned at once is bounded by `--max-pinned-audio-total-seconds`; `0`
     /// turns the hand-off off entirely and everything falls back to ordinary
     /// heap buffers, which is the older, slower, still-correct path.
-    #[arg(long)]
+    #[arg(long, env = "OASR_MAX_PINNED_AUDIO_SECONDS")]
     pub max_pinned_audio_seconds: Option<f64>,
     /// Offline: most audio held in page-locked memory at once, across every
     /// request, in seconds.  Engine default 3600 (~230 MB at 16 kHz).  A request
     /// past it gets ordinary heap memory, and an idle engine returns the host
     /// cache's pages when it holds more than this cap could need.  `0` turns the
     /// hand-off off, like `--max-pinned-audio-seconds 0`.
-    #[arg(long)]
+    #[arg(long, env = "OASR_MAX_PINNED_AUDIO_TOTAL_SECONDS")]
     pub max_pinned_audio_total_seconds: Option<f64>,
     /// Offline: pack several utterances into one gapless varlen encoder forward
     /// instead of padding each micro-batch.  Requires ``service_mode=offline``.
-    #[arg(long)]
+    #[arg(long, env = "OASR_ENABLE_SEQUENCE_PACKING", value_parser = clap::builder::BoolishValueParser::new())]
     pub enable_sequence_packing: Option<bool>,
     /// Token budget (post-subsampling encoder frames) for one packed row when
     /// ``enable_sequence_packing`` is set.  Engine default 8192.
-    #[arg(long)]
+    #[arg(long, env = "OASR_MAX_PACKED_FRAMES")]
     pub max_packed_frames: Option<u32>,
     /// Full EngineConfig JSON file; values override individual flags above.
-    #[arg(long)]
+    #[arg(long, env = "OASR_ENGINE_CONFIG")]
     pub engine_config: Option<PathBuf>,
     /// Display label for tracing / logs (defaults to "engine").
-    #[arg(long, default_value = "engine")]
+    #[arg(long, env = "OASR_ENGINE_LABEL", default_value = "engine")]
     pub engine_label: String,
 
     // ---- Several GPUs behind one port ----
@@ -384,15 +400,34 @@ pub struct Cli {
     /// `--max-batch-size`, ...).  A replica that exits, or stops answering
     /// `/readyz` for a minute, is restarted.  Unset: one engine in this process,
     /// as before.
-    #[arg(long, value_name = "LIST|all")]
+    #[arg(long, env = "OASR_GPUS", value_name = "LIST|all")]
     pub gpus: Option<String>,
     /// Replica processes per GPU behind the router; implies `--gpus 0` when
     /// `--gpus` is unset.  Offline serving wants one (the batched forward fills
     /// the GPU); streaming is host-bound, and a second process is a second GIL.
     /// Replicas sharing a GPU start one after another, each sizing its pools
     /// from what the last left free.
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, env = "OASR_PROCESSES_PER_GPU", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub processes_per_gpu: u32,
+    /// Start replicas that differ, behind the same ports: each `--replica-set`
+    /// is a group of replicas with flags of its own, written as
+    /// space-separated `flag=value` pairs.  `gpus=` and `processes-per-gpu=`
+    /// place the set (default: `--gpus` and `--processes-per-gpu`); any other
+    /// pair is a server flag the set's replicas are started with, which must
+    /// not also be on the command line.  The use it exists for is both modes
+    /// behind one port: `--replica-set 'gpus=0 service-mode=offline'
+    /// --replica-set 'gpus=1 service-mode=streaming'` sends uploads to the
+    /// offline replicas and realtime sessions and gRPC streams to the
+    /// streaming ones.  A set may not change the model (`ckpt-dir`,
+    /// `served-model-name`, ...): requests are not routed by `model` yet.
+    /// Repeat the flag for each set; in the variable, separate sets with `;`.
+    #[arg(long, env = "OASR_REPLICA_SET", value_name = "FLAG=VALUE ...")]
+    pub replica_set: Vec<String>,
+    /// The flags given on the command line itself (not through a variable or
+    /// a default), by field name.  A `--replica-set` reads it: what is on the
+    /// command line is passed to every replica and wins there.
+    #[arg(skip)]
+    pub command_line_flags: Vec<String>,
     /// Set by the launcher on each replica: write the addresses this process
     /// bound to this file (JSON), once both listeners are up.
     #[arg(long, hide = true)]
@@ -423,9 +458,9 @@ pub struct Cli {
     /// 128, and a burst of new connections past that drops SYNs, which a client
     /// retries only after Linux's 1 s initial retransmission timeout: 256
     /// clients connecting at once cost ~200 of their requests a full second.
-    #[arg(long, default_value_t = 4096)]
+    #[arg(long, env = "OASR_LISTEN_BACKLOG", default_value_t = 4096)]
     pub listen_backlog: u32,
-    #[arg(long, default_value_t = 256)]
+    #[arg(long, env = "OASR_MAX_CONCURRENT_REQUESTS", default_value_t = 256)]
     pub max_concurrent_requests: u32,
     /// Streaming: live streams one engine worker holds beyond its slots
     /// (`--max-batch-size`) before it refuses new ones with `RESOURCE_EXHAUSTED`
@@ -434,14 +469,14 @@ pub struct Cli {
     /// saw its first partial after 3.9 s (p50) and nothing told the client why.
     /// A refusal lets a load balancer place the stream elsewhere.  The effective
     /// cap is `min(--max-concurrent-requests, slots + this)`; inert offline.
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, env = "OASR_MAX_WAITING_STREAMS", default_value_t = 16)]
     pub max_waiting_streams: u32,
     /// Largest audio payload one request may carry, in MiB.  Drives **both**
     /// the HTTP body cap and the gRPC `max_decoding_message_size`, because
     /// tonic's undeclared 4 MiB default against HTTP's 256 MiB meant the same
     /// audio was accepted on one surface and rejected on the other — and the
     /// docs recommend gRPC as the higher-throughput offline path.
-    #[arg(long, default_value_t = 256)]
+    #[arg(long, env = "OASR_MAX_AUDIO_MIB", default_value_t = 256)]
     pub max_audio_mib: usize,
     /// Longest **decoded** audio one request may carry, in seconds of audio
     /// whatever its sample rate.  0 disables.
@@ -451,7 +486,7 @@ pub struct Cli {
     /// hours of waveform, allocated before anything could notice.  The default
     /// is generous — this is a backstop against a decode bomb, not a product
     /// limit.
-    #[arg(long, default_value_t = 4 * 3600)]
+    #[arg(long, env = "OASR_MAX_AUDIO_SECONDS", default_value_t = 4 * 3600)]
     pub max_audio_seconds: u64,
     /// Most audio the server holds at once, in MiB, across every request:
     /// uploads being received plus decoded waveforms waiting for the engine.
@@ -464,7 +499,7 @@ pub struct Cli {
     /// `Retry-After` (gRPC: `RESOURCE_EXHAUSTED`) instead of being read and
     /// then refused.  A single request larger than the budget is still served,
     /// alone.
-    #[arg(long, default_value_t = 4096)]
+    #[arg(long, env = "OASR_MAX_BUFFERED_AUDIO_MIB", default_value_t = 4096)]
     pub max_buffered_audio_mib: u64,
     /// Most unary requests (HTTP `speech:recognize`, the OpenAI upload routes,
     /// gRPC `Recognize`) decoding and resampling their audio at once; the rest
@@ -475,7 +510,7 @@ pub struct Cli {
     /// health checks, metrics scrapes and stream forwards queued behind it --
     /// for all of them.  The bound is on CPU and on memory, since each decode
     /// holds its waveform at both the source and the model rate until done.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, env = "OASR_MAX_CONCURRENT_DECODES", value_parser = clap::value_parser!(u32).range(1..))]
     pub max_concurrent_decodes: Option<u32>,
     /// Names this server answers to on the OpenAI surface's `model` field.
     /// Repeatable.
@@ -484,7 +519,7 @@ pub struct Cli {
     /// pointed at `whisper-1` working after nothing but a base-URL change. Set
     /// it and an unrecognised name is a 404, as OpenAI does — worth turning on
     /// behind a router that fans out to several models.
-    #[arg(long)]
+    #[arg(long, env = "OASR_SERVED_MODEL_NAME")]
     pub served_model_name: Vec<String>,
     /// Origin allowed to call the HTTP API from a browser, repeatable; `*`
     /// allows any.
@@ -493,21 +528,21 @@ pub struct Cli {
     /// and whether an inference endpoint should be callable from any page is an
     /// operator's decision. Needed for the `examples/web` demo, which talks to
     /// the server directly.
-    #[arg(long)]
+    #[arg(long, env = "OASR_CORS_ALLOW_ORIGIN")]
     pub cors_allow_origin: Vec<String>,
     /// Deadline for a single **unary** request (HTTP `speech:recognize` and
     /// the OpenAI upload routes, `stream=true` included; gRPC `Recognize`), in
     /// seconds, time queued for an in-flight permit included.  0 disables.
     /// Streaming RPCs are bounded by `--stream-idle-timeout-secs` instead: a
     /// blanket deadline would kill healthy long-lived streams.
-    #[arg(long, default_value_t = 300)]
+    #[arg(long, env = "OASR_REQUEST_TIMEOUT_SECS", default_value_t = 300)]
     pub request_timeout_secs: u64,
     /// Abort a streaming RPC or realtime WebSocket session that has gone this
     /// long without an inbound message (before half-close / commit) or a decode
     /// event (after), in seconds.  0 disables.  Without it a client that opens
     /// a stream and vanishes without closing the connection holds an engine
     /// slot indefinitely.
-    #[arg(long, default_value_t = 300)]
+    #[arg(long, env = "OASR_STREAM_IDLE_TIMEOUT_SECS", default_value_t = 300)]
     pub stream_idle_timeout_secs: u64,
     /// Max requests the process handles concurrently, one budget shared by
     /// both listeners; excess unary ones queue (and are eventually cut off by
@@ -519,18 +554,18 @@ pub struct Cli {
     /// free.  0 disables.  Defaults to 4x `--max-concurrent-requests`, i.e.
     /// deep enough that the engine's own admission cap is what clients
     /// actually see.
-    #[arg(long)]
+    #[arg(long, env = "OASR_MAX_INFLIGHT_CONNECTIONS")]
     pub max_inflight_connections: Option<usize>,
     /// How long to let in-flight requests, streams and realtime sessions
     /// finish after a shutdown signal before what is left is cut, in seconds.
     /// The engines are stopped and joined after that.
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, env = "OASR_SHUTDOWN_GRACE_SECS", default_value_t = 10)]
     pub shutdown_grace_secs: u64,
     /// How long one engine step may run before the engine is treated as hung,
     /// in seconds.  A hung engine is not ready, and is sent nothing.  Keep it
     /// longer than the slowest step you expect: the first use of a kernel
     /// family on a cold cache compiles it inside a step, which takes minutes.
-    #[arg(long, default_value_t = 300)]
+    #[arg(long, env = "OASR_ENGINE_STALL_SECS", default_value_t = 300)]
     pub engine_stall_secs: u64,
     /// Exit, with a failure status, once no engine has been able to serve for
     /// this long, in seconds: every step it took failed, or one step has hung.
@@ -538,56 +573,169 @@ pub struct Cli {
     /// server in that state running, answering 503.  An engine whose device
     /// has stopped running kernels (a device-side assert, a lost GPU) never
     /// waits for this: the server drains and exits as soon as it is found.
-    #[arg(long, default_value_t = 60)]
+    #[arg(long, env = "OASR_ENGINE_UNREADY_EXIT_SECS", default_value_t = 60)]
     pub engine_unready_exit_secs: u64,
     /// While no request is running, run one kernel on the engine's device
     /// this often, in seconds, so that a GPU lost between requests is found
     /// before the next client finds it.  0 turns the check off.
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, env = "OASR_HEALTH_CHECK_INTERVAL_SECS", default_value_t = 10)]
     pub health_check_interval_secs: u64,
     /// Dispatcher admission coalescing window in milliseconds.  After the
     /// first envelope arrives in a tick, wait up to this long for siblings
     /// to land before stepping.  ``0`` disables (step ASAP).  Default 3 ms
     /// — empirically grows per-step batches from 10-20 to 32-64 under
     /// `asyncio.gather` HTTP bursts without a measurable p50 hit.
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, env = "OASR_ADMIT_WINDOW_MS", default_value_t = 3)]
     pub admit_window_ms: u64,
     /// Close the admission window once no admission has arrived for this many
     /// microseconds, so a lone request pays this gap rather than the whole
     /// window while a burst still coalesces.  ``0`` keeps the full window
     /// (the behaviour before this flag).  Default 500 µs.
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, env = "OASR_ADMIT_GAP_US", default_value_t = 500)]
     pub admit_gap_us: u64,
     /// Coalescing target — stop waiting early once this many envelopes
     /// have been drained.  Default 64 (matches the typical max_batch_size).
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, env = "OASR_ADMIT_THRESHOLD", default_value_t = 64)]
     pub admit_threshold: usize,
     /// Diagnostics: log a rolling per-tick dispatcher sub-stage timing
     /// breakdown (intake / admit / step / extract / route) + effective batch
     /// every ~2 s at INFO.  Off by default.  Used to decompose the
     /// service↔engine gap; needs `--log-level info`.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, env = "OASR_TRACE_DISPATCH", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new())]
     pub trace_dispatch: bool,
-    #[arg(long, default_value = "info")]
+    #[arg(long, env = "OASR_LOG_LEVEL", default_value = "info")]
     pub log_level: String,
     /// Log output format: ``text`` (default, human-readable) or ``json``
     /// (one JSON object per line, including span fields such as ``rid``, for
     /// ingestion by log aggregators).  Unknown values fall back to ``text``.
-    #[arg(long, default_value = "text")]
+    #[arg(long, env = "OASR_LOG_FORMAT", default_value = "text")]
     pub log_format: String,
     /// Write each transcript into the log line that reports its request.
     /// Off by default: the log then carries a transcript's length and none of
     /// its text, so reading the logs is not reading what was said.  Turn it on
     /// to debug a deployment whose logs are as private as its audio.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, env = "OASR_LOG_TRANSCRIPTS", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new())]
     pub log_transcripts: bool,
 }
 
+/// The flags that take `KEY=VALUE` and may be given more than once.
+const PAIR_FLAGS: &[&str] = &["decode_option", "vad_option", "quantization_option"];
+/// The other flags that may be given more than once.
+const LIST_FLAGS: &[&str] = &["served_model_name", "cors_allow_origin"];
+/// The flags whose every value is itself a list of pairs: `;` separates them
+/// in the variable.
+const SET_FLAGS: &[&str] = &["replica_set"];
+
+/// The environment variable a flag is read from: `--max-batch-size` is
+/// `OASR_MAX_BATCH_SIZE`.
+pub(crate) fn env_name(flag: &str) -> String {
+    let flag = flag.trim_start_matches('-');
+    let mut name = String::from("OASR_");
+    name.extend(flag.chars().map(|c| match c {
+        '-' => '_',
+        c => c.to_ascii_uppercase(),
+    }));
+    name
+}
+
+/// Several `KEY=VALUE` pairs out of one environment variable.
+///
+/// A comma ends a pair only where a `KEY=` follows it, so a value may hold
+/// commas of its own: `beam_size=8,suppress=1,2,blank_penalty=0.5` is three
+/// pairs.  Repeating a flag has no such rule to learn, which is why this is
+/// applied to the variable alone.
+fn split_env_pairs(value: &str) -> Vec<String> {
+    fn starts_a_pair(rest: &str) -> bool {
+        let rest = rest.trim_start();
+        let key = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+            .unwrap_or(rest.len());
+        key > 0 && rest[key..].starts_with('=')
+    }
+    let mut pairs = Vec::new();
+    let mut start = 0;
+    for (i, c) in value.char_indices() {
+        if c == ',' && starts_a_pair(&value[i + 1..]) {
+            pairs.push(&value[start..i]);
+            start = i + 1;
+        }
+    }
+    pairs.push(&value[start..]);
+    pairs
+        .into_iter()
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Several plain values out of one environment variable, comma-separated.
+fn split_env_list(value: &str) -> Vec<String> {
+    split_env_on(value, ',')
+}
+
+/// A variable holding several replica sets: `;` between them, since a set is
+/// space-separated and its values hold commas (`gpus=0,1`).
+fn split_env_sets(value: &str) -> Vec<String> {
+    split_env_on(value, ';')
+}
+
+fn split_env_on(value: &str, separator: char) -> Vec<String> {
+    value
+        .split(separator)
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 impl Cli {
+    /// Parse a command line as the server does: a flag, else its `OASR_*`
+    /// environment variable, else its default.
+    ///
+    /// `clap` reads one value from a variable.  A flag that may be repeated
+    /// takes several from its variable here: comma-separated, and for the
+    /// `KEY=VALUE` flags split only where the next pair begins
+    /// ([`split_env_pairs`]).  On the command line each of them is repeated
+    /// instead, and nothing is split.
+    pub fn try_from_argv<I, T>(argv: I) -> std::result::Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let mut command = Self::command();
+        let matches = command.try_get_matches_from_mut(argv)?;
+        let mut cli = Self::from_arg_matches(&matches).map_err(|e| e.format(&mut command))?;
+        let from_env = |flag: &str| matches.value_source(flag) == Some(ValueSource::EnvVariable);
+        for (flag, values, split) in [
+            (
+                PAIR_FLAGS[0],
+                &mut cli.decode_option,
+                split_env_pairs as fn(&str) -> Vec<String>,
+            ),
+            (PAIR_FLAGS[1], &mut cli.vad_option, split_env_pairs),
+            (PAIR_FLAGS[2], &mut cli.quantization_option, split_env_pairs),
+            (LIST_FLAGS[0], &mut cli.served_model_name, split_env_list),
+            (LIST_FLAGS[1], &mut cli.cors_allow_origin, split_env_list),
+            (SET_FLAGS[0], &mut cli.replica_set, split_env_sets),
+        ] {
+            if from_env(flag) {
+                *values = values.iter().flat_map(|v| split(v)).collect();
+            }
+        }
+        cli.command_line_flags = command
+            .get_arguments()
+            .map(|arg| arg.get_id().as_str())
+            .filter(|id| matches.value_source(id) == Some(ValueSource::CommandLine))
+            .map(str::to_string)
+            .collect();
+        Ok(cli)
+    }
+
     /// Whether this process is the launcher: it starts replicas and routes to
     /// them instead of building an engine.
     pub fn launches_replicas(&self) -> bool {
-        self.gpus.is_some() || self.processes_per_gpu > 1
+        self.gpus.is_some() || self.processes_per_gpu > 1 || !self.replica_set.is_empty()
     }
 
     /// Largest accepted audio payload in bytes (shared by both front-ends).
@@ -731,10 +879,12 @@ impl Cli {
         };
 
         if !obj.contains_key("ckpt_dir") {
-            let ck = self
-                .ckpt_dir
-                .as_ref()
-                .ok_or_else(|| anyhow!("--ckpt-dir or engine_config.ckpt_dir is required"))?;
+            let ck = self.ckpt_dir.as_ref().ok_or_else(|| {
+                anyhow!(
+                    "no checkpoint: give --ckpt-dir, set OASR_CKPT_DIR, or put ckpt_dir \
+                         in the --engine-config file"
+                )
+            })?;
             obj.insert(
                 "ckpt_dir".into(),
                 Value::String(ck.to_string_lossy().into_owned()),
@@ -1029,6 +1179,83 @@ mod tests {
         let mut argv = vec!["oasr-server", "--ckpt-dir", "/tmp/ckpt"];
         argv.extend_from_slice(extra);
         Cli::try_parse_from(argv).expect("parse")
+    }
+
+    /// Every flag is an environment variable too, and its name follows from
+    /// the flag's, so nobody has to look one up.  A flag added without one is
+    /// a setting a container cannot reach; one added under another name is a
+    /// rule with an exception.  (`tests/env_flags.rs` reads values through
+    /// them, in a process of its own.)
+    #[test]
+    fn every_flag_reads_the_environment_variable_named_after_it() {
+        let command = Cli::command();
+        let mut checked = 0;
+        for arg in command.get_arguments() {
+            let Some(long) = arg.get_long() else {
+                continue;
+            };
+            if matches!(long, "help" | "version") {
+                continue;
+            }
+            let env = arg.get_env().and_then(|e| e.to_str());
+            if arg.is_hide_set() {
+                // Set by the launcher on a replica's command line, and by
+                // nothing else.
+                assert_eq!(env, None, "--{long} is internal");
+                continue;
+            }
+            assert_eq!(env, Some(env_name(long).as_str()), "--{long}");
+            checked += 1;
+        }
+        assert!(checked > 80, "only {checked} flags were found");
+        assert_eq!(env_name("--max-batch-size"), "OASR_MAX_BATCH_SIZE");
+    }
+
+    /// A flag that may be repeated needs a rule for several values in one
+    /// variable; the two lists in this file are where each gets one.
+    #[test]
+    fn every_repeatable_flag_has_a_rule_for_its_variable() {
+        let command = Cli::command();
+        for arg in command.get_arguments() {
+            let repeatable = matches!(arg.get_action(), clap::ArgAction::Append)
+                && arg.get_value_delimiter().is_none();
+            let id = arg.get_id().as_str();
+            assert_eq!(
+                repeatable,
+                PAIR_FLAGS.contains(&id) || LIST_FLAGS.contains(&id) || SET_FLAGS.contains(&id),
+                "--{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_variable_holds_several_pairs_and_a_value_keeps_its_commas() {
+        assert_eq!(
+            split_env_pairs("beam_size=8,blank_penalty=0.5"),
+            ["beam_size=8", "blank_penalty=0.5"]
+        );
+        // A comma inside a value is not followed by `KEY=`.
+        assert_eq!(
+            split_env_pairs("beam_size=8, suppress=1,2,3 ,prompt=Hello, world"),
+            ["beam_size=8", "suppress=1,2,3", "prompt=Hello, world"]
+        );
+        assert_eq!(split_env_pairs("kv_cache=fp8_e4m3"), ["kv_cache=fp8_e4m3"]);
+        assert_eq!(split_env_pairs("a.b-c=1,d=2,"), ["a.b-c=1", "d=2,"]);
+        assert!(split_env_pairs("").is_empty());
+        // Not a pair at all: left whole, for the flag's own check to refuse.
+        assert_eq!(split_env_pairs("beam_size"), ["beam_size"]);
+        // A set holds spaces and commas, so sets are parted by `;`.
+        assert_eq!(
+            split_env_sets("gpus=0,1 service-mode=offline; gpus=2 service-mode=streaming ;"),
+            [
+                "gpus=0,1 service-mode=offline",
+                "gpus=2 service-mode=streaming"
+            ]
+        );
+        assert_eq!(
+            split_env_list("whisper, large-v3 ,,turbo"),
+            ["whisper", "large-v3", "turbo"]
+        );
     }
 
     /// One knob feeds both surfaces.  They used to disagree by 64x — tonic's

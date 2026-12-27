@@ -39,18 +39,9 @@ struct ToCutlassType<__nv_bfloat16> {
 
 void {{ func_name }}(TensorView output, TensorView A, TensorView B, Optional C_opt,
           int64_t split_k_slices) {
-    CHECK_INPUT(A);
-    CHECK_INPUT(B);
-    CHECK_INPUT(output);
-    CHECK_CONTIGUOUS_INPUT(A);
-    CHECK_CONTIGUOUS_INPUT(output);
-    CHECK_DIM(2, B);
-
-    // Flatten leading dimensions here to avoid framework-side reshapes.
-    int K = A.size(A.ndim() - 1);
-    int M = static_cast<int>(FLATTENED_ROWS(A));
-    int N = B.size(0);
-    CHECK_GEMM_ALIGNMENT(N, K);
+    // Leading dimensions of A are flattened into M rows here, not by the caller.
+    const oasr::GemmExtent extent = oasr::CheckGemmOperands(output, A, B, C_opt, "gemm");
+    const int M = extent.M, N = extent.N, K = extent.K;
 
     cudaStream_t stream = get_stream(A.device());
 
@@ -87,17 +78,9 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC({{ func_name }}, {{ func_name }});
 
 void {{ func_name }}_activation(TensorView output, TensorView A, TensorView B, Optional C_opt,
                      int64_t activation_type, int64_t split_k_slices) {
-    CHECK_INPUT(A);
-    CHECK_INPUT(B);
-    CHECK_INPUT(output);
-    CHECK_CONTIGUOUS_INPUT(A);
-    CHECK_CONTIGUOUS_INPUT(output);
-    CHECK_DIM(2, B);
-
-    int K = A.size(A.ndim() - 1);
-    int M = static_cast<int>(FLATTENED_ROWS(A));
-    int N = B.size(0);
-    CHECK_GEMM_ALIGNMENT(N, K);
+    // Leading dimensions of A are flattened into M rows here, not by the caller.
+    const oasr::GemmExtent extent = oasr::CheckGemmOperands(output, A, B, C_opt, "gemm_activation");
+    const int M = extent.M, N = extent.N, K = extent.K;
     auto activation = static_cast<ActivationType>(activation_type);
 
     cudaStream_t stream = get_stream(A.device());

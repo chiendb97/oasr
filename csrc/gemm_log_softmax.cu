@@ -39,17 +39,9 @@ struct ToCutlassType<__nv_bfloat16> {
 
 void gemm_log_softmax(TensorView output, TensorView A, TensorView B, Optional bias_opt,
                      int64_t split_k_slices) {
-    CHECK_INPUT(A);
-    CHECK_INPUT(B);
-    CHECK_INPUT(output);
-    CHECK_CONTIGUOUS_INPUT(A);
-    CHECK_CONTIGUOUS_INPUT(output);
-    CHECK_DIM(2, B);
-
-    int K = A.size(A.ndim() - 1);
-    int M = static_cast<int>(FLATTENED_ROWS(A));
-    int N = B.size(0);
-    CHECK_GEMM_ALIGNMENT(N, K);
+    const oasr::GemmExtent extent =
+        oasr::CheckGemmOperands(output, A, B, bias_opt, "gemm_log_softmax");
+    const int M = extent.M, N = extent.N, K = extent.K;
 
     cudaStream_t stream = get_stream(A.device());
 

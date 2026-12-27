@@ -30,7 +30,7 @@ import functools
 import logging
 import math
 import os
-from typing import Optional, Tuple, cast
+from typing import Any, Optional, Tuple, cast
 
 from .measured import Machine, MeasuredOn, note_extrapolation
 
@@ -344,6 +344,55 @@ def gated_mlp_shape_supported(*, rows: int, n: int, k: int, k_block: int) -> boo
 # ---------------------------------------------------------------------------
 
 
+def _gated_mlp_spec(
+    arch: Tuple[int, int],
+    dtype_str: str,
+    activation: str,
+    has_bias: bool,
+    tile: Tuple[int, int, int, int, int, int],
+):
+    """The persistent-cache spec of one configuration (:mod:`oasr.jit.cute_dsl`).
+
+    Its parameters are :func:`_compiled_gated_mlp`'s key: shapes stay dynamic,
+    so M/N/K are not in it.
+    """
+    from . import cute_dsl
+
+    return cute_dsl.CuteDslJitSpec(
+        "gated_mlp",
+        f"mlp_{dtype_str}_{activation}{'_bias' if has_bias else ''}"
+        f"_{'x'.join(str(v) for v in tile)}",
+        {
+            "arch": [int(v) for v in arch],
+            "dtype": dtype_str,
+            "activation": activation,
+            "has_bias": bool(has_bias),
+            "tile": [int(v) for v in tile],
+        },
+        functools.partial(_compile_gated_mlp, arch, dtype_str, activation, has_bias, tile),
+        sources=(__file__,),
+    )
+
+
+def _gated_mlp_spec_from_params(params):
+    return _gated_mlp_spec(
+        tuple(params["arch"]),
+        params["dtype"],
+        params["activation"],
+        params["has_bias"],
+        tuple(params["tile"]),
+    )
+
+
+def _register_family() -> None:
+    from . import cute_dsl
+
+    cute_dsl.register_family("gated_mlp", _gated_mlp_spec_from_params)
+
+
+_register_family()
+
+
 @functools.cache
 def _compiled_gated_mlp(
     arch: Tuple[int, int],
@@ -352,7 +401,26 @@ def _compiled_gated_mlp(
     has_bias: bool,
     tile: Tuple[int, int, int, int, int, int],
 ):
-    """Compile one configuration.  Shapes stay dynamic, so M/N/K are not in the key."""
+    """One configuration's kernel: precompiled, cached on disk, or compiled now."""
+    return _gated_mlp_spec(arch, dtype_str, activation, has_bias, tile).build_and_load()
+
+
+def _compile_gated_mlp(
+    arch: Tuple[int, int],
+    dtype_str: str,
+    activation: str,
+    has_bias: bool,
+    tile: Tuple[int, int, int, int, int, int],
+    **compile_options: Any,
+):
+    """Compile one configuration.  Shapes stay dynamic, so M/N/K are not in the key.
+
+    *compile_options* are :func:`oasr.jit.cute_dsl.compile_options`.  TVM-FFI is
+    not an optimisation detail: without it every call rebuilds six DLPack
+    descriptors, which measured ~148 us on the recurrent step, and it is the
+    only call pattern that is safe to capture into a CUDA graph and replay
+    (see ``oasr/functionals/attention.py::_call_cute_dsl``).
+    """
     import cuda.bindings.driver as cuda_driver
     import cutlass
     import cutlass.cute as cute
@@ -411,11 +479,7 @@ def _compiled_gated_mlp(
         _wrap(empty(m_block, n_block)),
     )
     stream = cuda_driver.CUstream(torch.cuda.current_stream().cuda_stream)
-    # --enable-tvm-ffi is not an optimisation detail: without it every call
-    # rebuilds six DLPack descriptors, which measured ~148 us on the recurrent
-    # step and is also the only call pattern that is safe to capture into a
-    # CUDA graph and replay (see oasr/functionals/attention.py::_call_cute_dsl).
-    return cute.compile(inst, *args, stream, options="--enable-tvm-ffi")
+    return cute.compile(inst, *args, stream, **compile_options)
 
 
 def cute_config_supported(*, rows: int, n: int, k: int) -> bool:
@@ -673,6 +737,7 @@ def routed_gated_mlp(*, dtype_str: str, activation: str, has_bias: bool, rows: i
     except KeyError:
         pass
     route = None
+    passed: list = []
     if should_use_gated_mlp(rows=rows, n=n, k=k, dtype_str=dtype_str, activation=activation):
         for backend in _lane_order():
             supported = (
@@ -698,9 +763,21 @@ def routed_gated_mlp(*, dtype_str: str, activation: str, has_bias: bool, rows: i
                 )
                 break
             except Exception as exc:  # unsupported arch, missing toolchain, bad tile
+                from . import fallback
+
+                why = fallback.unavailable(exc)
+                if why is not None:
+                    # Not precompiled and not to be compiled: the next lane,
+                    # recorded.  Any other failure is reported as before.
+                    passed.append((backend, why))
+                    continue
                 logger.warning(
                     "the %s gated MLP declined rows=%d n=%d k=%d: %s", backend, rows, n, k, exc
                 )
+    if passed:
+        from . import fallback
+
+        fallback.record("gated_mlp", route[0] if route is not None else "two GEMMs", passed)
     _ROUTE[key] = route
     return route
 

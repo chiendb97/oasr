@@ -430,7 +430,7 @@ async fn serve(cli: Cli) -> Result<()> {
     info!("HTTP serving on http://{http_addr}");
     if let Some(path) = &cli.report_bound_addrs {
         // A replica binds port 0; the launcher learns the ports from this file.
-        write_bound_addrs(path, http_addr, grpc_addr)
+        write_bound_addrs(path, http_addr, grpc_addr, effective_mode.parse().ok())
             .with_context(|| format!("report bound addresses to {}", path.display()))?;
     }
     let http_handle = tokio::spawn(async move {
@@ -535,7 +535,7 @@ async fn serve(cli: Cli) -> Result<()> {
         // `concurrency_limit_per_connection`: that gives each connection its own
         // budget, so more connections meant more budget, and it would also have
         // queued the health checks behind a saturated server.
-        let mut builder = tonic::transport::Server::builder();
+        let builder = tonic::transport::Server::builder();
         // An incoming stream drops the builder's TCP options, so they are
         // restated: `Server::builder()` sets nodelay and no keepalive.
         let incoming =
@@ -547,6 +547,10 @@ async fn serve(cli: Cli) -> Result<()> {
                 }
             };
         let serve = builder
+            // An `x-request-id` in the call's metadata comes back in the
+            // response's, and names the call in the log; one is made up for a
+            // caller who sent none.  The same layer as the HTTP listener's.
+            .layer(oasr_wire::request_id::RequestIdLayer)
             .add_service(speech)
             .add_service(health_service)
             .serve_with_incoming_shutdown(incoming, async move {
@@ -838,11 +842,17 @@ fn public_model_name(ckpt_dir: &str) -> String {
     parts.last().copied().unwrap_or(trimmed).to_string()
 }
 
-fn write_bound_addrs(path: &Path, http: SocketAddr, grpc: SocketAddr) -> Result<()> {
+fn write_bound_addrs(
+    path: &Path,
+    http: SocketAddr,
+    grpc: SocketAddr,
+    mode: Option<launcher::Mode>,
+) -> Result<()> {
     let report = launcher::BoundAddrs {
         pid: std::process::id(),
         http,
         grpc,
+        mode,
     };
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec(&report)?)?;

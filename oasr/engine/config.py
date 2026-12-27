@@ -11,8 +11,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
+from oasr._api import warn_deprecated
 from oasr.cache import CacheConfig
 from oasr.decode import DecoderConfig
+from oasr.engine.config_rules import coerce_dtype, validate as validate_fields
 from oasr.features import FeatureConfig
 from oasr.functionals.ctc_decode import GpuDecoderConfig
 from oasr.models.base import BaseModelConfig, CacheSpec
@@ -651,6 +653,11 @@ class EngineConfig:
         self.vad = VadConfig.coerce(self.vad)
         self.tuning = TuningConfig.coerce(self.tuning)
         self.quantization = QuantizationConfig.coerce(self.quantization)
+        # Every field's type and range, before anything below compares one and
+        # long before a weight is loaded (config_rules.py).  The checks that
+        # follow relate fields to each other, or say more than a range can.
+        self.dtype = coerce_dtype(self.dtype)
+        validate_fields(self)
         if self.service_mode not in ("auto", "streaming", "offline"):
             raise ValueError(
                 "service_mode must be 'auto', 'streaming' or 'offline', got "
@@ -697,11 +704,14 @@ class EngineConfig:
                 f"decode_steps_per_tick must be >= 1, got {self.decode_steps_per_tick!r}"
             )
         if self.long_form_overlap_seconds is not None:
+            # Both: a server's operator reads the log, and a program that
+            # builds the config is shown the warning where it does.
             logger.warning(
                 "long_form_overlap_seconds=%r is deprecated and ignored: long-form "
                 "windows are cut in pauses and share no audio",
                 self.long_form_overlap_seconds,
             )
+            warn_deprecated("oasr.EngineConfig.long_form_overlap_seconds", stacklevel=3)
         if self.decode_kv_budget_gib is not None and self.decode_kv_budget_gib < 0:
             raise ValueError(
                 "decode_kv_budget_gib must be > 0, 0 (disabled) or None "

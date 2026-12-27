@@ -10,6 +10,7 @@ along with updates to the Rust lock file and the pinned Python tools.
 | `lint.yml` | GitHub-hosted | push to `main`, every PR | black, isort, ruff, the mypy ratchet, the release-metadata check, the sdist built from a clean clone, `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, `cargo deny check licenses` and a current `THIRD_PARTY_LICENSES.md` |
 | `build.yml` | GitHub-hosted (manylinux container) | PRs touching the packaging files (`setup.py`, `pyproject.toml`, `CMakeLists.txt`, `MANIFEST.in`, the `_C` sources, `rust/`, `ci/wheels/`); weekly; manual | the release build for one Python: the sdist, a cp312 wheel built from it by `ci/wheels/build.sh`, `ci/wheels/check_wheel.py` (static and in a clean install). Nothing is published |
 | `test-cpu.yml` | GitHub-hosted | push to `main`, every PR | `pytest tests/` on Python 3.10 + 3.12 with no GPU, behind a `--min-passed` coverage floor |
+| `aot.yml` | GitHub-hosted, in the CUDA devel image | PRs and pushes touching `csrc/`, `include/`, `oasr/jit/`, `oasr/aot.py` or `oasr/compilation_context.py`; manual | each portable kernel module compiles for five architectures at once, through `python -m oasr.aot`, and the provider it writes lists what was asked |
 | `test-gpu.yml` | self-hosted `oasr-gpu` | manual (the nightly schedule is off while no runner is registered) | the full suite **with `--strict-assets`**, split per family, plus the `slow` and `concurrent` markers |
 | `test-gpu-modal.yml` | GitHub-hosted → Modal GPU | manual only | the same per-family split, on one rented accelerator per architecture (sm_80 / 89 / 90 / 100 / 120) |
 | `docs.yml` | GitHub-hosted | PRs and pushes touching `docs/`, `mkdocs.yml` or the hook | `mkdocs build --strict` (broken links and anchors, pages missing from the nav); deploys the site to GitHub Pages from `main` |
@@ -480,6 +481,43 @@ only someone with write access can start it. A dispatch with `pr=<n>` for a PR
 from a fork is refused unless `allow_fork` is ticked: the GitHub-hosted job
 *imports* the checked-out `ci/modal_app.py` with the Modal token in its
 environment, so a fork's code could read that token. Review the diff first.
+
+## The one job that compiles kernels: `aot.yml`
+
+Every other GitHub-hosted job leaves the kernels alone: compiling them needs
+the CUDA toolkit, and running them a GPU. `aot.yml` needs only the first. It
+runs in the image the release compiles kernels with and builds the *portable*
+modules, the dispatching launchers compiled without `OASR_TARGET_SM`
+([kernels.md](kernels.md#pinned-and-portable-modules)), for one target per
+generation: Turing, Ampere, Hopper, Blackwell and sm_120.
+
+It exists for the code no GPU run reaches. A pinned build instantiates one
+architecture's branch of a dispatching header, so a GPU test on an RTX 5090
+compiles the sm_120 branch and reads the others as text. In the portable build
+one translation unit holds every branch, and each is compiled once per target.
+The grouped GEMM's Hopper and Blackwell branches did not compile for months
+before this job existed. They were also the first thing the portable build
+found.
+
+The job compiles and does not run. That the modules compute the right thing is
+`tests/kernels/test_aot.py`, in the kernels family on a GPU, which also holds
+the list honest: a header that uses `OASR_DISPATCH_SM` and is in no portable
+module fails a test that needs no GPU at all. One job per module, because each
+is minutes of `nvcc` per target and they do not share work.
+
+It is also the only place every line of the shared default-configuration table
+is compiled ([kernels.md](kernels.md#one-default-configuration-per-architecture)).
+A GPU run instantiates its own architecture's line; here the GEMM family and
+Conv2D instantiate all of them, so a default written for Hopper that no Hopper
+kernel can be built from fails in this job rather than on the first H100. The
+WFST decoder is in the matrix because its portable build is what stands in for
+the pinned one where compiling is forbidden: nothing else builds it for an
+architecture the test GPU is not.
+
+What no GitHub-hosted job does is compile a CuTe-DSL kernel: that needs a CUDA
+device. `tests/kernels/test_cute_dsl_cache.py` holds the cache's keys and
+lifecycle without one, and builds, exports and reloads a real kernel in the
+kernels family on a GPU.
 
 ## Why `test-cpu.yml` builds nothing
 

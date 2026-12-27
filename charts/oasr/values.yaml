@@ -1,0 +1,123 @@
+# Values for the oasr chart.  docs/deployment.md § Kubernetes explains the
+# choices; `helm show values` prints this file.
+
+image:
+  repository: ghcr.io/chiendb97/oasr
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# -- What to serve ------------------------------------------------------------
+
+# A model: a name from `oasr models --available`, a Hugging Face repository,
+# or a path inside the container (mount it with extraVolumes).  Required.
+model: ""
+
+# Every oasr-server flag, by its flag name without the dashes:
+# `max-batch-size: 48` is `--max-batch-size 48`.  Each becomes the flag's
+# environment variable (OASR_MAX_BATCH_SIZE).  `oasr-server --help` lists them.
+config: {}
+#  service-mode: offline
+#  max-batch-size: 48
+#  request-timeout-secs: 120
+
+# Other environment variables, as a container's `env:` list.
+extraEnv: []
+
+# -- Access -------------------------------------------------------------------
+
+apiKey:
+  # A Secret holding the key the server asks for.  Leave both empty for a
+  # server without one, which only a cluster-internal Service should be.
+  existingSecret: ""
+  key: api-key
+  # Or the key itself, for a test install: the chart puts it in a Secret.
+  value: ""
+
+service:
+  type: ClusterIP
+  http: 8080
+  grpc: 50051
+  annotations: {}
+
+# -- GPUs and scale -------------------------------------------------------------
+
+replicas: 1
+
+resources:
+  limits:
+    nvidia.com/gpu: 1
+
+nodeSelector: {}
+tolerations:
+  - key: nvidia.com/gpu
+    operator: Exists
+    effect: NoSchedule
+affinity: {}
+runtimeClassName: ""
+
+# -- The cache ------------------------------------------------------------------
+
+# Compiled kernels and downloaded checkpoints.  Without it every start
+# compiles for minutes and downloads again.  One claim per replica.
+cache:
+  enabled: true
+  size: 20Gi
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+
+extraVolumes: []
+extraVolumeMounts: []
+
+# -- Starting and stopping -------------------------------------------------------
+
+# How long a cold start may take: a checkpoint download and the first kernel
+# compiles.  /readyz answers 503 until then, and nothing restarts the pod.
+startup:
+  periodSeconds: 10
+  failureThreshold: 90
+
+# After SIGTERM the server stops accepting, drains for --shutdown-grace-secs
+# (10), then stops its engines (up to 15 s more).
+terminationGracePeriodSeconds: 60
+# Seconds to keep serving after the pod is marked terminating, while the
+# Service's endpoints stop sending it new requests.
+preStopSeconds: 5
+
+podAnnotations: {}
+podLabels: {}
+
+# The image runs as UID 1000; fsGroup makes the cache volume writable by it.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+
+# -- Monitoring and autoscaling ---------------------------------------------------
+
+metrics:
+  # A Prometheus Operator ServiceMonitor for /metrics.
+  serviceMonitor:
+    enabled: false
+    interval: 15s
+    labels: {}
+
+# A KEDA ScaledObject (needs KEDA and a Prometheus KEDA can query).
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 4
+  prometheusAddress: http://prometheus-operated.monitoring.svc:9090
+  # What a replica is scaled on.  `queue`: requests waiting in the engine, for
+  # an offline server.  `sessions`: open streaming sessions, for a streaming one.
+  metric: queue
+  # Scale out above this many, per replica.
+  threshold: 8

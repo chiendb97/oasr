@@ -36,17 +36,8 @@ struct ToCutlassType<__nv_bfloat16> {
 // BMM launcher: D[b] = A[b] @ B[b]
 
 void {{ func_name }}(TensorView output, TensorView A, TensorView B) {
-    CHECK_INPUT(A);
-    CHECK_INPUT(B);
-    CHECK_INPUT(output);
-    CHECK_DIM(3, A);
-    CHECK_DIM(3, B);
-
-    int batch_size = A.size(0);
-    int M = A.size(1);
-    int K = A.size(2);
-    int N = B.size(1);
-    CHECK_GEMM_ALIGNMENT(N, K);
+    const oasr::BmmExtent extent = oasr::CheckBmmOperands(output, A, B, "bmm");
+    const int batch_size = extent.batch, M = extent.M, N = extent.N, K = extent.K;
 
     cudaStream_t stream = get_stream(A.device());
 

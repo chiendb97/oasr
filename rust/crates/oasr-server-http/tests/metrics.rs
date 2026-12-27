@@ -122,6 +122,16 @@ async fn metrics_endpoint_renders_histograms_and_labels() {
         "histogram is not TYPEd as one.\n{body}"
     );
 
+    // ---- The decode queue is read when the scrape asks ------------------
+    for gauge in ["oasr_decodes_running", "oasr_decodes_waiting"] {
+        assert_eq!(series(&body, gauge), [format!("{gauge} 0")], "{body}");
+    }
+    // A request the engine refused has no real-time factor to report: the
+    // series is there, registered with its recorder, and counts nothing.
+    let rtf = series(&body, "oasr_request_real_time_factor_count");
+    assert!(!rtf.is_empty(), "{body}");
+    assert!(rtf.iter().all(|line| line.ends_with(" 0")), "{rtf:?}");
+
     // ---- Help text is registered ---------------------------------------
     assert!(
         body.contains("# HELP oasr_http_requests_total"),

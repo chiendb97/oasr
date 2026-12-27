@@ -59,6 +59,11 @@ OASR_CSRC_DIR = OASR_PROJECT_ROOT / "csrc"
 OASR_INCLUDE_DIR = OASR_PROJECT_ROOT / "include"
 OASR_TEMPLATE_DIR = OASR_PROJECT_ROOT / "csrc" / "templates"
 
+#: Where a wheel or an image bundles precompiled kernel modules: providers
+#: written by ``python -m oasr.aot`` (see :mod:`oasr.jit.artifacts`).  In the
+#: package itself, never in the checkout, and read-only as far as the JIT knows.
+OASR_AOT_BUNDLED_DIR = _PACKAGE_DIR / BUNDLED_DIRNAME / "aot"
+
 
 def require_sources(what: str) -> None:
     """Raise unless the kernel sources were found; *what* names the build that needs them."""

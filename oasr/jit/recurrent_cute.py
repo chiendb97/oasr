@@ -83,7 +83,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
-from typing import Optional, Tuple, cast
+from typing import Any, Optional, Tuple, cast
 
 from .measured import Machine, MeasuredOn, note_extrapolation
 
@@ -385,6 +385,35 @@ def should_use(gate_count: int, hidden: int, batch: int) -> bool:
     return False
 
 
+def _step_spec(
+    arch: Tuple[int, int],
+    dtype_str: str,
+    gate_count: int,
+    activation: str,
+    tile: Tuple[int, int, int, int, int, int],
+):
+    """The persistent-cache spec of one configuration (:mod:`oasr.jit.cute_dsl`).
+
+    Its parameters are :func:`_compiled_step`'s key, which is the whole
+    specialization: shapes stay dynamic, so B/H are not in it.
+    """
+    from . import cute_dsl
+
+    return cute_dsl.CuteDslJitSpec(
+        "recurrent",
+        f"step_{dtype_str}_g{gate_count}_{activation}_{'x'.join(str(v) for v in tile)}",
+        {
+            "arch": list(arch),
+            "dtype": dtype_str,
+            "gate_count": gate_count,
+            "activation": activation,
+            "tile": list(tile),
+        },
+        functools.partial(_compile_step, arch, dtype_str, gate_count, activation, tile),
+        sources=(__file__,),
+    )
+
+
 @functools.cache
 def _compiled_step(
     arch: Tuple[int, int],
@@ -393,7 +422,25 @@ def _compiled_step(
     activation: str,
     tile: Tuple[int, int, int, int, int, int],
 ):
-    """Compile one configuration.  Shapes stay dynamic, so B/H are not in the key."""
+    """One configuration's kernel: precompiled, cached on disk, or compiled now."""
+    return _step_spec(arch, dtype_str, gate_count, activation, tile).build_and_load()
+
+
+def _compile_step(
+    arch: Tuple[int, int],
+    dtype_str: str,
+    gate_count: int,
+    activation: str,
+    tile: Tuple[int, int, int, int, int, int],
+    **compile_options: Any,
+):
+    """Compile one configuration.  Shapes stay dynamic, so B/H are not in the key.
+
+    *compile_options* are :func:`oasr.jit.cute_dsl.compile_options`: TVM-FFI
+    (not an optimisation detail -- without it every call rebuilds six DLPack
+    descriptors, which measured ~148 us and buried a 6 us kernel completely)
+    and the target.
+    """
     import cuda.bindings.driver as cuda_driver
     import cutlass
     import cutlass.cute as cute
@@ -463,10 +510,44 @@ def _compiled_step(
         wrap(empty(m_block, hidden)),
     )
     stream = cuda_driver.CUstream(torch.cuda.current_stream().cuda_stream)
-    # --enable-tvm-ffi is not an optimisation detail: without it every call
-    # rebuilds six DLPack descriptors, which measured ~148 us and buried a 6 us
-    # kernel completely.
-    return cute.compile(inst, *args, stream, options="--enable-tvm-ffi")
+    return cute.compile(inst, *args, stream, **compile_options)
+
+
+def _step_spec_from_params(params):
+    return _step_spec(
+        tuple(params["arch"]),
+        params["dtype"],
+        params["gate_count"],
+        params["activation"],
+        tuple(params["tile"]),
+    )
+
+
+def aot_step_specs() -> list:
+    """Every CuTeDSL step this device's tile table can ask for: the ahead-of-time set.
+
+    The table, both served dtypes and the three cell kinds -- finite, and
+    independent of any model, because a step is specialized on its tile and
+    not on a hidden size.
+    """
+    cap = _probe()
+    if cap is None:
+        return []
+    return [
+        _step_spec(cap, dtype_str, gate_count, activation, tile)
+        for _width, _batch, tile in _TILES
+        for dtype_str in ("float16", "bfloat16")
+        for gate_count, activation in _KIND
+    ]
+
+
+def _register_family() -> None:
+    from . import cute_dsl
+
+    cute_dsl.register_family("recurrent", _step_spec_from_params)
+
+
+_register_family()
 
 
 # ---------------------------------------------------------------------------
@@ -618,6 +699,7 @@ def routed_step(*, dtype_str: str, gate_count: int, activation: str, hidden: int
     except KeyError:
         pass
     route = None
+    passed: list = []
     if should_use(gate_count, hidden, batch):
         for backend in _lane_order():
             supported = (
@@ -652,6 +734,14 @@ def routed_step(*, dtype_str: str, gate_count: int, activation: str, hidden: int
                 )
                 break
             except Exception as exc:  # unsupported arch, missing toolchain, bad tile
+                from . import fallback
+
+                why = fallback.unavailable(exc)
+                if why is not None:
+                    # Not precompiled and not to be compiled: the next lane,
+                    # recorded.  Any other failure is reported as before.
+                    passed.append((backend, why))
+                    continue
                 logger.warning(
                     "the %s recurrent step declined hidden=%d batch=%d: %s",
                     backend,
@@ -659,6 +749,12 @@ def routed_step(*, dtype_str: str, gate_count: int, activation: str, hidden: int
                     batch,
                     exc,
                 )
+    if passed:
+        from . import fallback
+
+        fallback.record(
+            "recurrent_step", route[0] if route is not None else "the layer launcher", passed
+        )
     _ROUTE[key] = route
     return route
 

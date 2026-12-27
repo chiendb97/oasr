@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Type
 
 import torch
 
+from oasr import _plugins
+
 if TYPE_CHECKING:  # pragma: no cover
     from oasr.layers._quantizable import QuantizableLayer
 
@@ -150,6 +152,7 @@ def method_for(scheme: "QuantScheme", layer: Any = None) -> QuantMethod:
     """
     from . import w8a8  # noqa: F401  -- registers the built-in methods
 
+    _plugins.load(_plugins.AXES["quantization"].group)
     for cls in _METHODS:
         if cls.supports(scheme) and (layer is None or cls.serves(layer)):
             return cls(scheme)

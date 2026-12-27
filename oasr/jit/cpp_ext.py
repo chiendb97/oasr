@@ -231,22 +231,14 @@ def build_cuda_cflags(
     if _cuda_version_ge("12.8"):
         cuda_cflags.append("-static-global-template-stub=false")
 
-    # Architecture flags from CompilationContext
-    compilation_ctx = CompilationContext()
-    global_flags = compilation_ctx.get_nvcc_flags_list()
-
-    if extra_cuda_cflags is not None:
-        # If module provides -gencode flags, use those instead of global ones
-        module_has_gencode = any(flag.startswith("-gencode=") for flag in extra_cuda_cflags)
-        if module_has_gencode:
-            global_non_arch_flags = [
-                flag for flag in global_flags if not flag.startswith("-gencode=")
-            ]
-            cuda_cflags += global_non_arch_flags + extra_cuda_cflags
-        else:
-            cuda_cflags += global_flags + extra_cuda_cflags
-    else:
-        cuda_cflags += global_flags
+    # A module names its own targets: one ``-gencode`` when it is pinned to an
+    # architecture, several when it is portable (``oasr.jit.portable``).  Only
+    # one that names none is given the context's -- every visible device, or
+    # ``OASR_CUDA_ARCH_LIST`` -- rather than nvcc's default architecture.
+    extra = list(extra_cuda_cflags or [])
+    if not any(flag.startswith("-gencode=") for flag in extra):
+        cuda_cflags += CompilationContext().get_nvcc_flags_list()
+    cuda_cflags += extra
 
     env_extra = parse_env_flags("OASR_EXTRA_CUDAFLAGS")
     if env_extra:

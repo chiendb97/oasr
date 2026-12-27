@@ -160,6 +160,27 @@ An existing **OpenAI client** works too — see
 | gRPC | `oasr.speech.v1.Speech/StreamingRecognize` | Bidi streaming. In `streaming` mode audio is fed to the engine chunk by chunk; in `offline` mode audio is buffered until half-close and the **text** streams back (token streaming for AR families). |
 | gRPC | `grpc.health.v1.Health/Check` and `Watch` | Standard gRPC health checking. |
 
+### Request ids
+
+Every response carries `x-request-id`, on both ports: a transcript, an error, a
+refusal for the key and a `404` alike. Over gRPC it is in the call's metadata
+and comes back in the response's.
+
+- **Send one and it comes back.** An id of up to 128 visible ASCII characters
+  without spaces is repeated as sent. Anything else is replaced, because the id
+  is written to the log and to a header and must not be able to end either.
+- **Send none and one is made**: 32 hexadecimal digits.
+- **Every log line of the request has it**, as `request_id`. That is how a
+  caller's "this request failed" is found in the server's log.
+- **With `--gpus`** the id is settled by the launcher and sent on to the
+  replica it picks, so the same id finds the request in both logs.
+
+It names the request as the transport saw it. The engine keeps an id of its own
+for each decode (`rid` in the log, and `request_id` in the bodies that have
+one): a realtime session has one per turn, a long file one per window. A log
+line written while a request is served carries both. `oasr.client` puts the
+header's id on the error it raises (`OASRClientError.request_id`).
+
 **Two request shapes, one engine.** The OpenAI-shaped routes exist because
 every ASR client library, LLM app framework and "swap the endpoint" migration
 already speaks them — pointing existing code at OASR is a base-URL change. The
@@ -816,7 +837,7 @@ The process becomes a **launcher**.  It never loads a model.  It starts one
 that device — and serves the configured ports by routing to them.
 
 - **What a replica gets.** Every flag except `--gpus`, `--processes-per-gpu`,
-  `--http-bind` and `--grpc-bind`.  Every limit therefore applies per replica:
+  `--replica-set`, `--http-bind` and `--grpc-bind`.  Every limit therefore applies per replica:
   `--max-concurrent-requests`, `--max-batch-size`, `--max-num-blocks`,
   `--max-inflight-connections`.  N replicas admit N times as much.  Each
   replica binds loopback ports of its own and reports them back.  The launcher
@@ -855,8 +876,9 @@ that device — and serves the configured ports by routing to them.
   alike), the launcher exits non-zero rather than restarting them forever.
 - **Startup.** The launcher binds its ports before any replica starts, so a
   port already in use fails at once.  Replicas on different GPUs start
-  together.  Replicas sharing a GPU start one after another, because each
-  sizes its pools from the memory the GPU has free when it starts.
+  together.  Replicas sharing a GPU start one after another, in replica
+  order, because each sizes its pools from the memory the GPU has free when
+  it starts.
 - **Shutdown.** SIGTERM stops readiness, stops the listeners accepting, and
   sends SIGTERM to every replica.  Each replica then drains as described under
   [Limits, timeouts and shutdown](#limits-timeouts-and-shutdown).  A replica
@@ -906,6 +928,60 @@ The right number of server processes **per GPU** differs by service mode
 For streaming, enabling **CUDA MPS** (`nvidia-cuda-mps-control -d`) lets the
 processes' kernels run concurrently rather than time-slice, improving the
 multiplier further.
+
+### Both modes behind one port
+
+A server process serves one mode. `--replica-set` gives the launcher replicas
+that differ, so one address takes uploads and live sessions:
+
+```bash
+OASR_API_KEY=change-me oasr-server --ckpt-dir /path/to/ckpt \
+    --replica-set 'gpus=0 service-mode=offline' \
+    --replica-set 'gpus=1 processes-per-gpu=2 service-mode=streaming max-batch-size=128' \
+    --http-bind 0.0.0.0:8080 --grpc-bind 0.0.0.0:50051
+```
+
+- **A set is space-separated `flag=value` pairs**, the flags named as on the
+  command line. `gpus=` and `processes-per-gpu=` place the set and default to
+  the launcher's own, so `--gpus 0,1 --replica-set service-mode=offline
+  --replica-set service-mode=streaming` runs both modes on both GPUs. Every
+  other pair is a server flag the set's replicas are started with. In the
+  environment, `;` separates sets:
+  `OASR_REPLICA_SET='gpus=0 service-mode=offline; gpus=1 service-mode=streaming'`.
+- **A flag is given in one place.** What is on the command line goes to every
+  replica and wins there, so a set that names such a flag is refused. So is an
+  unknown flag or a value the flag would not take: the launcher checks each
+  set before it starts anything.
+- **Requests go to the replicas that serve their kind.**
+
+  | Request | Goes to |
+  |---|---|
+  | `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/speech:recognize`, gRPC `Recognize` | an offline replica |
+  | `/v1/realtime`, gRPC `StreamingRecognize` | a streaming replica |
+  | anything else (`/v1/models`, `/openapi.json`) | any replica |
+
+  Each kind is balanced over its own replicas, by the fewest open. While
+  every replica of one mode is down, its requests are answered `503` (gRPC
+  `UNAVAILABLE`) saying which mode is missing. They are not sent to the other
+  mode, which would answer a session without partial results. A launcher
+  whose replicas all serve one mode routes as it always did.
+- **`/readyz` is ready once any replica is**, as without sets. While the
+  replicas of the other mode are still loading, its requests get the `503`
+  above; a client that needs both waits for both kinds to answer.
+- **Sets may share a GPU.** Their replicas start one after another, in the
+  order the sets are written, and each sizes its pools from the memory then
+  free. Put the set that should size itself first, and size the other by
+  hand (`max-num-blocks=` for a streaming set).
+- **The mode is the engine's.** A set that names `service-mode` is routed by
+  it from the start. With `auto` the replica reports the mode its engine
+  resolved, and is routed by that.
+- **A set cannot change the model.** `ckpt-dir`, `engine-config` and
+  `served-model-name` are refused in a set: the router reads a request's path,
+  not its `model` field, so two checkpoints behind one port would answer for
+  each other. Serve a second model from a second launcher. `/v1/models` is
+  answered by any replica, and its `info` describes that replica.
+
+The set syntax is new in this release and may change before 1.0.
 
 ### Streaming throughput levers
 
@@ -1201,6 +1277,9 @@ the server's problem to see.
 | `oasr_audio_seconds_total{api,mode}` | counter | Audio the front-end accepted — counted **before** the submit, so audio a saturated engine refuses still reaches the denominator. **RTFx** is `rate(oasr_audio_seconds_total) / rate(oasr_request_duration_seconds_sum)`. |
 | `oasr_request_audio_seconds{api,mode}` | histogram | Audio duration of one request — the utterance-length distribution the latency histogram has to be read against. |
 | `oasr_time_to_first_partial_seconds{api}` | histogram | The streaming SLI: **first inbound audio byte** to first partial transcript. Not from the socket opening — a client may hold a realtime session open and stay silent, and timing that would report the caller's behaviour as the server's latency. |
+| `oasr_time_to_final_seconds{api}` | histogram | The other streaming SLI: the **last audio** a stream, or one turn of a realtime session, sent to its final transcript. What a caller waits after it stops talking, which the request duration cannot say for a stream. |
+| `oasr_request_real_time_factor{api,mode}` | histogram | Wall time over audio duration, for one offline request that ended `ok`; below 1 is faster than real time. The ratio of rates above is the average; this is the spread across requests. |
+| `oasr_sessions_active{api}` | gauge | Realtime sessions and gRPC streams open now. A session holds its seat while its caller is silent, so this, not a request rate, is what a streaming deployment is scaled on. |
 
 ### Transport
 
@@ -1209,6 +1288,7 @@ the server's problem to see.
 | `oasr_http_requests_total{method,route,status}` | counter | `route` is the **matched axum route pattern**, never the request URI: the raw path is unbounded, so every query string and scanner probe would become a permanent series. An unmatched request collapses to `route="<unmatched>"`. |
 | `oasr_http_request_duration_seconds{method,route}` | histogram | Listener-to-response wall time. |
 | `oasr_http_requests_in_flight{method,route}` | gauge | Requests currently being served. |
+| `oasr_decodes_running`, `oasr_decodes_waiting` | gauge | Uploads holding a decode slot (`--max-concurrent-decodes`) and uploads waiting for one. Read when `/metrics` is scraped. A queue here is the host's CPUs, not the GPU. |
 | `oasr_grpc_requests_total{method,code}` | counter | `code` is the canonical gRPC status name, recorded when the RPC really ends — for a server-streaming RPC that is at the trailer, which is why these are recorded in the handler rather than by a tower layer. |
 | `oasr_grpc_request_duration_seconds{method}` | histogram | Same clock: to the terminal status, not to the response head. |
 
@@ -1328,6 +1408,10 @@ sum(rate(oasr_request_duration_seconds_count{outcome="error"}[5m]))
 histogram_quantile(0.99,
   sum by (le) (rate(oasr_time_to_first_partial_seconds_bucket[5m]))) > 0.5
 
+# Streaming SLI: the final transcript, after the caller stopped talking.
+histogram_quantile(0.99,
+  sum by (le) (rate(oasr_time_to_final_seconds_bucket[5m])))         > 0.5
+
 # Falling behind real time. Only meaningful for streaming.
 sum(rate(oasr_audio_seconds_total[5m]))
   / sum(rate(oasr_request_duration_seconds_sum[5m]))              < 1
@@ -1351,8 +1435,11 @@ sum(rate(oasr_events_deferred_total[5m]))                         > 0
 sum(rate(oasr_engine_metric_samples_dropped_total[5m]))           > 0
 ```
 
-`oasr_engine_waiting` is the natural HPA signal for autoscaling — it is queue
-depth the engine itself reports, so it rises before latency does.
+`oasr_engine_waiting` is the natural HPA signal for autoscaling an offline
+deployment — it is queue depth the engine itself reports, so it rises before
+latency does. A streaming one scales on `oasr_sessions_active` against the
+sessions a replica holds (`--max-batch-size`): its sessions are open whether
+or not anyone is waiting.
 
 **A counter at zero and a counter that is absent are different things**, and
 which one you get depends on the scope it comes from. Dispatcher and
@@ -1376,6 +1463,11 @@ address and set a key:
 OASR_API_KEY="$(openssl rand -hex 32)" \
     oasr-server --ckpt-dir /path/to/ckpt --http-bind 0.0.0.0:8080 --grpc-bind 0.0.0.0:50051
 ```
+
+Every flag on this page is also an environment variable named after it
+(`--request-timeout-secs` is `OASR_REQUEST_TIMEOUT_SECS`); a flag wins over its
+variable. [Deployment](deployment.md#configuration-from-the-environment) has the
+rules for switches and repeated flags.
 
 | Setting | Default | Effect |
 |---|---|---|

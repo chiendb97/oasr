@@ -121,9 +121,18 @@ class FeatureSpec:
                 cfg.whisper_chunk_seconds = self.window_seconds
             return cfg
         if self.kind not in _KALDI_KINDS:
+            # A frontend registered from outside the package says how its own
+            # spec is served (``ExtractorSpec.config_from_spec``).
+            from .registry import extractor_for_spec, list_extractors
+
+            extractor = extractor_for_spec(self.kind)
+            if extractor is not None and extractor.config_from_spec is not None:
+                return extractor.config_from_spec(self)
             raise ValueError(
-                f"FeatureSpec kind {self.kind!r} has no FeatureConfig mapping; "
-                f"supported: {sorted(_KALDI_KINDS) + ['whisper_logmel']}"
+                f"FeatureSpec kind {self.kind!r} has no FeatureConfig mapping; supported: "
+                f"{sorted(_KALDI_KINDS) + ['nemotron_logmel', 'whisper_logmel']}, and any kind "
+                f"whose registered extractor declares config_from_spec "
+                f"(registered extractors: {list_extractors()})"
             )
         cfg = FeatureConfig(
             feature_type=_KALDI_KINDS[self.kind],
@@ -196,7 +205,18 @@ class FeatureSpec:
                     )
             return diffs
         if self.kind not in _KALDI_KINDS:
-            return [f"kind: spec={self.kind!r} config=kaldi ({config.feature_type!r})"]
+            from .registry import extractor_for_spec
+
+            extractor = extractor_for_spec(self.kind)
+            if extractor is None:
+                return [f"kind: spec={self.kind!r} config=kaldi ({config.feature_type!r})"]
+            if extractor.spec_mismatches is not None:
+                return list(extractor.spec_mismatches(self, config))
+            pairs = [
+                ("feature_type", self.kind, config.feature_type),
+                ("sample_rate", self.sample_rate, config.sample_rate),
+            ]
+            return [f"{n}: spec={s!r} config={c!r}" for n, s, c in pairs if s != c]
         diffs = []
         # ``feature_dim`` is the pre-LFR dimension (mel bins / cepstra);
         # ``config.output_dim`` already folds the LFR stacking in.

@@ -30,17 +30,31 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 AudioSource = Union[str, Path, bytes, bytearray, BinaryIO]
 
 
+#: The header a server names a request in, on a success and a failure alike.
+REQUEST_ID_HEADER = "x-request-id"
+
+
 class OASRClientError(RuntimeError):
     """A request the server rejected, or a transport failure.
 
     ``status`` is the HTTP status when the server answered; ``None`` when the
-    request never got that far.
+    request never got that far.  ``request_id`` is the server's name for the
+    request (its ``x-request-id``): the thing to quote to whoever runs the
+    server, whose log has every line of that request under it.
     """
 
-    def __init__(self, message: str, *, status: Optional[int] = None, body: Any = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: Optional[int] = None,
+        body: Any = None,
+        request_id: Optional[str] = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.body = body
+        self.request_id = request_id
 
 
 @dataclass
@@ -53,6 +67,8 @@ class Transcription:
     """
 
     text: str
+    #: The server's name for the request: the ``request_id`` in the body when
+    #: the route returns one, else the response's ``x-request-id`` header.
     request_id: Optional[str] = None
     duration: Optional[float] = None
     language: Optional[str] = None
@@ -167,21 +183,25 @@ def _form_data(parts: List[Tuple[str, str]]) -> Dict[str, Union[str, List[str]]]
     return data
 
 
-def _to_transcription(status: int, content_type: str, body: bytes) -> Transcription:
+def _to_transcription(
+    status: int, content_type: str, body: bytes, request_id: Optional[str] = None
+) -> Transcription:
     """Turn a 2xx response into a [`Transcription`], whatever format it is in."""
     text_body = body.decode("utf-8", errors="replace")
     if "json" not in content_type:
         # text / srt / vtt come back as the document itself.
-        return Transcription(text=text_body.strip(), raw={"text": text_body})
+        return Transcription(text=text_body.strip(), request_id=request_id, raw={"text": text_body})
     try:
         payload = json.loads(text_body)
     except json.JSONDecodeError as exc:
         raise OASRClientError(
-            f"server returned {status} with unparseable JSON: {exc}", status=status
+            f"server returned {status} with unparseable JSON: {exc}",
+            status=status,
+            request_id=request_id,
         ) from exc
     return Transcription(
         text=payload.get("text", ""),
-        request_id=payload.get("request_id"),
+        request_id=payload.get("request_id") or request_id,
         duration=payload.get("duration"),
         language=payload.get("language"),
         finish_reason=payload.get("finish_reason"),
@@ -191,12 +211,13 @@ def _to_transcription(status: int, content_type: str, body: bytes) -> Transcript
     )
 
 
-def _raise_for_status(status: int, body: bytes) -> None:
+def _raise_for_status(status: int, body: bytes, request_id: Optional[str] = None) -> None:
     """Turn a non-2xx response into an [`OASRClientError`] carrying the reason.
 
     Both server envelopes are understood — OpenAI's ``error.message`` and the
     Google-shaped ``error.status`` — because a client should not have to know
-    which route produced the failure.
+    which route produced the failure.  The request's id, when the server sent
+    one, ends the message: it is what finds this failure in the server's log.
     """
     if 200 <= status < 300:
         return
@@ -207,7 +228,13 @@ def _raise_for_status(status: int, body: bytes) -> None:
         detail = err.get("message", detail) if isinstance(err, dict) else detail
     except (json.JSONDecodeError, AttributeError):
         payload = None
-    raise OASRClientError(f"server returned {status}: {detail}", status=status, body=payload)
+    named = f" (request id {request_id})" if request_id else ""
+    raise OASRClientError(
+        f"server returned {status}: {detail}{named}",
+        status=status,
+        body=payload,
+        request_id=request_id,
+    )
 
 
 class _BaseClient:
@@ -310,7 +337,7 @@ class OASRClient(_BaseClient):
             resp = httpx.get(self._url("/v1/models"), headers=self._headers(), timeout=self.timeout)
         except httpx.HTTPError as exc:
             raise OASRClientError(f"could not reach {self.base_url}: {exc}") from exc
-        _raise_for_status(resp.status_code, resp.content)
+        _raise_for_status(resp.status_code, resp.content, resp.headers.get(REQUEST_ID_HEADER))
         payload: Dict[str, Any] = resp.json()
         return list(payload.get("data", []))
 
@@ -343,9 +370,10 @@ class OASRClient(_BaseClient):
             )
         except httpx.HTTPError as exc:
             raise OASRClientError(f"could not reach {self.base_url}: {exc}") from exc
-        _raise_for_status(resp.status_code, resp.content)
+        request_id = resp.headers.get(REQUEST_ID_HEADER)
+        _raise_for_status(resp.status_code, resp.content, request_id)
         return _to_transcription(
-            resp.status_code, resp.headers.get("content-type", ""), resp.content
+            resp.status_code, resp.headers.get("content-type", ""), resp.content, request_id
         )
 
 
@@ -424,9 +452,10 @@ class AsyncOASRClient(_BaseClient):
                 )
             except httpx.HTTPError as exc:
                 raise OASRClientError(f"could not reach {self.base_url}: {exc}") from exc
-        _raise_for_status(resp.status_code, resp.content)
+        request_id = resp.headers.get(REQUEST_ID_HEADER)
+        _raise_for_status(resp.status_code, resp.content, request_id)
         return _to_transcription(
-            resp.status_code, resp.headers.get("content-type", ""), resp.content
+            resp.status_code, resp.headers.get("content-type", ""), resp.content, request_id
         )
 
     async def stream(
