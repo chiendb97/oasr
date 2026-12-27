@@ -73,7 +73,7 @@ class _StreamInput:
 
 #: The C++ feature-ring append, when ``_C`` was built.  ``None`` falls back to the
 #: Python loop below, which is the reference implementation and stays exercised:
-#: ``tests/test_feature_ring_native.py`` pins the two equal.  Set
+#: ``tests/engine/test_input_processor.py`` pins the two equal.  Set
 #: ``OASR_STREAMING_NATIVE=0`` to force the fallback for an A/B or a rollback.
 _CPP_STREAMING = None
 if os.environ.get("OASR_STREAMING_NATIVE", "1") != "0":

@@ -451,6 +451,63 @@ class TestPerArchRuleRegistry:
         assert f"sm{sm}" in text and "4242" in text
 
 
+class TestTheRollbackSwitch:
+    """``OASR_GEMM_HEURISTIC=0``: every shape back on ``GEMM_DEFAULT``.
+
+    The switch is how a wrong transcript is attributed to a tile choice or
+    cleared of one, so both arms have to run and agree.  It lands in
+    ``oasr.jit.gemm._HEURISTIC_ENABLED``, read once at import.
+    """
+
+    @pytest.mark.parametrize("N,K", _FF_CONV_SHAPES)
+    @pytest.mark.parametrize("M", [16, 9472])
+    def test_off_selects_the_default_for_every_shape(self, N, K, M, monkeypatch):
+        import oasr.jit.gemm as jit_gemm
+
+        monkeypatch.setattr(jit_gemm, "_HEURISTIC_ENABLED", False)
+        for op in ("gemm", "gemm_activation", "bmm"):
+            assert select_default_config(op, M, N, K, torch.bfloat16, _SM) is GEMM_DEFAULT
+
+    @pytest.mark.parametrize("N,K", _FF_CONV_SHAPES)
+    @pytest.mark.parametrize("M", [16, 9472])
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_both_arms_compute_the_same_product(self, N, K, M, dtype, monkeypatch):
+        import oasr.jit.gemm as jit_gemm
+
+        torch.manual_seed(0)
+        A = torch.randn(M, K, device="cuda", dtype=dtype)
+        B = torch.randn(N, K, device="cuda", dtype=dtype)
+        bias = torch.randn(N, device="cuda", dtype=dtype)
+        on = oasr.gemm(A, B, bias).float()
+        monkeypatch.setattr(jit_gemm, "_HEURISTIC_ENABLED", False)
+        off = oasr.gemm(A, B, bias).float()
+        # Different tiles sum in different orders: the two are held to the
+        # bound each is held to against fp32, not to each other's bits.
+        ref32 = torch.addmm(bias.float(), A.float(), B.float().t())
+        floor = 1e-2 * (K / 256) ** 0.5 * (4.0 if dtype == torch.bfloat16 else 1.0)
+        torch_err = (F.linear(A, B, bias).float() - ref32).abs().max().item()
+        bound = max(4.0 * torch_err, floor)
+        assert (on - ref32).abs().max().item() <= bound
+        assert (off - ref32).abs().max().item() <= bound
+
+    def test_on_is_a_different_choice_where_the_arch_has_a_table(self):
+        """Otherwise the two arms above are one path run twice."""
+        if _SM not in _GEMM_HEURISTIC_RULES:
+            return  # an untuned architecture has only the default to select
+        picks = [
+            select_default_config("gemm", M, N, K, torch.bfloat16, _SM)
+            for N, K in _FF_CONV_SHAPES
+            for M in (16, 9472)
+        ]
+        assert any(pick is not GEMM_DEFAULT for pick in picks)
+
+    def test_the_report_says_the_switch_is_off(self, monkeypatch):
+        import oasr.jit.gemm as jit_gemm
+
+        monkeypatch.setattr(jit_gemm, "_HEURISTIC_ENABLED", False)
+        assert "OASR_GEMM_HEURISTIC=0" in rule_miss_report()
+
+
 class TestProductionDispatch:
     """End-to-end numerics through the non-autotuned production path."""
 
@@ -527,7 +584,7 @@ class TestGemmLogSoftmaxDispatch:
         input.
 
         The resolution keeps the honest half of both: the precondition is
-        enforced uniformly (``CHECK_GEMM_ALIGNMENT`` in every launcher) and the
+        enforced uniformly (``RequireGemmAligned`` in every launcher) and the
         message names the fix.  Padding an output projection is cheap and is
         what every in-tree caller already does — Conformer and Zipformer pad the
         CTC vocab in their converters (5002 → 5008, 500 → 504), Paraformer and

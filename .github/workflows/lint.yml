@@ -208,3 +208,35 @@ jobs:
       # the crates Cargo.lock actually resolves.
       - name: THIRD_PARTY_LICENSES.md is current
         run: python scripts/third_party_licenses.py --check
+
+  chart:
+    name: helm chart (lint / render / schema)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Pinned, and checked against the checksums each release publishes.
+      - name: Install helm and kubeconform
+        env:
+          HELM_VERSION: 4.3.3
+          KUBECONFORM_VERSION: 0.8.0
+        run: |
+          helm_tgz=helm-v${HELM_VERSION}-linux-amd64.tar.gz
+          curl -sSfL -o "/tmp/$helm_tgz" "https://get.helm.sh/$helm_tgz"
+          curl -sSfL -o /tmp/helm.sha256sum "https://get.helm.sh/$helm_tgz.sha256sum"
+          (cd /tmp && sha256sum -c helm.sha256sum)
+          tar xzf "/tmp/$helm_tgz" -C /tmp linux-amd64/helm
+          base=https://github.com/yannh/kubeconform/releases/download/v$KUBECONFORM_VERSION
+          curl -sSfL -o /tmp/kubeconform-linux-amd64.tar.gz "$base/kubeconform-linux-amd64.tar.gz"
+          curl -sSfL -o /tmp/CHECKSUMS "$base/CHECKSUMS"
+          (cd /tmp && grep " kubeconform-linux-amd64.tar.gz$" CHECKSUMS | sha256sum -c -)
+          tar xzf /tmp/kubeconform-linux-amd64.tar.gz -C /tmp kubeconform
+
+      # No cluster: the chart lints, renders with every value set in
+      # charts/oasr/ci/ and is accepted by the Kubernetes schemas, and refuses
+      # what it should.  A pod that serves is the image's test, on a GPU.
+      - name: The chart renders with every value set
+        env:
+          HELM: /tmp/linux-amd64/helm
+          KUBECONFORM: /tmp/kubeconform
+        run: ci/check_chart.sh

@@ -10,7 +10,13 @@ catches that still catches them.
 
 from __future__ import annotations
 
-__all__ = ["JitBuildError", "JitBuildLockTimeout", "VariantUnsupportedError", "register"]
+__all__ = [
+    "JitBuildError",
+    "JitBuildLockTimeout",
+    "JitDisabledError",
+    "VariantUnsupportedError",
+    "register",
+]
 
 
 class JitBuildError(RuntimeError):
@@ -22,6 +28,17 @@ class JitBuildError(RuntimeError):
     held the lock for failed while this one waited.  The message carries the
     original failure.  A first, fresh failure is raised as whatever the build
     raised (``RuntimeError("Ninja build failed. ...")`` for a compile error).
+    """
+
+
+class JitDisabledError(JitBuildError):
+    """A module would have to be compiled, and ``OASR_DISABLE_JIT`` forbids it.
+
+    Raised by :meth:`oasr.jit.core.JitSpec.build` when neither a precompiled
+    copy nor the JIT cache holds the module.  The message names the module, the
+    providers that were looked at and why each candidate did not match.  A
+    :class:`JitBuildError`, so a warm-up that stops for a module that did not
+    build stops for this one too.
     """
 
 

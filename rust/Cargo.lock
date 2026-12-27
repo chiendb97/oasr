@@ -1342,8 +1342,13 @@ dependencies = [
 name = "oasr-wire"
 version = "0.1.0"
 dependencies = [
+ "http",
  "serde",
  "serde_json",
+ "tokio",
+ "tower 0.5.3",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

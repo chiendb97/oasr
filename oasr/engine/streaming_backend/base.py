@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING, Callable, ClassVar, Dict, List, Optional, Sequ
 
 import torch
 
+from oasr import _plugins
+
 from ..request import Request
 
 if TYPE_CHECKING:
@@ -219,6 +221,7 @@ def get_streaming_backend_class(streaming_kind: str) -> Type[StreamingEncoderBac
     the backend — sizing the paged pool has to happen before something allocates
     it.  Same lookup and same error as :func:`build_streaming_backend`.
     """
+    _plugins.load(_plugins.AXES["streaming"].group)
     cls = _REGISTRY.get(streaming_kind)
     if cls is None:
         raise NotImplementedError(

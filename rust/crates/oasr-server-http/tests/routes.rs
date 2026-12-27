@@ -1095,6 +1095,96 @@ async fn the_described_upload_fields_are_the_ones_the_route_takes() {
     assert_eq!(schema["additionalProperties"], false);
 }
 
+/// Every response names its request, whatever became of it: served, refused
+/// for the key, refused for the body, or sent to a route that does not exist.
+/// A caller's own id comes back; a caller without one is given one; and an id
+/// that could not be repeated safely is replaced.
+#[tokio::test]
+async fn every_response_carries_a_request_id() {
+    const ID: &str = "x-request-id";
+    let audio = wav(1_600);
+    let outcomes: Vec<(&str, StatusCode, Request<Body>)> = vec![
+        ("a probe", StatusCode::OK, get("/healthz", None)),
+        ("no key", StatusCode::UNAUTHORIZED, get("/v1/models", None)),
+        (
+            "the key",
+            StatusCode::OK,
+            get("/v1/models", Some(&format!("Bearer {KEY}"))),
+        ),
+        (
+            "an upload without the key",
+            StatusCode::UNAUTHORIZED,
+            upload(
+                "/v1/audio/transcriptions",
+                &[],
+                Some(("a.wav", "audio/wav", &audio)),
+            ),
+        ),
+    ];
+    for (what, status, mut request) in outcomes {
+        request
+            .headers_mut()
+            .insert(ID, "order-7f3a.retry_2".parse().unwrap());
+        let response = keyed_router().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), status, "{what}");
+        assert_eq!(response.headers()[ID], "order-7f3a.retry_2", "{what}");
+    }
+
+    // A route that does not exist is a request all the same.
+    let mut request = get("/v1/nothing", None);
+    request.headers_mut().insert(ID, "lost".parse().unwrap());
+    let response = router(ServiceMode::Offline, &[])
+        .oneshot(request)
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.headers()[ID], "lost");
+
+    // No id sent: one is made, 32 hexadecimal digits, and not the same twice.
+    let mut made = Vec::new();
+    for _ in 0..2 {
+        let response = router(ServiceMode::Offline, &[])
+            .oneshot(get("/v1/models", None))
+            .await
+            .expect("response");
+        let id = response.headers()[ID].to_str().unwrap().to_string();
+        assert_eq!(id.len(), 32, "{id}");
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+        made.push(id);
+    }
+    assert_ne!(made[0], made[1]);
+
+    // An id with a space in it would split a log field: replaced, not echoed.
+    let mut request = get("/v1/models", None);
+    request
+        .headers_mut()
+        .insert(ID, "two words".parse().unwrap());
+    let response = router(ServiceMode::Offline, &[])
+        .oneshot(request)
+        .await
+        .expect("response");
+    assert_ne!(response.headers()[ID], "two words");
+
+    // A browser may read the header only when CORS exposes it.
+    let cors = build_router(
+        state(ServiceMode::Offline, &[]),
+        RouterLimits {
+            cors_allow_origins: vec!["https://app.example".into()],
+            ..RouterLimits::default()
+        },
+    );
+    let mut request = get("/v1/models", None);
+    request
+        .headers_mut()
+        .insert(header::ORIGIN, "https://app.example".parse().unwrap());
+    let response = cors.oneshot(request).await.expect("response");
+    let exposed = response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS]
+        .to_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(exposed.contains(ID), "{exposed}");
+}
+
 #[tokio::test]
 async fn every_route_but_the_probes_asks_for_the_key() {
     let audio = wav(1_600);

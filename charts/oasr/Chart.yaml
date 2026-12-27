@@ -1,0 +1,16 @@
+apiVersion: v2
+name: oasr
+description: OASR, a speech recognition server for NVIDIA GPUs with an OpenAI-compatible API
+type: application
+# The chart is released with the server, so it carries the server's version,
+# and deploys that image by default.  scripts/check_release_metadata.py holds
+# both to oasr/__init__.py.
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/chiendb97/oasr
+sources:
+  - https://github.com/chiendb97/oasr
+keywords:
+  - speech-recognition
+  - asr
+  - gpu

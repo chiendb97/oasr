@@ -11,17 +11,23 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from oasr import _plugins
+
 from .config import FeatureConfig
+
+if TYPE_CHECKING:
+    from .spec import FeatureSpec
 
 __all__ = [
     "ExtractorSpec",
     "StreamingFraming",
     "register_extractor",
     "build_extractor",
+    "extractor_for_spec",
     "list_extractors",
 ]
 
@@ -116,6 +122,17 @@ class ExtractorSpec:
     #: them without reading ``fn``'s lengths back from the device.  ``None`` for
     #: the field itself: no config's count is known.
     frame_counter: Optional[Callable[[FeatureConfig], Optional[Callable[[int], int]]]] = None
+    #: How a checkpoint's ``FeatureSpec`` of this kind becomes the
+    #: ``FeatureConfig`` this extractor runs under.  A converter emits a spec,
+    #: the engine materializes a config from it, and this is the step between
+    #: for a frontend registered from outside the package: without it a new
+    #: ``FeatureSpec.kind`` has no config and its checkpoint cannot be served.
+    #: The built-in kinds have theirs in ``FeatureSpec.to_feature_config``.
+    config_from_spec: Optional[Callable[["FeatureSpec"], FeatureConfig]] = None
+    #: Where an explicit ``FeatureConfig`` disagrees with such a spec, as
+    #: ``"name: spec=... config=..."`` lines.  ``None`` compares the frontend
+    #: and the sample rate, which every kind pins.
+    spec_mismatches: Optional[Callable[["FeatureSpec", FeatureConfig], List[str]]] = None
 
     @property
     def supports_streaming(self) -> bool:
@@ -170,6 +187,7 @@ def _ensure_builtins() -> None:
     """
     if not _REGISTRY:
         from . import extractors  # noqa: F401
+    _plugins.load(_plugins.AXES["features"].group)
 
 
 def build_extractor(config: FeatureConfig) -> ExtractorSpec:
@@ -193,3 +211,14 @@ def list_extractors() -> List[str]:
     """Names of all registered extractors."""
     _ensure_builtins()
     return sorted(_REGISTRY)
+
+
+def extractor_for_spec(kind: str) -> Optional[ExtractorSpec]:
+    """The registered extractor that declares how a ``FeatureSpec`` of *kind* is served.
+
+    ``None`` for a kind nobody registered, and for an extractor that does not
+    say how its spec becomes a config (``config_from_spec``).
+    """
+    _ensure_builtins()
+    spec = _REGISTRY.get(kind)
+    return spec if spec is not None and spec.config_from_spec is not None else None

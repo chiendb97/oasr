@@ -8,7 +8,6 @@
 // The pyfunction expansion triggers this lint outside function-level scope.
 #![allow(clippy::useless_conversion)]
 
-use clap::Parser;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
@@ -20,7 +19,7 @@ use pyo3::prelude::*;
 fn serve(py: Python<'_>, args: Vec<String>) -> PyResult<()> {
     // `--help` / `--version` / parse errors print and exit the process, matching
     // the standalone binary's behaviour rather than raising a Python exception.
-    let cli = match oasr_serve::Cli::try_parse_from(&args) {
+    let cli = match oasr_serve::Cli::try_from_argv(&args) {
         Ok(cli) => cli,
         Err(e) => e.exit(),
     };

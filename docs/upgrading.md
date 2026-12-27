@@ -6,6 +6,8 @@ lists everything; this page lists what you have to **do**.
 
 Before 1.0 a minor release (0.x) may change the Python API, the configuration
 and the server's flags. Each such change is listed here with what replaces it.
+[API stability](api_stability.md) says which names are stable, and that a
+stable one is deprecated before it is removed.
 
 ## How to upgrade
 
@@ -94,3 +96,76 @@ every event, as OpenAI's realtime transcription sessions do. A client written
 against the earlier one-turn protocol needs to read
 [serving.md](serving.md#get-v1realtime-websocket) again; LiveKit's and
 Pipecat's OpenAI clients connect unchanged.
+
+### `import oasr` no longer initializes CUDA
+
+The package used to query the first GPU through `torch.cuda` while it was being
+imported, which created a CUDA context in every process that imported it. It
+now asks the driver instead. Code that relied on CUDA being initialized after
+the import (a `fork` that happened to work, a device count read without
+`torch.cuda.init()`) should initialize it explicitly.
+
+### CuTe-DSL kernels are kept on disk
+
+The attention, gated-MLP and recurrent-step kernels written in the CuTe DSL
+used to be compiled by every process that needed them. They are now exported
+into the kernel cache (`OASR_JIT_DIR`, `/cache` in the image) the first time
+and loaded from it afterwards, like every other kernel. Nothing needs doing;
+the first start after the upgrade compiles them once more, and later starts
+are that much shorter. A cache on temporary storage loses them with
+everything else. `OASR_CUTE_PERSIST=0` restores the old behaviour, and
+`OASR_DISABLE_JIT=1` now applies to these kernels too: one that is neither
+precompiled nor cached is not compiled, and an unnamed attention call takes
+the C++ lane instead.
+
+### The default GEMM tile changed
+
+A GEMM with no tuning entry for its shape, and the GEMM inside the fused CTC
+head, run one configuration per GPU architecture, chosen from measurements on
+that architecture and held in one table for C++ and Python
+([kernels](kernels.md#one-default-configuration-per-architecture)). It was two
+tables, and neither tile was the measured one. On Ampere, Ada and the RTX 50
+series the old and the new default are both in the batch-invariant class, so
+outputs are bit-identical and only timing moves. On Hopper and Blackwell the
+default is a different CUTLASS 3.x kernel, whose rounding differs in the last
+bit as any two such kernels do. A tuning file built before the upgrade stays
+valid: an entry names its configuration explicitly, except `"default"`, which
+means this process's default and so follows the table.
+
+### `OASR_DISABLE_JIT` degrades before it refuses
+
+A kernel that is not precompiled used to be an error under
+`OASR_DISABLE_JIT=1`, always. Where another backend computes the same
+function, that one now serves and the log says so once: a portable module in
+place of a tuned one, the C++ attention lane in place of a missing CuTe-DSL
+kernel ([kernels](kernels.md#when-a-backend-cannot-be-had)). A kernel with no
+stand-in is refused as before. `oasr jit status --require-prebuilt` is
+unchanged and still fails on anything that is not the tuned module, which is
+the check for a deployment that wants no stand-in.
+
+### The container image has no default argument
+
+The image used to run `oasr-server --help` when started without arguments. It
+now runs `oasr-server`, so a container configured only through `OASR_*`
+variables serves ([deployment](deployment.md#configuration-from-the-environment)).
+Started with neither a flag nor a variable, it says which is missing and exits.
+A script that relied on `docker run IMAGE` printing the help passes `--help`.
+
+### An `EngineConfig` is checked when it is built
+
+Every field has a declared type and, where it has one, a range. A value outside
+them raises `TypeError` or `ValueError` naming the field, before the model
+loads. Code that built a configuration with a wrong-typed value and never hit
+the path that read it now fails at construction.
+
+### The kernel functions refuse a wrong operand
+
+`oasr.gemm`, `oasr.gemm_activation`, `oasr.bmm`, `oasr.group_gemm` and the dense
+convolutions check every operand. Two things follow for code that calls them
+directly; `oasr.layers` is not affected.
+
+- An `out=`, a weight or a bias of the wrong device, dtype, shape or layout
+  raises `TypeError` or `ValueError`. The alignment refusal ("8-aligned") was
+  a `RuntimeError` and is now a `ValueError`.
+- The bias of a GEMM is one row of `N`, added to every output row. An
+  `[M, N]` bias was documented and was read as its first row; it is refused.

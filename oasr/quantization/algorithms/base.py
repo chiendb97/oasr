@@ -22,6 +22,8 @@ from typing import Any, Callable, ClassVar, Dict, Mapping, Optional, Type
 
 from torch import nn
 
+from oasr import _plugins
+
 from ..layout import QuantLayout
 from ..spec import QuantizationSpec
 
@@ -68,6 +70,7 @@ def build_algorithm(name: str, options: Optional[Mapping[str, Any]] = None) -> Q
     """An algorithm instance, its options typed from *options* (strings allowed)."""
     from . import rtn, smoothquant, static_inputs  # noqa: F401  -- register the built-ins
 
+    _plugins.load(_plugins.AXES["quantization"].group)
     cls = _ALGORITHMS.get(name)
     if cls is None:
         raise ValueError(
@@ -102,4 +105,5 @@ def _build_options(cls: Type[QuantAlgorithm], values: Dict[str, Any]) -> Any:
 def list_algorithms() -> Dict[str, Type[QuantAlgorithm]]:
     from . import rtn, smoothquant  # noqa: F401
 
+    _plugins.load(_plugins.AXES["quantization"].group)
     return dict(_ALGORITHMS)

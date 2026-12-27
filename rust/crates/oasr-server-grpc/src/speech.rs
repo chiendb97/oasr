@@ -943,6 +943,7 @@ impl pb::speech_server::Speech for SpeechService {
                         transcript = %privacy::Transcript(&text),
                         "recognize ok"
                     );
+                    grpc_unary().real_time_factor(audio_seconds, start.elapsed());
                     Ok(Response::new(pb::RecognizeResponse {
                         results: vec![pb::SpeechRecognitionResult {
                             alternatives: build_alternatives(
@@ -1110,6 +1111,10 @@ impl pb::speech_server::Speech for SpeechService {
             // behaviour as the server's latency.
             let mut first_audio_at: Option<Instant> = None;
             let mut ttfp_recorded = false;
+            // What the final transcript is timed from: the last audio sent.
+            let mut last_audio_at: Option<Instant> = None;
+            // Counted as an open session for as long as this task runs.
+            let _open = grpc_streaming().session();
             // Accumulated so the per-request audio duration can be recorded at
             // the end: a live stream has no total until it closes, while the
             // RTFx denominator has to accrue as chunks arrive.
@@ -1177,6 +1182,9 @@ impl pb::speech_server::Speech for SpeechService {
                                     let _ = out_tx.send(Err(st)).await;
                                     handle.finish();
                                     break;
+                                }
+                                if let Some(last) = last_audio_at.take() {
+                                    grpc_streaming().final_transcript(last.elapsed());
                                 }
                                 let transcript = text.clone();
                                 let ended_at = end_time_s.unwrap_or(0.0);
@@ -1256,7 +1264,9 @@ impl pb::speech_server::Speech for SpeechService {
                                     if chunk.is_empty() {
                                         continue;
                                     }
-                                    first_audio_at.get_or_insert_with(Instant::now);
+                                    let now = Instant::now();
+                                    first_audio_at.get_or_insert(now);
+                                    last_audio_at = Some(now);
                                     let seconds = f32_pcm_seconds(chunk.len(), engine_rate);
                                     audio_seconds += seconds;
                                     grpc_streaming().audio_ingested(seconds);

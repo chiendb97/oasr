@@ -1,0 +1,27 @@
+# A streaming server with a mounted checkpoint, a test key, no persistent
+# cache, scaled on open sessions.
+model: /models/zipformer-streaming
+config:
+  service-mode: streaming
+  max-batch-size: 128
+apiKey:
+  value: not-a-real-key
+cache:
+  enabled: false
+preStopSeconds: 0
+extraEnv:
+  - name: HF_HUB_OFFLINE
+    value: "1"
+extraVolumes:
+  - name: models
+    persistentVolumeClaim:
+      claimName: models
+      readOnly: true
+extraVolumeMounts:
+  - name: models
+    mountPath: /models
+    readOnly: true
+autoscaling:
+  enabled: true
+  metric: sessions
+  threshold: 96

@@ -209,7 +209,13 @@ def _capability_probe() -> Tuple[Optional[Tuple[int, int]], Optional[str]]:
 
         if not torch.cuda.is_available():
             return None, "sdpa"
-        cap = torch.cuda.get_device_capability()
+        # Not ``torch.cuda.get_device_capability()``: this runs at import, and
+        # that call creates a CUDA context in whichever process imported us.
+        from oasr.compilation_context import current_device_capability
+
+        cap = current_device_capability()
+        if cap is None:
+            return None, "sdpa"
     except Exception:
         return None, "sdpa"
 
@@ -303,6 +309,51 @@ except Exception:
 # ---------------------------------------------------------------------------
 
 
+#: :func:`_compiled_fmha`'s key, in order: the whole specialization of one kernel.
+_FMHA_KEY = (
+    "arch",
+    "head_dim",
+    "dtype_str",
+    "num_heads",
+    "num_kv_heads",
+    "has_bias",
+    "paged",
+    "block_size",
+    "m_block",
+    "n_block",
+    "num_threads",
+    "bias_aligned",
+    "causal",
+    "has_seqstart",
+    "hopper",
+    "split",
+)
+_FMHA_FLAGS = ("has_bias", "paged", "bias_aligned", "causal", "has_seqstart", "hopper", "split")
+
+
+def _fmha_spec(*key: Any):
+    """The persistent-cache spec of one configuration (:mod:`oasr.jit.cute_dsl`).
+
+    *key* is :func:`_compiled_fmha`'s, positionally and in full; the flags are
+    normalised to ``bool`` so a truthy spelling names the same object.
+    """
+    from . import cute_dsl
+
+    params = dict(zip(_FMHA_KEY, key))
+    params["arch"] = [int(v) for v in params["arch"]]
+    for flag in _FMHA_FLAGS:
+        params[flag] = bool(params[flag])
+    flags = "".join(f"_{flag}" for flag in _FMHA_FLAGS if params[flag])
+    label = (
+        f"fmha_{params['dtype_str']}_d{params['head_dim']}"
+        f"_h{params['num_heads']}x{params['num_kv_heads']}"
+        f"_{params['m_block']}x{params['n_block']}{flags}"
+    )
+    return cute_dsl.CuteDslJitSpec(
+        "fmha", label, params, functools.partial(_compile_fmha, *key), sources=(__file__,)
+    )
+
+
 @functools.cache
 def _compiled_fmha(
     arch: Tuple[int, int],
@@ -338,8 +389,12 @@ def _compiled_fmha(
     warp-specialized kernel reads q, k, v and the output through their own
     strides -- only the caller's TMA rule binds them -- where every other
     variant needs them row-major.
+
+    The kernel itself comes through the persistent cache: a precompiled
+    object, the JIT cache's, or a compile (:func:`_compile_fmha`) whose result
+    is kept for the next process.
     """
-    # Runs only on a cache miss: remember the signature this tile is for, so
+    # Runs only on an in-process cache miss: remember the signature this tile is for, so
     # :func:`precompile_fmha_variants` can compile its siblings ahead of traffic.
     _SEEN_SIGNATURES.add(
         _Signature(
@@ -347,6 +402,35 @@ def _compiled_fmha(
             causal, has_seqstart,
         )  # fmt: skip
     )
+    return _fmha_spec(
+        arch, head_dim, dtype_str, num_heads, num_kv_heads, has_bias, paged, block_size,
+        m_block, n_block, num_threads, bias_aligned, causal, has_seqstart, hopper, split,
+    ).build_and_load()  # fmt: skip
+
+
+def _compile_fmha(
+    arch: Tuple[int, int],
+    head_dim: int,
+    dtype_str: str,
+    num_heads: int,
+    num_kv_heads: int,
+    has_bias: bool,
+    paged: bool,
+    block_size: int,
+    m_block: int,
+    n_block: int,
+    num_threads: int,
+    bias_aligned: bool = False,
+    causal: bool = False,
+    has_seqstart: bool = False,
+    hopper: bool = False,
+    split: bool = False,
+    **compile_options: Any,
+):
+    """Compile one configuration (see :func:`_compiled_fmha` for the arguments).
+
+    *compile_options* are :func:`oasr.jit.cute_dsl.compile_options`.
+    """
     import cutlass
     import cutlass.cute as cute
     import torch
@@ -586,7 +670,7 @@ def _compiled_fmha(
         softmax_scale,
         stream,
         *partials,
-        options="--enable-tvm-ffi",
+        **compile_options,
     )
 
 
@@ -612,11 +696,27 @@ def cute_takes_partials() -> bool:
     return _takes_partials(pick_arch_cls(*cap))
 
 
+def _combine_spec(head_dim: int, dtype_str: str):
+    from . import cute_dsl
+
+    return cute_dsl.CuteDslJitSpec(
+        "fmha",
+        f"combine_{dtype_str}_d{head_dim}",
+        {"kernel": "combine", "head_dim": int(head_dim), "dtype_str": dtype_str},
+        functools.partial(_compile_fmha_combine, head_dim, dtype_str),
+        sources=(__file__,),
+    )
+
+
 @functools.cache
 def get_compiled_fmha_combine(*, head_dim: int, dtype_str: str):
-    """The CuTeDSL split-KV combine pass (:class:`FmhaCombine`), compiled once
-    per ``(head_dim, dtype)``: ``fn(out, o_partial, lse_partial, stream)``, the
-    output through its own strides."""
+    """The CuTeDSL split-KV combine pass (:class:`FmhaCombine`), one per
+    ``(head_dim, dtype)``: ``fn(out, o_partial, lse_partial, stream)``, the
+    output through its own strides.  Through the persistent cache."""
+    return _combine_spec(head_dim, dtype_str).build_and_load()
+
+
+def _compile_fmha_combine(head_dim: int, dtype_str: str, **compile_options: Any):
     import cuda.bindings.driver as cuda_driver
     import cutlass
     import cutlass.cute as cute
@@ -645,8 +745,31 @@ def get_compiled_fmha_combine(*, head_dim: int, dtype_str: str):
             leading_dim=3
         ),
         stream,
-        options="--enable-tvm-ffi",
+        **compile_options,
     )
+
+
+def _fmha_spec_from_params(params):
+    """Rebuild any of the family's three kernels from a recorded identity."""
+    kind = params.get("kernel")
+    if kind == "combine":
+        return _combine_spec(params["head_dim"], params["dtype_str"])
+    if kind == "varlen":
+        key = [params[name] for name in _VARLEN_KEY]
+        key[0] = tuple(key[0])
+        return _varlen_spec(*key)
+    key = [params[name] for name in _FMHA_KEY]
+    key[0] = tuple(key[0])
+    return _fmha_spec(*key)
+
+
+def _register_family() -> None:
+    from . import cute_dsl
+
+    cute_dsl.register_family("fmha", _fmha_spec_from_params)
+
+
+_register_family()
 
 
 @functools.cache
@@ -1108,6 +1231,38 @@ def cute_hopper_enabled() -> bool:
 # ---------------------------------------------------------------------------
 
 
+_VARLEN_KEY = (
+    "arch",
+    "head_dim",
+    "dtype_str",
+    "num_heads",
+    "num_kv_heads",
+    "has_bias",
+    "m_block",
+    "n_block",
+    "num_threads",
+    "bias_aligned",
+)
+
+
+def _varlen_spec(*key: Any):
+    from . import cute_dsl
+
+    params = dict(zip(_VARLEN_KEY, key), kernel="varlen")
+    params["arch"] = [int(v) for v in params["arch"]]
+    for flag in ("has_bias", "bias_aligned"):
+        params[flag] = bool(params[flag])
+    flags = "".join(f"_{flag}" for flag in ("has_bias", "bias_aligned") if params[flag])
+    label = (
+        f"varlen_{params['dtype_str']}_d{params['head_dim']}"
+        f"_h{params['num_heads']}x{params['num_kv_heads']}"
+        f"_{params['m_block']}x{params['n_block']}{flags}"
+    )
+    return cute_dsl.CuteDslJitSpec(
+        "fmha", label, params, functools.partial(_compile_fmha_varlen, *key), sources=(__file__,)
+    )
+
+
 @functools.cache
 def _compiled_fmha_varlen(
     arch: Tuple[int, int],
@@ -1120,6 +1275,27 @@ def _compiled_fmha_varlen(
     n_block: int,
     num_threads: int,
     bias_aligned: bool = False,
+):
+    """``FmhaSm80.forward_varlen`` for packed ``(total, H, D)`` inputs, through
+    the persistent cache (:func:`_compile_fmha_varlen` compiles it)."""
+    return _varlen_spec(
+        arch, head_dim, dtype_str, num_heads, num_kv_heads, has_bias,
+        m_block, n_block, num_threads, bias_aligned,
+    ).build_and_load()  # fmt: skip
+
+
+def _compile_fmha_varlen(
+    arch: Tuple[int, int],
+    head_dim: int,
+    dtype_str: str,
+    num_heads: int,
+    num_kv_heads: int,
+    has_bias: bool,
+    m_block: int,
+    n_block: int,
+    num_threads: int,
+    bias_aligned: bool = False,
+    **compile_options: Any,
 ):
     """Compile ``FmhaSm80.forward_varlen`` for packed ``(total, H, D)`` inputs.
 
@@ -1250,7 +1426,7 @@ def _compiled_fmha_varlen(
         max_seqlen_q,
         softmax_scale,
         stream,
-        options="--enable-tvm-ffi",
+        **compile_options,
     )
 
 

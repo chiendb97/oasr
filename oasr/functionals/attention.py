@@ -20,6 +20,7 @@ from oasr.api_logging import oasr_api
 from oasr.jit import attention as _jit_attention
 from oasr.jit.attention import (
     fmha_backend_for,
+    fmha_config_supported,
     fmha_cxx_supports,
     fmha_decode_backend,
     fmha_kv8_backend,
@@ -28,6 +29,7 @@ from oasr.jit.attention import (
     select_backend,
 )
 from oasr.jit.attention_select import AttnChoice as _AttnChoice, tuned_choice as _tuned_choice
+from oasr.jit.errors import JitDisabledError
 
 from . import attention_external as _attn_ext
 
@@ -539,6 +541,71 @@ def _unpack_choice(
     return choice.lane, None, None, None
 
 
+#: The fused lanes an unnamed call found it cannot have in this process, and
+#: why.  Only the C++ lane is ever in it: its modules are a few cells that do
+#: not depend on a model, so one of them missing means the provider was built
+#: without the lane, and asking again per call would cost a spec each time.  A
+#: CuTeDSL kernel is one specialization of many, so its absence says nothing
+#: about the next one's.
+_LANE_OUT: dict = {}
+
+#: Attention geometries whose CuTeDSL kernel an unnamed call found missing, and
+#: the lane that served instead.  Keyed by what a model fixes -- head dim,
+#: dtype, head counts, layout, masks -- and not by the tile, so one missing
+#: specialization sends that geometry's calls to the stand-in lane directly:
+#: looking the kernel up again on every call, to be refused again, measured
+#: three times the cost of the call it was for.  The stand-in is a fused lane
+#: serving the same call, so what a present tile of that geometry loses by
+#: going with it is the difference between two kernels, not a kernel.
+_CUTE_OUT: dict = {}
+
+
+def forget_step_downs() -> None:
+    """Ask every lane again (tests, a provider installed since)."""
+    _LANE_OUT.clear()
+    _CUTE_OUT.clear()
+
+
+def _lane_behind(
+    passed: str, *, D: int, dtype_str: str, paged: bool, causal: bool, windowed: bool
+) -> str:
+    """The lane an unnamed call takes when *passed* cannot be had (:mod:`oasr.jit.fallback`).
+
+    The other fused lane when it serves this call -- its masks, its layout,
+    its head dim -- else SDPA, which serves every call.  From the CuTeDSL lane
+    that is the C++ one wherever it implements the configuration.  From the
+    C++ lane it is the CuTeDSL one only on an architecture whose ``auto`` is
+    that lane: where ``auto`` is the C++ lane (sm_90) the CuTeDSL kernel runs
+    when it is named and not otherwise, a rule a missing module does not
+    change.  A pure function of the call and of what this process can load,
+    never of capture state (rule 11).
+    """
+    if passed == "cute":
+        if "cxx" not in _LANE_OUT and fmha_cxx_supports(
+            head_dim=D, dtype_str=dtype_str, paged=paged, causal=causal, local=windowed
+        ):
+            return "cxx"
+        return "sdpa"
+    if (
+        not windowed
+        and select_backend() == "cute"
+        and fmha_config_supported(head_dim=D, dtype_str=dtype_str, paged=paged, causal=causal)
+    ):
+        return "cute"
+    return "sdpa"
+
+
+def _step_down(passed: str, exc: JitDisabledError, behind: str) -> None:
+    """Record that an unnamed call left *passed* for *behind*, and why."""
+    from oasr.jit import fallback
+
+    why = str(fallback.unavailable(exc))
+    if passed == "cxx":
+        _LANE_OUT[passed] = why
+    note = "torch scaled-dot-product attention" if behind == "sdpa" else ""
+    fallback.record("attention", behind, [(passed, why)], note)
+
+
 def _untuned_backend(
     q: torch.Tensor, *, D: int, paged: bool, causal: bool, windowed: bool, has_bias: bool
 ) -> str:
@@ -871,6 +938,9 @@ def fmha(
     # interleaved benchmark arm affordable.
     windowed = window_left >= 0 or window_right >= 0
     half = q.dtype in (torch.float16, torch.bfloat16)
+    # Nobody named a lane, here or for the process: the only case in which a
+    # lane that cannot be had gives way to the next (`oasr.jit.fallback`).
+    unnamed = backend is None and _jit_attention._BACKEND_MODE == "auto"
     # The measured choice's lane configuration, when a tuning file names one.
     tile: Optional[tuple] = None
     splits: Optional[int] = None
@@ -951,32 +1021,61 @@ def fmha(
             q, D=D, paged=paged, causal=causal, windowed=windowed, has_bias=attn_bias is not None
         )
 
-    if backend == "cxx" and q.dtype in (torch.float16, torch.bfloat16):
-        return _call_cxx(
-            q,
-            k,
-            v,
-            out,
-            B=B,
-            H=H,
-            T_q=T_q,
+    if backend == "cxx" and half and unnamed and "cxx" in _LANE_OUT:
+        # Found missing earlier in this process: the lane behind it, without
+        # asking for the module again.
+        backend = _lane_behind(
+            "cxx",
             D=D,
-            H_kv=H_kv,
-            T_k=T_k,
+            dtype_str="float16" if q.dtype is torch.float16 else "bfloat16",
             paged=paged,
-            softmax_scale=softmax_scale,
-            attn_bias=attn_bias,
-            cache_seqlens=cache_seqlens,
-            cache_seqstarts=cache_seqstarts,
-            block_table=block_table,
             causal=causal,
-            window_left=window_left,
-            window_right=window_right,
-            window_chunk=window_chunk,
-            window_offset=window_offset,
-            splits=splits,
-            sm90_tile=sm90_tile,
+            windowed=windowed,
         )
+        tile = splits = sm90_tile = None
+    if backend == "cxx" and half:
+        try:
+            return _call_cxx(
+                q,
+                k,
+                v,
+                out,
+                B=B,
+                H=H,
+                T_q=T_q,
+                D=D,
+                H_kv=H_kv,
+                T_k=T_k,
+                paged=paged,
+                softmax_scale=softmax_scale,
+                attn_bias=attn_bias,
+                cache_seqlens=cache_seqlens,
+                cache_seqstarts=cache_seqstarts,
+                block_table=block_table,
+                causal=causal,
+                window_left=window_left,
+                window_right=window_right,
+                window_chunk=window_chunk,
+                window_offset=window_offset,
+                splits=splits,
+                sm90_tile=sm90_tile,
+            )
+        except JitDisabledError as exc:
+            # The lane's module is not precompiled and may not be compiled.  A
+            # named lane is required, so that is the answer; an unnamed call
+            # takes the next lane that serves it.  Nothing was launched.
+            if not unnamed:
+                raise
+            backend = _lane_behind(
+                "cxx",
+                D=D,
+                dtype_str="float16" if q.dtype is torch.float16 else "bfloat16",
+                paged=paged,
+                causal=causal,
+                windowed=windowed,
+            )
+            _step_down("cxx", exc, backend)
+            tile = splits = sm90_tile = None
 
     # The CuTeDSL kernel has no per-row sliding window -- its `local` axis is
     # the per-stream `[seqstart_k, seqlen_k)` pair, which is a different thing.
@@ -1019,6 +1118,36 @@ def fmha(
         )
         return out
 
+    # What the caller passed: the paged padding below is this lane's alone.
+    caller_bias, caller_table = attn_bias, block_table
+    if _CUTE_OUT and unnamed:
+        # This geometry's kernel was found missing earlier: its stand-in lane,
+        # without looking the kernel up to be refused again.
+        stood_in = _CUTE_OUT.get(
+            (D, q.dtype, H, H_kv, paged, block_size, attn_bias is not None, causal, windowed)
+        )
+        if stood_in is not None:
+            served: torch.Tensor = fmha(
+                q,
+                k,
+                v,
+                softmax_scale=softmax_scale,
+                attn_bias=attn_bias,
+                cache_seqlens=cache_seqlens,
+                cache_seqstarts=cache_seqstarts,
+                block_table=block_table,
+                causal=causal,
+                window_left=window_left,
+                window_right=window_right,
+                out=out,
+                validate=False,
+                backend=stood_in,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                window_chunk=window_chunk,
+                window_offset=window_offset,
+            )
+            return served
     if block_table is not None:
         m_tile, n_tile, _ = tile if tile is not None else _CUTE_DEFAULT_TILE
         # The CuTeDSL lane's warp-specialized kernel predicates its bias reads
@@ -1033,28 +1162,90 @@ def fmha(
             attn_bias, block_table = _pad_paged_inputs(
                 attn_bias, block_table, block_size=block_size
             )
-    return _call_cute_dsl(
-        q,
-        k,
-        v,
-        out,
-        B=B,
-        H=H,
-        T_q=T_q,
-        D=D,
-        H_kv=H_kv,
-        T_k=T_k,
-        paged=paged,
-        block_size=block_size,
-        softmax_scale=softmax_scale,
-        attn_bias=attn_bias,
-        cache_seqlens=cache_seqlens,
-        cache_seqstarts=cache_seqstarts,
-        block_table=block_table,
-        causal=causal,
-        tile=tile,
-        splits=splits,
-    )
+    try:
+        return _call_cute_dsl(
+            q,
+            k,
+            v,
+            out,
+            B=B,
+            H=H,
+            T_q=T_q,
+            D=D,
+            H_kv=H_kv,
+            T_k=T_k,
+            paged=paged,
+            block_size=block_size,
+            softmax_scale=softmax_scale,
+            attn_bias=attn_bias,
+            cache_seqlens=cache_seqlens,
+            cache_seqstarts=cache_seqstarts,
+            block_table=block_table,
+            causal=causal,
+            tile=tile,
+            splits=splits,
+        )
+    except JitDisabledError as exc:
+        # This specialization is not precompiled and may not be compiled.  As
+        # for the C++ lane above: a named lane is required, an unnamed call
+        # takes the next one.  The kernel is looked up before anything is
+        # launched, so `out` is untouched.
+        if not unnamed:
+            raise
+        behind = _lane_behind(
+            "cute",
+            D=D,
+            dtype_str="float16" if q.dtype is torch.float16 else "bfloat16",
+            paged=paged,
+            causal=causal,
+            windowed=windowed,
+        )
+        again = functools.partial(
+            fmha,
+            q,
+            k,
+            v,
+            softmax_scale=softmax_scale,
+            attn_bias=caller_bias,
+            cache_seqlens=cache_seqlens,
+            cache_seqstarts=cache_seqstarts,
+            block_table=caller_table,
+            causal=causal,
+            window_left=window_left,
+            window_right=window_right,
+            out=out,
+            validate=False,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            window_chunk=window_chunk,
+            window_offset=window_offset,
+        )
+        geometry = (
+            D,
+            q.dtype,
+            H,
+            H_kv,
+            paged,
+            block_size,
+            caller_bias is not None,
+            causal,
+            windowed,
+        )
+        if behind == "cxx":
+            try:
+                result: torch.Tensor = again(backend="cxx")
+            except JitDisabledError as second:
+                # Neither fused lane can be had: the reference serves the call.
+                _step_down("cxx", second, "sdpa")
+                behind = "sdpa"
+            else:
+                _step_down("cute", exc, "cxx")
+                _CUTE_OUT[geometry] = "cxx"
+                return result
+        _step_down("cute", exc, behind)
+        reference: torch.Tensor = again(backend="sdpa")
+        _CUTE_OUT[geometry] = "sdpa"
+        return reference
 
 
 # ---------------------------------------------------------------------------

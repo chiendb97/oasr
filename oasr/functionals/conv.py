@@ -59,9 +59,24 @@ def _get_conv_module():
 
 @functools.cache
 def _get_conv2d_module():
+    """The dense Conv2D variants: the pinned module, else the portable one under their names.
+
+    Only where the pinned module cannot be had (:mod:`oasr.jit.fallback`).  The
+    portable module has the two Conv2D launchers and no ``conv1d_*`` one, so a
+    Conv1d routed through this kernel is refused by name there.
+    """
+    from oasr.jit import fallback
     from oasr.jit.conv import gen_conv2d_module
 
-    return gen_conv2d_module().build_and_load()
+    return fallback.load_module(
+        "conv2d",
+        gen_conv2d_module(),
+        adapt=lambda module: fallback.PortableVariants(
+            module,
+            {"conv2d_": "conv2d"},
+            refused={"conv1d_": "the Conv1d launchers of this kernel have no portable build"},
+        ),
+    )
 
 
 @functools.cache
@@ -73,9 +88,11 @@ def _get_cudnn_conv2d_module():
 
 @functools.cache
 def _get_grouped_conv2d_module():
+    from oasr.jit import fallback
     from oasr.jit.conv import gen_grouped_conv2d_module
 
-    return gen_grouped_conv2d_module().build_and_load()
+    # The portable Conv2D module carries these two launchers as well.
+    return fallback.load_module("grouped_conv2d", gen_grouped_conv2d_module())
 
 
 def _is_pointwise_conv2d(

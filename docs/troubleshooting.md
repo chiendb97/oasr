@@ -20,8 +20,10 @@ the fix for whatever is missing.
 
 | You see | Cause | Do |
 |---|---|---|
-| The start seems to hang for minutes | It is compiling kernels for your GPU; the log says `compiling CUDA kernel module ...` for each | Wait. The next start uses the cache. Keep `~/.cache/oasr/jit` (in a container, the `/cache` volume) |
+| The start seems to hang for minutes | It is compiling kernels for your GPU; the log says `compiling CUDA kernel module ...` for each | Wait, or [build them ahead of time](deployment.md#kernels-built-ahead-of-time). The next start uses the cache. Keep `~/.cache/oasr/jit` (in a container, the `/cache` volume) |
 | Every start compiles again | The cache is not kept: a container without the `/cache` volume, or `OASR_JIT_DIR` on temporary storage | Mount the volume |
+| The log says `kernel family 'gemm': ... using the portable module` (or `'attention': ... using cxx`) | `OASR_DISABLE_JIT=1`, and the tuned kernel for this GPU is not among the precompiled ones. The server is running on the next backend that computes the same thing, more slowly | Build the pinned provider for this architecture (`python -m oasr.aot --arch ...`); for an attention kernel, warm the cache with your model first. `oasr doctor` lists what is on a stand-in ([deployment](deployment.md#kernels-built-ahead-of-time)) |
+| `JitDisabledError: kernel module ... is not precompiled` | `OASR_DISABLE_JIT=1` and a kernel no ahead-of-time provider holds for this GPU. The message says why each candidate was passed over: another architecture, or sources that have changed since it was built | Rebuild with `python -m oasr.aot` in the image you run ([deployment](deployment.md#kernels-built-ahead-of-time)); `oasr jit status` lists every module. Or unset the variable and let it compile |
 | `no such checkpoint directory: ...` | `--ckpt-dir` is a path that does not exist | Fix the path. The message names the directory it looked for |
 | `... is not a directory here, not a name in the catalogue, and not a repository the Hub will give this machine` | A mistyped model name, or a private or gated repository | `oasr models --available` for the names; `hf auth login` or `HF_TOKEN` for a private repository |
 | `Address already in use` | Another process holds the port; the server checks before it loads the model | `--http-bind` / `--grpc-bind` with another port |
@@ -31,6 +33,10 @@ the fix for whatever is missing.
 | A kernel change has no effect (developers) | A stale kernel cache | `rm -rf ~/.cache/oasr/jit` |
 
 ## Requests
+
+Every response has an `x-request-id` header. Send it with a report, or search
+the server's log for it: each line written for that request carries it as
+`request_id` ([serving](serving.md#request-ids)).
 
 | Status | You see | Cause | Do |
 |---|---|---|---|

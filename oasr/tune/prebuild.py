@@ -160,9 +160,12 @@ def prebuild(
     from oasr.jit.core import require_known_cuda_arch
     from oasr.jit.cubin_loader import is_complete_shared_object, locked_compile
 
-    require_known_cuda_arch("the tuning modules")
     if specs is None:
         specs = modules_for(ops)
+    if any(getattr(spec, "mode", "pinned") != "portable" for _, spec in specs):
+        # A pinned module is built for one device, which must be known; a
+        # portable one names its own architectures (``oasr.jit.portable``).
+        require_known_cuda_arch("the kernel modules")
     pending, results = [], []
     for name, spec in specs:
         lib = spec._get_lib_path()

@@ -1,0 +1,25 @@
+{{- if .Values.autoscaling.enabled }}
+{{- $queries := dict
+      "queue" (printf "sum(oasr_engine_waiting{pod=~\"%s-.*\"})" (include "oasr.fullname" .))
+      "sessions" (printf "sum(oasr_sessions_active{pod=~\"%s-.*\"})" (include "oasr.fullname" .)) -}}
+{{- $query := required "autoscaling.metric is `queue` or `sessions`" (get $queries .Values.autoscaling.metric) -}}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "oasr.fullname" . }}
+  labels:
+    {{- include "oasr.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: {{ include "oasr.fullname" . }}
+  minReplicaCount: {{ .Values.autoscaling.minReplicas }}
+  maxReplicaCount: {{ .Values.autoscaling.maxReplicas }}
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: {{ .Values.autoscaling.prometheusAddress }}
+        query: {{ $query | quote }}
+        threshold: {{ .Values.autoscaling.threshold | quote }}
+{{- end }}

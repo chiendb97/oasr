@@ -32,9 +32,12 @@ _FUSED_64X64 = 2
 
 @functools.cache
 def _get_recurrent_module():
+    from oasr.jit import fallback
     from oasr.jit.recurrent import gen_recurrent_module
 
-    return gen_recurrent_module().build_and_load()
+    # The same launchers either way: the portable build is these sources
+    # without an architecture pinned.
+    return fallback.load_module("recurrent", gen_recurrent_module())
 
 
 def _check_layer_inputs(

@@ -4,8 +4,9 @@
 """Check that the facts a release repeats in several files agree.
 
 * **The version.**  ``oasr/__init__.py`` is the one source: ``pyproject.toml``
-  reads it (``dynamic = ["version"]``), ``rust/Cargo.toml``'s workspace version
-  and ``CITATION.cff`` must equal it, and ``CHANGELOG.md`` must have its entry.
+  reads it (``dynamic = ["version"]``), ``rust/Cargo.toml``'s workspace version,
+  ``CITATION.cff`` and the Helm chart (its ``version`` and the ``appVersion``
+  it deploys) must equal it, and ``CHANGELOG.md`` must have its entry.
 * **The CUDA architectures.**  ``setup.py``'s default, ``CMakeLists.txt``'s
   default and the JIT's target families (``oasr/jit/core.py``) are one list.
 * **The Python versions.**  Each minor ``requires-python`` admits has a
@@ -74,6 +75,14 @@ def check_version(errors: list[str]) -> str:
     m = re.search(r"^version:\s*\"?([^\"\n]+?)\"?\s*$", _read("CITATION.cff"), re.M)
     if not m or m.group(1) != version:
         errors.append(f"CITATION.cff: version {m.group(1) if m else 'missing'} != {version}")
+
+    chart = _read("charts/oasr/Chart.yaml")
+    for key in ("version", "appVersion"):
+        found = re.search(rf"^{key}:\s*\"?([^\"\n]+?)\"?\s*$", chart, re.M)
+        if not found or found.group(1) != version:
+            errors.append(
+                f"charts/oasr/Chart.yaml: {key} {found.group(1) if found else 'missing'} != {version}"
+            )
 
     if not re.search(rf"^## \[{re.escape(version)}\]", _read("CHANGELOG.md"), re.M):
         errors.append(f"CHANGELOG.md: no `## [{version}]` entry")

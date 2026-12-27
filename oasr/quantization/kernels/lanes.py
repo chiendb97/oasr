@@ -31,9 +31,11 @@ from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple, Type
 import torch
 import torch.nn.functional as F
 
+import oasr.functionals.scaled_mm as _smm
+
 # Called through the module, not a name bound at import, so a shape census
 # (``oasr.tune.capture``) that patches ``oasr.functionals.scaled_mm`` sees the call.
-import oasr.functionals.scaled_mm as _smm
+from oasr import _plugins
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..spec import QuantScheme
@@ -493,6 +495,7 @@ def choose_lane(
     refuse rather than fall back; with ``auto``, only the default lanes
     (``in_auto``) -- never a torch A/B arm.
     """
+    _plugins.load(_plugins.AXES["quantization"].group)
     backend = _backend()
     reasons = []
     for cls in _LANES:

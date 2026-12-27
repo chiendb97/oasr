@@ -677,6 +677,75 @@
           "legendFormat": "samples dropped {{engine}}"
         }
       ]
+    },
+    {
+      "type": "row",
+      "title": "Streaming sessions",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 53
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Time to final (p50 / p99)",
+      "description": "From the last audio a stream, or one turn of a realtime session, sent to its final transcript: what a caller waits after it stops talking. The request-duration panel cannot show this for a stream, whose duration is however long the caller spoke.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 54
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, api) (rate(oasr_time_to_final_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "p50 {{api}}"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, api) (rate(oasr_time_to_final_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "p99 {{api}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Open sessions and the decode queue",
+      "description": "A session holds its seat while its caller is silent, so open sessions, not a request rate, are what a streaming deployment is scaled on. The decode queue is uploads waiting for a CPU to decode them: a queue there is the host, not the GPU.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 54
+      },
+      "targets": [
+        {
+          "expr": "sum by (api) (oasr_sessions_active)",
+          "legendFormat": "sessions {{api}}"
+        },
+        {
+          "expr": "sum(oasr_decodes_running)",
+          "legendFormat": "decodes running"
+        },
+        {
+          "expr": "sum(oasr_decodes_waiting)",
+          "legendFormat": "decodes waiting"
+        }
+      ]
     }
   ]
 }

@@ -40,7 +40,60 @@ The first release. It ships as source on GitHub, as `oasr-server` on PyPI
   and gRPC (`oasr.speech.v1.Speech`); MP3, M4A/AAC,
   FLAC, Ogg Vorbis, Opus (Ogg and WebM, as a browser records it), WAV, AIFF
   and G.711 input at any sample rate; Prometheus
-  metrics, health and readiness probes; one replica per GPU with `--gpus`.
+  metrics, health and readiness probes; one replica per GPU with `--gpus`,
+  and an offline and a streaming replica behind one port with `--replica-set`.
+  Every flag is also an environment variable named after it
+  (`--max-batch-size` is `OASR_MAX_BATCH_SIZE`). Every response carries an
+  `x-request-id`, the caller's own if it sent one, and every log line of the
+  request has it. A Helm chart (`charts/oasr`) deploys it on Kubernetes.
+- **Python API.** `oasr.ASREngine`, `oasr.EngineConfig`, `oasr.DecodingOptions`
+  and `oasr.RequestOutput` are importable from the top level. They, the clients
+  in `oasr.client` and `oasr.from_pretrained` are the stable tier: a stable
+  name is deprecated, with a warning, before it is removed
+  (`docs/api_stability.md`). The kernels are internal. An `EngineConfig` is
+  checked field by field when it is built: a value of the wrong type or out of
+  range is refused by name, before the model loads. `oasr.gemm`, `oasr.bmm`,
+  `oasr.group_gemm` and the dense convolutions refuse a wrong operand
+  (`TypeError` for a device or dtype, `ValueError` for a shape or layout): an
+  `out=` of the wrong size is no longer written past, and a bias is one row.
+- **Ahead-of-time kernels.** `python -m oasr.aot --out-dir DIR --arch "9.0a 12.0a"`
+  compiles the kernel modules beforehand, without a GPU, into one provider
+  directory per architecture. `OASR_AOT_DIR` (or a package in the
+  `oasr.jit_cache` entry-point group) makes a process load them before it
+  compiles anything; a precompiled module is used only when its sources, flags
+  and architecture match, so it never shadows an edited kernel.
+  `OASR_DISABLE_JIT=1` turns a missing module into an error that names it, and
+  `oasr jit status` lists where each module would come from. The dispatching
+  launchers of the GEMM family, Conv2D and the recurrent layers also build
+  *portable* -- several architectures in one binary, chosen at run time
+  (`oasr.jit.portable`, `--portable`). `import oasr` no longer creates a CUDA
+  context.
+- **CuTe-DSL kernels are compiled once.** The attention, gated-MLP and
+  recurrent-step kernels written in the CuTe DSL are exported into the kernel
+  cache and loaded from it by later processes, instead of being compiled at
+  every start; an ahead-of-time provider can carry them
+  (`python -m oasr.aot` packages the recurrent table and every kernel the
+  machine's cache has recorded). An object is reused only while its sources,
+  parameters, target and compiler are unchanged. `OASR_CUTE_PERSIST=0` is the
+  old behaviour.
+- **A backend that cannot be had gives way to the next.** Under
+  `OASR_DISABLE_JIT=1` a kernel family whose tuned module is not precompiled
+  is served by its portable module, and an unnamed attention call whose
+  CuTe-DSL kernel is missing by the C++ lane, then SDPA
+  (`oasr.jit.fallback`). Each step is logged once and listed by
+  `oasr jit status` and `oasr doctor`; a backend that fails, rather than being
+  absent, is never stepped past. The WFST decoder builds portable too.
+- **One default GEMM configuration per architecture.**
+  `include/oasr/gemm/default_configs.inc` is read by the C++ headers and by
+  Python, which used to hold two different tiles; each line was chosen from
+  measurements on that architecture (`scripts/gemm_default_config.py`). An
+  untuned Conv2D on Turing no longer asks its module for a variant that was
+  never generated.
+- **Plugins.** Every extension axis reads an entry-point group
+  (`oasr.models`, `oasr.decode`, `oasr.streaming`, `oasr.batching`,
+  `oasr.tokenizers`, `oasr.features`, `oasr.vad`, `oasr.quantization`), so an
+  installed package adds a model, a decode family, a tokenizer or a feature
+  frontend without a change here (`docs/architecture.md`).
 - **Requests.** A request field is acted on or refused by name, never read and
   dropped: an unknown form field, a `prompt` or `language` the model cannot
   take, and speaker labels are `400`. `GET /v1/models` lists what the loaded

@@ -15,26 +15,40 @@ from .core import JitSpec, gen_jit_spec
 _WFST_DIR = env.OASR_CSRC_DIR / "decoder" / "wfst"
 _WFST_TESTS_DIR = env.OASR_CSRC_DIR / "tests" / "wfst"
 
+#: The decoder's translation units, relative to ``csrc/``; the binding is last.
+#: One list for the pinned module here and the portable one
+#: (:mod:`oasr.jit.portable`): the decoder is CUDA-core code with no
+#: architecture-specific kernel, so the same sources build for one target or many.
+WFST_SOURCES = (
+    "decoder/wfst/decoder.cu",  # GpuDecoder impl (single-TU with kernels)
+    "decoder/wfst/graph_io.cc",  # hlg.img loader (host)
+    "decoder/wfst/wfst_decoder.cu",  # TVM-FFI launcher (opaque-handle wrappers)
+    "decoder/wfst/wfst_decoder_jit_binding.cu",  # TVM-FFI exports
+)
+
+#: The decoder uses device lambdas / relaxed constexpr; --use_fast_math (in the
+#: default flags) matches the standalone build so device SASS -- hence numerics and
+#: perf -- are identical. -lineinfo mirrors the standalone build (profiling only).
+WFST_CUDA_CFLAGS = (
+    "--expt-relaxed-constexpr",
+    "--expt-extended-lambda",
+    "-lineinfo",
+)
+
 
 def gen_wfst_decoder_module() -> JitSpec:
-    """Generate the JIT spec for the GPU WFST decoder."""
-    sources = [
-        _WFST_DIR / "decoder.cu",  # GpuDecoder impl (single-TU with kernels)
-        _WFST_DIR / "graph_io.cc",  # hlg.img loader (host)
-        _WFST_DIR / "wfst_decoder.cu",  # TVM-FFI launcher (opaque-handle wrappers)
-        _WFST_DIR / "wfst_decoder_jit_binding.cu",  # TVM-FFI exports
-    ]
-    # The decoder uses device lambdas / relaxed constexpr; --use_fast_math (in the
-    # default flags) matches the standalone build so device SASS — hence numerics and
-    # perf — are identical. -lineinfo mirrors the standalone build (profiling only).
+    """Generate the JIT spec for the GPU WFST decoder, pinned to this device's architecture.
+
+    It follows the lifecycle of every module (:class:`~oasr.jit.core.KernelSpec`):
+    a precompiled copy from an ahead-of-time provider, the JIT cache's, or a
+    compile on first use.  ``python -m oasr.aot`` builds it with the rest, and
+    :func:`oasr.jit.portable.gen_portable_module` builds the same sources for
+    several architectures in one binary.
+    """
     return gen_jit_spec(
         "wfst_decoder",
-        sources,
-        extra_cuda_cflags=[
-            "--expt-relaxed-constexpr",
-            "--expt-extended-lambda",
-            "-lineinfo",
-        ],
+        [env.OASR_CSRC_DIR / source for source in WFST_SOURCES],
+        extra_cuda_cflags=list(WFST_CUDA_CFLAGS),
     )
 
 

@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 #include <utility>
 
 using TensorView = tvm::ffi::TensorView;
@@ -163,15 +164,6 @@ inline T* OptionalDataPtr(Optional const& t) {
     return t.has_value() ? static_cast<T*>(t.value().data_ptr()) : nullptr;
 }
 
-// Alignment-8 iterators require both free dimensions to divide by eight. Check
-// uniformly at the launcher boundary instead of failing or rerouting later.
-#define CHECK_GEMM_ALIGNMENT(N, K)                                                        \
-    TVM_FFI_ICHECK((N) % 8 == 0 && (K) % 8 == 0)                                          \
-        << "GEMM needs both free dimensions 8-aligned (CUTLASS alignment-8 "              \
-           "iterators), got N=" << (N) << " K=" << (K)                                    \
-        << ". Pad the projection at the model layer -- see "                               \
-           "oasr.models.base.align_out_features / pad_output_projection."
-
 // CUTLASS's implicit-GEMM convolutions address each tensor with 32-bit byte
 // offsets.  Past 2 GiB they refuse the problem with a bare failure status, which
 // once surfaced as an engine-wide empty transcript; name the limit instead.
@@ -207,6 +199,24 @@ inline T* OptionalDataPtr(Optional const& t) {
                 << ::oasr::gemm::getGemmStatusString(oasr_status_)                        \
                 << (oasr_cuda_ == cudaSuccess ? "" : " -- ")                              \
                 << (oasr_cuda_ == cudaSuccess ? "" : cudaGetErrorString(oasr_cuda_));     \
+        }                                                                                 \
+    } while (0)
+
+// Raise for a dispatching facade's bare ``cudaError_t`` (include/oasr/gemm/*.cuh
+// collapse their status to one), adding what the device itself last reported.
+// In a portable build that is the difference between "unknown error" and "no
+// kernel image is available for execution on the device": a binary whose
+// architecture list does not include this GPU's generation.
+#define CHECK_CUDA_LAUNCH(status, what)                                                   \
+    do {                                                                                  \
+        const cudaError_t oasr_status_ = (status);                                        \
+        if (oasr_status_ != cudaSuccess) {                                                \
+            const cudaError_t oasr_last_ = cudaPeekAtLastError();                         \
+            const bool oasr_more_ = oasr_last_ != cudaSuccess && oasr_last_ != oasr_status_; \
+            TVM_FFI_THROW(RuntimeError)                                                   \
+                << (what) << " failed: " << cudaGetErrorString(oasr_status_)              \
+                << (oasr_more_ ? " -- " : "")                                             \
+                << (oasr_more_ ? cudaGetErrorString(oasr_last_) : "");                    \
         }                                                                                 \
     } while (0)
 
@@ -344,6 +354,299 @@ inline bool StorageOverlaps(const TensorView& a, const TensorView& b) {
             return true;
     }
     return false;
+}
+
+// =============================================================================
+// Operand checks for the GEMM and convolution launchers
+// =============================================================================
+//
+// What a launcher establishes before it takes a pointer: every operand is on the
+// device the kernel runs on, holds the element type the kernel was instantiated
+// for, is laid out the way the kernel indexes it, and is as large as the kernel
+// reads or writes.  `oasr.layers` passes operands that satisfy all of it, but
+// the functions are public too (`oasr.gemm(..., out=)`), and there a short or
+// mistyped `out` was a write past the end of the tensor.
+//
+// A wrong operand is the caller's to fix, so these raise the exception that says
+// so -- TypeError for a device or an element type, ValueError for a shape or a
+// layout -- instead of TVM_FFI_ICHECK's InternalError, which reads in Python as a
+// fault in the library.
+
+inline std::string ShapeString(const TensorView& x) {
+    std::string out = "(";
+    for (int i = 0; i < x.ndim(); ++i) {
+        out += (i ? ", " : "") + std::to_string(x.size(i));
+    }
+    return out + ")";
+}
+
+inline bool SameElementType(const TensorView& a, const TensorView& b) {
+    const DLDataType x = a.dtype(), y = b.dtype();
+    return x.code == y.code && x.bits == y.bits && x.lanes == y.lanes;
+}
+
+// `x` is on `like`'s CUDA device and holds `like`'s element type.
+inline void RequireOperandLike(const TensorView& x, const TensorView& like, const char* op,
+                               const char* name) {
+    if (x.device().device_type != kDLCUDA || x.device().device_id != like.device().device_id) {
+        TVM_FFI_THROW(TypeError) << op << ": " << name
+                                 << " must be a CUDA tensor on the input's device";
+    }
+    if (!SameElementType(x, like)) {
+        TVM_FFI_THROW(TypeError) << op << ": " << name << " must have the input's dtype";
+    }
+}
+
+inline void RequireContiguous(const TensorView& x, const char* op, const char* name) {
+    if (!x.IsContiguous()) {
+        TVM_FFI_THROW(ValueError) << op << ": " << name
+                                  << " must be contiguous (row-major, no padded strides)";
+    }
+}
+
+// Alignment-8 iterators need both free dimensions to divide by eight.  Refused
+// at the launcher boundary, with the fix named, rather than failing or being
+// rerouted later.
+inline void RequireGemmAligned(int64_t N, int64_t K) {
+    if (N % 8 != 0 || K % 8 != 0) {
+        TVM_FFI_THROW(ValueError)
+            << "GEMM needs both free dimensions 8-aligned (CUTLASS alignment-8 iterators), got N="
+            << N << " K=" << K
+            << ". Pad the projection at the model layer -- see "
+               "oasr.models.base.align_out_features / pad_output_projection.";
+    }
+}
+
+// A bias is one row of `width` elements, added to every output row or pixel.
+inline void CheckBiasRow(const Optional& bias, const TensorView& like, const TensorView& output,
+                         int64_t width, const char* op) {
+    if (!bias.has_value())
+        return;
+    const TensorView& b = bias.value();
+    RequireOperandLike(b, like, op, "bias");
+    if (b.numel() != width) {
+        TVM_FFI_THROW(ValueError) << op << ": bias must hold " << width
+                                  << " elements, one per output channel (it is added to every "
+                                     "row); got shape "
+                                  << ShapeString(b);
+    }
+    RequireContiguous(b, op, "bias");
+    if (StorageOverlaps(output, b)) {
+        TVM_FFI_THROW(ValueError) << op << ": out must not share memory with the bias";
+    }
+}
+
+struct GemmExtent {
+    int M;
+    int N;
+    int K;
+};
+
+// The operands of `out[..., N] = A[..., K] @ B[N, K]^T (+ bias[N])`.  Leading
+// dimensions of A are flattened into M rows, and `out` must hold M rows of N.
+inline GemmExtent CheckGemmOperands(const TensorView& output, const TensorView& A,
+                                    const TensorView& B, const Optional& bias, const char* op) {
+    if (A.device().device_type != kDLCUDA) {
+        TVM_FFI_THROW(TypeError) << op << ": A must be a CUDA tensor";
+    }
+    RequireOperandLike(B, A, op, "B");
+    RequireOperandLike(output, A, op, "out");
+    if (A.ndim() < 1 || B.ndim() != 2 || output.ndim() < 1) {
+        TVM_FFI_THROW(ValueError) << op
+                                  << ": expected A [..., K], B [N, K] and out [..., N]; got A "
+                                  << ShapeString(A) << ", B " << ShapeString(B) << ", out "
+                                  << ShapeString(output);
+    }
+    const int64_t K = A.size(A.ndim() - 1);
+    const int64_t N = B.size(0);
+    if (K < 1 || N < 1 || B.size(1) != K) {
+        TVM_FFI_THROW(ValueError) << op << ": B must be [N, K] with A's last dimension as K; got A "
+                                  << ShapeString(A) << " and B " << ShapeString(B);
+    }
+    RequireGemmAligned(N, K);
+    RequireContiguous(A, op, "A");
+    RequireContiguous(B, op, "B");
+    RequireContiguous(output, op, "out");
+    const int64_t M = A.numel() / K;
+    if (output.size(output.ndim() - 1) != N || output.numel() != M * N) {
+        TVM_FFI_THROW(ValueError) << op << ": out must hold " << M << " rows of " << N
+                                  << " (A's leading dimensions, then N); got shape "
+                                  << ShapeString(output);
+    }
+    if (M > INT32_MAX || N > INT32_MAX || K > INT32_MAX) {
+        TVM_FFI_THROW(ValueError) << op << ": a dimension exceeds what one launch can index";
+    }
+    if (StorageOverlaps(output, A) || StorageOverlaps(output, B)) {
+        TVM_FFI_THROW(ValueError) << op << ": out must not share memory with A or B";
+    }
+    CheckBiasRow(bias, A, output, N, op);
+    return {static_cast<int>(M), static_cast<int>(N), static_cast<int>(K)};
+}
+
+struct BmmExtent {
+    int batch;
+    int M;
+    int N;
+    int K;
+};
+
+// The operands of the tiled batched GEMM, `out[b] = A[b] @ B[b]^T`: three dense
+// 3-D tensors with one batch size.  Broadcasting, a strided operand and an
+// unaligned N or K belong to the general lane (csrc/bmm.cu), which checks its own.
+inline BmmExtent CheckBmmOperands(const TensorView& output, const TensorView& A,
+                                  const TensorView& B, const char* op) {
+    if (A.device().device_type != kDLCUDA) {
+        TVM_FFI_THROW(TypeError) << op << ": A must be a CUDA tensor";
+    }
+    RequireOperandLike(B, A, op, "B");
+    RequireOperandLike(output, A, op, "out");
+    if (A.ndim() != 3 || B.ndim() != 3 || output.ndim() != 3) {
+        TVM_FFI_THROW(ValueError) << op << ": expected A [B, M, K], B [B, N, K] and out [B, M, N]; "
+                                  << "got A " << ShapeString(A) << ", B " << ShapeString(B)
+                                  << ", out " << ShapeString(output);
+    }
+    const int64_t batch = A.size(0), M = A.size(1), K = A.size(2), N = B.size(1);
+    if (B.size(0) != batch || B.size(2) != K) {
+        TVM_FFI_THROW(ValueError) << op << ": B must be [B, N, K] with A's batch and K; got A "
+                                  << ShapeString(A) << " and B " << ShapeString(B);
+    }
+    RequireGemmAligned(N, K);
+    RequireContiguous(A, op, "A");
+    RequireContiguous(B, op, "B");
+    RequireContiguous(output, op, "out");
+    if (output.size(0) != batch || output.size(1) != M || output.size(2) != N) {
+        TVM_FFI_THROW(ValueError) << op << ": out must be (" << batch << ", " << M << ", " << N
+                                  << "); got shape " << ShapeString(output);
+    }
+    if (batch > INT32_MAX || M > INT32_MAX || N > INT32_MAX || K > INT32_MAX) {
+        TVM_FFI_THROW(ValueError) << op << ": a dimension exceeds what one launch can index";
+    }
+    if (StorageOverlaps(output, A) || StorageOverlaps(output, B)) {
+        TVM_FFI_THROW(ValueError) << op << ": out must not share memory with A or B";
+    }
+    return {static_cast<int>(batch), static_cast<int>(M), static_cast<int>(N), static_cast<int>(K)};
+}
+
+// The operands of the grouped GEMM: group i is `A[offsets[i-1]:offsets[i]] @
+// B[i]^T`, written to the same rows of `out`.  `offsets` is read on the host, so
+// what it holds is checked there (CheckGroupOffsets), after the copy.
+inline void CheckGroupGemmOperands(const TensorView& output, const TensorView& A,
+                                   const TensorView& B, const TensorView& offsets, const char* op) {
+    if (A.device().device_type != kDLCUDA) {
+        TVM_FFI_THROW(TypeError) << op << ": A must be a CUDA tensor";
+    }
+    RequireOperandLike(B, A, op, "B");
+    RequireOperandLike(output, A, op, "out");
+    if (offsets.device().device_type != kDLCUDA ||
+        offsets.device().device_id != A.device().device_id || offsets.dtype().code != kDLInt ||
+        offsets.dtype().bits != 32 || offsets.dtype().lanes != 1) {
+        TVM_FFI_THROW(TypeError) << op << ": offset must be an int32 CUDA tensor on A's device";
+    }
+    if (A.ndim() != 2 || B.ndim() != 3 || output.ndim() != 2 || offsets.ndim() != 1) {
+        TVM_FFI_THROW(ValueError) << op << ": expected A [L, K], B [G, N, K], offset [G] and out "
+                                  << "[L, N]; got A " << ShapeString(A) << ", B " << ShapeString(B)
+                                  << ", offset " << ShapeString(offsets) << ", out "
+                                  << ShapeString(output);
+    }
+    if (B.size(2) != A.size(1) || offsets.size(0) != B.size(0)) {
+        TVM_FFI_THROW(ValueError) << op
+                                  << ": B must be [G, N, K] with A's K, one group per offset; "
+                                  << "got A " << ShapeString(A) << ", B " << ShapeString(B)
+                                  << ", offset " << ShapeString(offsets);
+    }
+    RequireContiguous(A, op, "A");
+    RequireContiguous(B, op, "B");
+    RequireContiguous(output, op, "out");
+    RequireContiguous(offsets, op, "offset");
+    if (output.size(0) != A.size(0) || output.size(1) != B.size(1)) {
+        TVM_FFI_THROW(ValueError) << op << ": out must be (" << A.size(0) << ", " << B.size(1)
+                                  << "); got shape " << ShapeString(output);
+    }
+    if (A.size(0) > INT32_MAX || A.size(1) > INT32_MAX || B.size(1) > INT32_MAX ||
+        B.size(0) > INT32_MAX) {
+        TVM_FFI_THROW(ValueError) << op << ": a dimension exceeds what one launch can index";
+    }
+    if (StorageOverlaps(output, A) || StorageOverlaps(output, B)) {
+        TVM_FFI_THROW(ValueError) << op << ": out must not share memory with A or B";
+    }
+}
+
+// Group ends never go backwards and never pass the last row: each one is where
+// a group's rows stop, in A and in `out`.
+inline void CheckGroupOffsets(const int* offsets, int64_t groups, int64_t rows, const char* op) {
+    int64_t previous = 0;
+    for (int64_t i = 0; i < groups; ++i) {
+        if (offsets[i] < previous || offsets[i] > rows) {
+            TVM_FFI_THROW(ValueError)
+                << op << ": offset[" << i << "] = " << offsets[i]
+                << " is not a cumulative row count (each at least the one before it, at most "
+                << rows << ")";
+        }
+        previous = offsets[i];
+    }
+}
+
+struct Conv2dExtent {
+    int N;
+    int H;
+    int W;
+    int IC;
+    int K;
+    int R;
+    int S;
+};
+
+// The operands of an NHWC convolution: input [N, H, W, IC], filter [K, R, S, IC],
+// out [N, P, Q, K] with P and Q what the padding, stride and dilation give, and a
+// bias of K.
+inline Conv2dExtent CheckConv2dOperands(const TensorView& output, const TensorView& input,
+                                        const TensorView& filter, const Optional& bias,
+                                        int64_t pad_h, int64_t pad_w, int64_t stride_h,
+                                        int64_t stride_w, int64_t dilation_h, int64_t dilation_w,
+                                        const char* op) {
+    if (input.device().device_type != kDLCUDA) {
+        TVM_FFI_THROW(TypeError) << op << ": input must be a CUDA tensor";
+    }
+    RequireOperandLike(filter, input, op, "filter");
+    RequireOperandLike(output, input, op, "out");
+    if (input.ndim() != 4 || filter.ndim() != 4 || output.ndim() != 4) {
+        TVM_FFI_THROW(ValueError) << op << ": expected input [N, H, W, IC], filter [K, R, S, IC] "
+                                  << "and out [N, P, Q, K]; got input " << ShapeString(input)
+                                  << ", filter " << ShapeString(filter) << ", out "
+                                  << ShapeString(output);
+    }
+    if (pad_h < 0 || pad_w < 0 || stride_h < 1 || stride_w < 1 || dilation_h < 1 ||
+        dilation_w < 1) {
+        TVM_FFI_THROW(ValueError)
+            << op << ": padding must be non-negative and stride and dilation at least 1";
+    }
+    const int64_t N = input.size(0), H = input.size(1), W = input.size(2), IC = input.size(3);
+    const int64_t K = filter.size(0), R = filter.size(1), S = filter.size(2);
+    if (filter.size(3) != IC || K < 1 || R < 1 || S < 1 || IC < 1) {
+        TVM_FFI_THROW(ValueError) << op << ": filter must be [K, R, S, IC] with the input's IC; "
+                                  << "got input " << ShapeString(input) << " and filter "
+                                  << ShapeString(filter);
+    }
+    const int64_t span_h = H + 2 * pad_h - dilation_h * (R - 1) - 1;
+    const int64_t span_w = W + 2 * pad_w - dilation_w * (S - 1) - 1;
+    if (span_h < 0 || span_w < 0) {
+        TVM_FFI_THROW(ValueError) << op << ": the filter does not fit the padded input; got input "
+                                  << ShapeString(input) << " and filter " << ShapeString(filter);
+    }
+    const int64_t P = span_h / stride_h + 1, Q = span_w / stride_w + 1;
+    RequireContiguous(input, op, "input");
+    RequireContiguous(filter, op, "filter");
+    RequireContiguous(output, op, "out");
+    if (output.size(0) != N || output.size(1) != P || output.size(2) != Q || output.size(3) != K) {
+        TVM_FFI_THROW(ValueError) << op << ": out must be (" << N << ", " << P << ", " << Q << ", "
+                                  << K << "); got shape " << ShapeString(output);
+    }
+    if (StorageOverlaps(output, input) || StorageOverlaps(output, filter)) {
+        TVM_FFI_THROW(ValueError) << op << ": out must not share memory with the input or filter";
+    }
+    CheckBiasRow(bias, input, output, K, op);
+    return {static_cast<int>(N), static_cast<int>(H), static_cast<int>(W), static_cast<int>(IC),
+            static_cast<int>(K), static_cast<int>(R), static_cast<int>(S)};
 }
 
 }  // namespace oasr

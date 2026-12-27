@@ -1,0 +1,127 @@
+name: aot
+
+# The portable kernel modules compile -- the header-level AOT mode.
+#
+# A portable module is built without OASR_TARGET_SM: its launcher instantiates
+# every architecture it knows and picks one from the device at run time
+# (oasr/jit/portable.py, docs/kernels.md § Pinned and portable modules).
+# Nothing on the serving path builds a module that way, so an architecture's
+# branch can stop compiling and no test on any one GPU says so: the grouped
+# GEMM's Hopper and Blackwell branches were broken for months.  This job is the
+# compiler those branches otherwise never meet.
+#
+# It compiles and does not run: no GPU here.  Each module is built for several
+# architectures at once -- one translation unit, every architecture's branch,
+# once per target -- by the ahead-of-time builder a deployment uses
+# (`python -m oasr.aot`), so the builder and its manifest are exercised too.
+# That the modules compute the right thing is tests/kernels/test_aot.py, on a
+# GPU (ci/gpu_suites.py, the kernels family).
+
+on:
+  # What a kernel module is built from, and what builds it.  The two lists are
+  # the same on purpose.
+  push:
+    branches: [main]
+    paths:
+      - csrc/**
+      - include/**
+      - oasr/jit/**
+      - oasr/aot.py
+      - oasr/compilation_context.py
+      - oasr/tune/prebuild.py
+      - .gitmodules
+      - .github/workflows/aot.yml
+  pull_request:
+    paths:
+      - csrc/**
+      - include/**
+      - oasr/jit/**
+      - oasr/aot.py
+      - oasr/compilation_context.py
+      - oasr/tune/prebuild.py
+      - .gitmodules
+      - .github/workflows/aot.yml
+  workflow_dispatch:
+
+concurrency:
+  group: aot-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # One target per generation whose device code differs: Turing (two-stage
+  # pipelines, no cp.async), Ampere-class mma.sync, Hopper wgmma (arch-specific
+  # target), Blackwell tcgen05 (family target), and sm_120, which takes the
+  # CUTLASS 2.x kernels again.  sm_86 and sm_89 are cases of the same switch,
+  # compiled into every target above.
+  ARCHS: "7.5 8.0 9.0a 10.0f 12.0a"
+
+jobs:
+  portable:
+    name: portable ${{ matrix.family }} compiles
+    runs-on: ubuntu-latest
+    # The toolkit the release image compiles kernels with (docker/Dockerfile).
+    container: nvidia/cuda:13.0.2-devel-ubuntu24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # oasr.jit.portable.PORTABLE_SOURCES; tests/kernels/test_aot.py fails
+        # on a dispatching launcher that is in no portable module.  The first
+        # four instantiate each architecture's line of the shared default
+        # table (include/oasr/gemm/default_configs.inc): a line no kernel can
+        # be built from fails here, for the architecture it belongs to.
+        family: [gemm, group_gemm, gemm_log_softmax, conv2d, recurrent, wfst_decoder]
+    steps:
+      - name: Tools the CUDA image does not carry
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates python3 python3-venv python3-dev
+
+      # 3rdparty/cutlass: the kernels are CUTLASS templates.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+
+      # CPU torch: nothing here runs on a device.  The versions are the ones
+      # test-cpu.yml installs; `ninja` is the build tool the JIT drives.
+      - name: Python environment
+        run: |
+          python3 -m venv /opt/venv
+          /opt/venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.12.*"
+          /opt/venv/bin/pip install numpy "apache-tvm-ffi>=0.1.0" "jinja2>=3.0" "PyYAML>=5.4" ninja
+          nvcc --version
+
+      - name: Compile ${{ matrix.family }}_portable for ${{ env.ARCHS }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          /opt/venv/bin/python -m oasr.aot --out-dir "$RUNNER_TEMP/aot" --no-pinned \
+              --arch "$ARCHS" --module "${{ matrix.family }}_portable" \
+              --json "$RUNNER_TEMP/aot.json"
+
+      # The builder leaves a failed module out of the manifest and exits
+      # non-zero; this is the other half -- what it did write is what was asked.
+      - name: The provider holds the module, for every architecture
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          MODULE: ${{ matrix.family }}_portable
+        run: |
+          /opt/venv/bin/python - <<'EOF'
+          import os
+          from pathlib import Path
+
+          from oasr.compilation_context import CompilationContext
+          from oasr.jit import artifacts
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "aot" / "portable"
+          provider = artifacts.read_provider(root)
+          assert provider is not None, f"no readable provider at {root}"
+          module = provider.modules[os.environ["MODULE"]]
+          wanted = CompilationContext(os.environ["ARCHS"]).gencode_targets()
+          assert list(module.gencode) == wanted, (module.gencode, wanted)
+          assert module.mode == "portable" and module.path.stat().st_size > 0
+          print(f"{module.name}: {module.path.stat().st_size >> 20} MiB for {', '.join(wanted)}")
+          EOF

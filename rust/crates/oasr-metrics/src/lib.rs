@@ -152,6 +152,13 @@ pub static BUCKETS_BATCH: &[f64] = &[
     512.0,
 ];
 
+/// Wall time over audio duration, for one request.  Below 1 is faster than
+/// real time; a batched offline server sits two or three orders under it, and
+/// the top buckets are where an overloaded one ends up.
+pub static BUCKETS_RTF: &[f64] = &[
+    0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0,
+];
+
 /// Audio duration of one request, in seconds.
 pub static BUCKETS_AUDIO: &[f64] = &[
     0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0, 14400.0,
@@ -224,6 +231,27 @@ metrics_table! {
     /// no partial before its final.
     TIME_TO_FIRST_PARTIAL = "oasr_time_to_first_partial_seconds", Histogram, Some(Unit::Seconds), Some(BUCKETS_TTFP),
         "First inbound audio byte to first partial transcript, per streaming request";
+    /// `{api}` — the last audio a streaming request (or one turn of it) sent
+    /// to that request's final transcript: what a caller waits after it stops
+    /// talking.  `oasr_request_duration_seconds` cannot say it for a stream,
+    /// whose duration is however long the caller spoke.
+    TIME_TO_FINAL = "oasr_time_to_final_seconds", Histogram, Some(Unit::Seconds), Some(BUCKETS_TTFP),
+        "Last inbound audio to the final transcript, per streaming request or turn";
+    /// `{api, mode}` — offline requests that ended `ok`.  A stream's is about
+    /// 1 by construction and is not recorded.
+    REQUEST_RTF = "oasr_request_real_time_factor", Histogram, None, Some(BUCKETS_RTF),
+        "Wall time of one request over the duration of its audio (below 1 is faster than real time)";
+    /// `{api}` — realtime WebSocket sessions and gRPC streams open now.  A
+    /// session holds a seat while its caller is silent, so this, not the
+    /// request rate, is what a streaming deployment is scaled on.
+    SESSIONS_ACTIVE = "oasr_sessions_active", Gauge, None, None,
+        "Streaming sessions open now";
+    /// Sampled when `/metrics` is read.
+    DECODES_RUNNING = "oasr_decodes_running", Gauge, None, None,
+        "Uploads being decoded now, out of --max-concurrent-decodes";
+    /// Sampled when `/metrics` is read.
+    DECODES_WAITING = "oasr_decodes_waiting", Gauge, None, None,
+        "Uploads waiting for a decode slot";
 
     // -- Dispatcher scope ---------------------------------------------------
     // All carry {engine, model, decode_method}.
@@ -511,6 +539,19 @@ pub struct RequestRecorder {
     audio_total: SecondsCounter,
     audio_per_request: metrics::Histogram,
     ttfp: metrics::Histogram,
+    time_to_final: metrics::Histogram,
+    real_time_factor: metrics::Histogram,
+    sessions: metrics::Gauge,
+}
+
+/// One open streaming session, counted in `oasr_sessions_active` until dropped.
+#[must_use = "the session is counted for as long as this is held"]
+pub struct ActiveSession(metrics::Gauge);
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.0.decrement(1.0);
+    }
 }
 
 impl RequestRecorder {
@@ -538,6 +579,13 @@ impl RequestRecorder {
                 label::MODE => mode,
             ),
             ttfp: metrics::histogram!(TIME_TO_FIRST_PARTIAL, label::API => api),
+            time_to_final: metrics::histogram!(TIME_TO_FINAL, label::API => api),
+            real_time_factor: metrics::histogram!(
+                REQUEST_RTF,
+                label::API => api,
+                label::MODE => mode,
+            ),
+            sessions: metrics::gauge!(SESSIONS_ACTIVE, label::API => api),
         }
     }
 
@@ -564,6 +612,28 @@ impl RequestRecorder {
     /// Record time to first partial for a streaming request.
     pub fn first_partial(&self, elapsed: std::time::Duration) {
         self.ttfp.record(elapsed.as_secs_f64());
+    }
+
+    /// Record how long a streaming request's final transcript took after the
+    /// last audio it sent.  Once per final: a session of several turns records
+    /// one per turn.
+    pub fn final_transcript(&self, since_last_audio: std::time::Duration) {
+        self.time_to_final.record(since_last_audio.as_secs_f64());
+    }
+
+    /// Record a finished offline request's wall time over its audio's
+    /// duration.  A request with no audio has none.
+    pub fn real_time_factor(&self, audio_seconds: f64, elapsed: std::time::Duration) {
+        if audio_seconds.is_finite() && audio_seconds > 0.0 {
+            self.real_time_factor
+                .record(elapsed.as_secs_f64() / audio_seconds);
+        }
+    }
+
+    /// Count one streaming session as open until the value returned is dropped.
+    pub fn session(&self) -> ActiveSession {
+        self.sessions.increment(1.0);
+        ActiveSession(self.sessions.clone())
     }
 }
 
@@ -789,6 +859,58 @@ mod tests {
         ];
         assert_eq!(idx.iter().collect::<HashSet<_>>().len(), 3);
         assert!(idx.iter().all(|i| *i < 3));
+    }
+
+    /// What a streaming deployment is watched and scaled by: how long a final
+    /// takes once the caller has stopped, how many sessions are open, and for
+    /// an upload how its wall time compares with its audio.
+    #[test]
+    fn a_recorder_times_finals_counts_sessions_and_relates_time_to_audio() {
+        use std::time::Duration;
+        let recorder = builder().unwrap().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            describe_all();
+            let stream = RequestRecorder::new(api::REALTIME, mode::STREAMING);
+            stream.final_transcript(Duration::from_millis(40));
+            stream.final_transcript(Duration::from_millis(900));
+            let first = stream.session();
+            let second = stream.session();
+            drop(first);
+            // Held past the render below: one session is still open.
+            std::mem::forget(second);
+
+            let upload = RequestRecorder::new(api::OPENAI, mode::OFFLINE);
+            // 10 s of audio in 50 ms, then one with no audio at all.
+            upload.real_time_factor(10.0, Duration::from_millis(50));
+            upload.real_time_factor(0.0, Duration::from_millis(50));
+        });
+        let body = handle.render();
+        let line = |prefix: &str| {
+            body.lines()
+                .find(|l| l.starts_with(prefix))
+                .unwrap_or_else(|| panic!("no series {prefix}\n{body}"))
+                .to_string()
+        };
+        assert!(line("oasr_time_to_final_seconds_count{api=\"realtime\"}").ends_with(" 2"));
+        assert!(
+            line("oasr_time_to_final_seconds_bucket{api=\"realtime\",le=\"0.05\"}").ends_with(" 1")
+        );
+        assert!(line("oasr_sessions_active{api=\"realtime\"}").ends_with(" 1"));
+        let rtf = "oasr_request_real_time_factor";
+        assert!(
+            line(&format!("{rtf}_count{{api=\"openai\",mode=\"offline\"}}")).ends_with(" 1"),
+            "a request without audio has no real-time factor"
+        );
+        // 0.05 s / 10 s = 0.005.
+        assert!(line(&format!(
+            "{rtf}_bucket{{api=\"openai\",mode=\"offline\",le=\"0.005\"}}"
+        ))
+        .ends_with(" 1"));
+        assert!(line(&format!(
+            "{rtf}_bucket{{api=\"openai\",mode=\"offline\",le=\"0.002\"}}"
+        ))
+        .ends_with(" 0"));
     }
 
     /// Record into **every** declared metric and check what the exporter

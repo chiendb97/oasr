@@ -391,11 +391,68 @@ recipe):
      does not exist) and lets the engine reject over-long audio at admission rather
      than silently transcribing a prefix.
 3. Emit `FeatureSpec(kind=...)` from the checkpoint converter so the engine
-   materializes the matching `FeatureConfig` automatically.
+   materializes the matching `FeatureConfig` automatically. For a kind of your
+   own, say how: `ExtractorSpec(config_from_spec=lambda spec: FeatureConfig(...))`
+   is the step from the checkpoint's spec to the config your extractor runs
+   under, and `spec_mismatches` reports where an explicit config disagrees
+   with it. (The built-in kinds have theirs in `FeatureSpec.to_feature_config`.)
 
 `FeatureConfig.feature_type` is validated against the registry, so registering the
 kind is what makes it legal — no edit to the config, the `InputProcessor`, or the
 CUDA-graph feature cache.
+
+### From a package of your own
+
+None of the recipes above needs a change to this repository. A package
+registers a variant by naming, in the axis's entry-point group, a module whose
+import makes the registration:
+
+```toml
+# pyproject.toml of the plugin package
+[project.entry-points."oasr.decode"]
+my_family = "my_package.decode"
+
+[project.entry-points."oasr.tokenizers"]
+my_tokenizer = "my_package.tokenizer"
+```
+
+```python
+# my_package/decode.py
+from oasr.engine.decode import DecodeStrategy, register_decode_strategy
+
+@register_decode_strategy("my_family")
+class MyStrategy(DecodeStrategy):
+    ...
+```
+
+[`examples/plugin`](https://github.com/chiendb97/oasr/tree/main/examples/plugin)
+is such a package, with one module per axis, to copy.
+
+After `pip install`, `EngineConfig(decode_method="my_family")` selects it for
+any model whose `capabilities` name `my_family`. Which family a model can be
+decoded by is the model's to declare, so a new family usually comes with the
+model, or a subclass of one, that lists it.
+
+<!-- generated:plugins -->
+| Axis | Entry-point group | The module calls | Selected by |
+|---|---|---|---|
+| model | `oasr.models` | `oasr.models.register_model` | the checkpoint's format, or `architecture=` |
+| decode | `oasr.decode` | `oasr.engine.decode.register_decode_strategy` | `EngineConfig.decode_method` |
+| streaming | `oasr.streaming` | `oasr.engine.streaming_backend.register_streaming_backend` | the encoder's `streaming_kind` |
+| batching | `oasr.batching` | `oasr.engine.batching.register_batching_policy` | `EngineConfig.schedule_policy` |
+| tokenizer | `oasr.tokenizers` | `oasr.tokenizers.register_tokenizer` | the checkpoint's `TokenizerSpec.kind` |
+| features | `oasr.features` | `oasr.features.register_extractor` | the checkpoint's `FeatureSpec.kind` / `FeatureConfig.feature_type` |
+| vad | `oasr.vad` | `oasr.vad.register_vad` | `VadConfig.backend` |
+| quantization | `oasr.quantization` | `oasr.quantization.methods.register_quant_method` | the checkpoint's `QuantizationSpec`, or `EngineConfig.quantization` |
+<!-- /generated:plugins -->
+
+A checkpoint converter is registered with the architecture it converts to, so
+it arrives through the `oasr.models` group. A group is read the first time its
+registry is asked for a name, never at `import oasr`, and a plugin that fails
+to import is logged and skipped: it costs its own variant, not the built-in
+ones. The base classes and registration calls above are **provisional** API
+([api_stability.md](api_stability.md)): they can change in a minor release,
+with a changelog entry.
 
 ## Paradigm coverage
 

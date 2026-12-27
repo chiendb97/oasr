@@ -1322,45 +1322,55 @@ _sm = _get_target_sm()
 
 
 def default_config_for_sm(sm: int) -> Union[CutlassGemmConfig, CutlassGemmConfigSm90]:
-    """The non-autotuned default config for *sm*.
+    """The non-autotuned default config for *sm*: its line of the shared table.
+
+    ``include/oasr/gemm/default_configs.inc`` holds one configuration per
+    architecture, and the dispatching headers instantiate the same line
+    (:mod:`oasr.jit.default_configs`): the fixed-symbol launchers, the fused
+    CTC head and this default are one kernel, chosen from measurements on each
+    architecture (``scripts/gemm_default_config.py``).
 
     It **must** be one of the variants ``get_all_autotune_configs(sm)`` emits:
     the JIT module compiles exactly those, and the functional API looks the
     default up by ``compile_name``, so a default outside that set raises
     ``AttributeError: Module has no function ...`` on the first un-tuned call.
-    ``tests/test_gemm_heuristic.py`` enforces the invariant for every target.
+    ``tests/kernels/test_default_configs.py`` enforces the invariant for every
+    target, and that a 2.x default stays batch-invariant.
     """
-    if sm < 90 or sm == 120:
-        # SM120 uses the CUTLASS 2.x (SM<90) path for FP16/BF16 — see
+    from .default_configs import gemm_default
+
+    entry = gemm_default(sm)
+    f = entry.fields
+    if entry.lane == "mma":
+        # SM120 uses the CUTLASS 2.x (SM<90) path for FP16/BF16 -- see
         # ``_get_sm120_configs`` above.  Turing is the one target whose
         # kernel::DefaultGemm tensor-op specialisation is fixed at two pipeline
         # stages, which is why _get_sm75_configs emits only `_s2` variants.
         return CutlassGemmConfig(
-            block_m=128,
-            block_n=128,
-            block_k=64,
-            warp_m=64,
-            warp_n=64,
-            warp_k=64,
-            kStages=2 if sm == 75 else 3,
+            block_m=f["block_m"],
+            block_n=f["block_n"],
+            block_k=f["block_k"],
+            warp_m=f["warp_m"],
+            warp_n=f["warp_n"],
+            warp_k=f["warp_k"],
+            kStages=f["stages"],
             kSmVersion=sm,
         )
-    # SM90 generates 1x2 and 2x1 clusters only, and pairs a 128x128 tile with the
-    # pingpong schedule; SM100 does generate the 1x1 cooperative variant.
-    cluster_n, pingpong = (2, True) if sm == 90 else (1, False)
+    # The fields the table does not carry are run-time arguments no launcher
+    # template takes: they are not part of the compiled kernel.
     return CutlassGemmConfigSm90(
-        tile_m=128,
-        tile_n=128,
-        tile_k=128,
-        cluster_m=1,
-        cluster_n=cluster_n,
-        pingpong=pingpong,
+        tile_m=f["tile_m"],
+        tile_n=f["tile_n"],
+        tile_k=f["tile_k"],
+        cluster_m=f["cluster_m"],
+        cluster_n=f["cluster_n"],
+        pingpong=bool(f["pingpong"]),
         is_dynamic_persistent=False,
         swap_ab=False,
         max_swizzle_size=8,
         use_tma_gather=False,
-        kSMs=1,
-        kStages=3,
+        kSMs=f["sms"],
+        kStages=f["stages"],
         kSmVersion=sm,
     )
 

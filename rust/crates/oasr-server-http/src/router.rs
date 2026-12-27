@@ -25,6 +25,7 @@ use tower_http::trace::TraceLayer;
 
 use oasr_asr::AudioBudget;
 use oasr_wire::auth::ApiKey;
+use oasr_wire::request_id::RequestIdLayer;
 
 use crate::realtime::{SessionLimits, SessionTracker};
 use crate::ServerState;
@@ -169,6 +170,10 @@ pub fn build_router(state: AppState, limits: RouterLimits) -> Router {
     router
         .layer(axum::middleware::from_fn(crate::http_metrics::track_http))
         .layer(TraceLayer::new_for_http())
+        // Outermost: a request refused by anything above (no key, no permit,
+        // no such route) still answers with its `x-request-id`, and every line
+        // logged for it is inside the span that names it.
+        .layer(RequestIdLayer)
 }
 
 /// When a recognition request must be over, for a handler whose response
@@ -307,7 +312,10 @@ fn cors_layer(origins: &[String]) -> Option<CorsLayer> {
     }
     let base = CorsLayer::new()
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers(Any);
+        .allow_headers(Any)
+        // A browser shows a script only the response headers it is told it
+        // may: without this the id is on the wire and out of reach.
+        .expose_headers([oasr_wire::request_id::HEADER]);
     Some(if origins.iter().any(|o| o == "*") {
         base.allow_origin(Any)
     } else {
@@ -450,6 +458,10 @@ async fn handle_ready(State(s): State<AppState>) -> impl IntoResponse {
 
 async fn handle_metrics(State(s): State<AppState>) -> impl IntoResponse {
     if let Some(h) = &s.prometheus {
+        // The decode queue is read when it is asked about rather than kept in
+        // step: its counters live in `oasr-asr`, which records no metric.
+        metrics::gauge!(oasr_metrics::DECODES_RUNNING).set(s.decode_pool.running() as f64);
+        metrics::gauge!(oasr_metrics::DECODES_WAITING).set(s.decode_pool.waiting() as f64);
         (StatusCode::OK, h.render())
     } else {
         (

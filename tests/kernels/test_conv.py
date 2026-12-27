@@ -1351,3 +1351,105 @@ class TestEveryCompiledConv2dVariantIsCorrect:
         assert torch.isfinite(out).all(), f"{name}: left NaN behind"
         rel = (out.float() - ref).abs().max().item() / ref.abs().max().item()
         assert rel < 2e-2, f"{name}: relative error {rel:.4g}"
+
+
+class TestConv2dOperandsAreChecked:
+    """The dense Conv2D launchers refuse a wrong operand before taking a pointer.
+
+    Called directly: ``oasr.conv2d`` sizes ``out`` itself and sends a narrow
+    input to another backend, so the public function reaches these launchers
+    with valid operands unless the caller passes ``out=``.
+    """
+
+    N, H, W, IC, K = 2, 12, 10, 32, 64
+
+    def _operands(self, dtype=torch.float16):
+        torch.manual_seed(0)
+        x = torch.randn(self.N, self.H, self.W, self.IC, device="cuda", dtype=dtype)
+        filt = torch.randn(self.K, 3, 3, self.IC, device="cuda", dtype=dtype)
+        out = torch.zeros(self.N, self.H, self.W, self.K, device="cuda", dtype=dtype)
+        return x, filt, out
+
+    def _launch(self, activation, out, x, filt, bias=None, pad=1, stride=1):
+        from oasr.functionals import conv as fc
+
+        if activation:
+            fc._conv2d_activation_fn(self.K)(
+                out, x, filt, bias, oasr.ACTIVATION_RELU, pad, pad, stride, stride, 1, 1
+            )
+        else:
+            fc._conv2d_fn(self.K)(out, x, filt, bias, pad, pad, stride, stride, 1, 1)
+
+    @pytest.mark.parametrize("activation", [False, True], ids=["conv2d", "conv2d_activation"])
+    def test_valid_operands_still_run(self, activation):
+        x, filt, out = self._operands()
+        bias = torch.randn(self.K, device="cuda", dtype=x.dtype)
+        self._launch(activation, out, x, filt, bias)
+        ref = F.conv2d(
+            x.permute(0, 3, 1, 2).float(), filt.permute(0, 3, 1, 2).float(), bias.float(), padding=1
+        )
+        ref = (ref.relu() if activation else ref).permute(0, 2, 3, 1)
+        torch.testing.assert_close(out.float(), ref, rtol=5e-2, atol=5e-2)
+
+    @pytest.mark.parametrize("activation", [False, True], ids=["conv2d", "conv2d_activation"])
+    def test_an_out_of_another_shape_is_refused(self, activation):
+        """Without padding the output is two rows shorter: this ``out`` is too small."""
+        x, filt, _ = self._operands()
+        small = torch.zeros(self.N, self.H - 2, self.W - 2, self.K, device="cuda", dtype=x.dtype)
+        with pytest.raises(ValueError, match=r"out must be \(2, 12, 10, 64\)"):
+            self._launch(activation, small, x, filt)
+        assert not bool(small.any()), "a refused call wrote to out"
+        full = torch.zeros(self.N, self.H, self.W, self.K, device="cuda", dtype=x.dtype)
+        with pytest.raises(ValueError, match=r"out must be \(2, 10, 8, 64\)"):
+            self._launch(activation, full, x, filt, pad=0)
+        with pytest.raises(ValueError, match=r"out must be \(2, 6, 5, 64\)"):
+            self._launch(activation, full, x, filt, stride=2)
+
+    @pytest.mark.parametrize("activation", [False, True], ids=["conv2d", "conv2d_activation"])
+    def test_another_dtype_or_device_is_refused(self, activation):
+        x, filt, out = self._operands()
+        with pytest.raises(TypeError, match="out must have the input's dtype"):
+            self._launch(activation, out.to(torch.int8), x, filt)
+        with pytest.raises(TypeError, match="filter must have the input's dtype"):
+            self._launch(activation, out, x, filt.to(torch.bfloat16))
+        with pytest.raises(TypeError, match="bias must have the input's dtype"):
+            self._launch(activation, out, x, filt, torch.zeros(self.K, device="cuda"))
+        with pytest.raises(TypeError, match="filter must be a CUDA tensor"):
+            self._launch(activation, out, x, filt.cpu())
+
+    @pytest.mark.parametrize("activation", [False, True], ids=["conv2d", "conv2d_activation"])
+    def test_a_wrong_shape_or_layout_is_refused(self, activation):
+        x, filt, out = self._operands()
+        with pytest.raises(ValueError, match="filter must be .K, R, S, IC. with the input's IC"):
+            self._launch(activation, out, x, filt[..., :16].contiguous())
+        with pytest.raises(ValueError, match=f"bias must hold {self.K} elements"):
+            self._launch(activation, out, x, filt, torch.zeros(8, device="cuda", dtype=x.dtype))
+        wide = torch.randn(self.N, self.H, self.W, 2 * self.IC, device="cuda", dtype=x.dtype)
+        strided = wide[..., ::2]
+        assert strided.shape == x.shape and not strided.is_contiguous()
+        with pytest.raises(ValueError, match="input must be contiguous"):
+            self._launch(activation, out, strided, filt)
+        with pytest.raises(ValueError, match="expected input .N, H, W, IC."):
+            self._launch(activation, out, x[0], filt)
+        with pytest.raises(ValueError, match="the filter does not fit the padded input"):
+            self._launch(activation, out, x[:, :2, :2].contiguous(), filt, pad=0)
+        with pytest.raises(ValueError, match="stride and dilation at least 1"):
+            self._launch(activation, out, x, filt, stride=0)
+
+    def test_the_conv1d_launcher_checks_dtype_and_bias(self):
+        """It already checked shapes; the element type and the bias layout it did not."""
+        from oasr.functionals import conv as fc
+
+        x = torch.randn(2, 20, 32, device="cuda", dtype=torch.float16)
+        filt = torch.randn(64, 3, 32, device="cuda", dtype=torch.float16)
+        out = torch.zeros(2, 20, 64, device="cuda", dtype=torch.float16)
+        conv1d = fc._default_conv1d_fn()
+        conv1d(out, x, filt, None, 1, 1, 1)
+        assert bool(out.float().abs().sum() > 0)
+        with pytest.raises(TypeError, match="out must have the input's dtype"):
+            conv1d(out.to(torch.int8), x, filt, None, 1, 1, 1)
+        with pytest.raises(TypeError, match="filter must have the input's dtype"):
+            conv1d(out, x, filt.to(torch.bfloat16), None, 1, 1, 1)
+        strided = torch.zeros(128, device="cuda", dtype=torch.float16)[::2]
+        with pytest.raises(ValueError, match="bias must be contiguous"):
+            conv1d(out, x, filt, strided, 1, 1, 1)

@@ -341,35 +341,49 @@ def get_unique_conv2d_compile_configs(
 
 _sm = _get_target_sm()
 
-if _sm < 90 or _sm == 120:
-    # SM120 uses the CUTLASS 2.x (SM<90) path for FP16/BF16 — see
-    # ``_get_sm120_conv2d_configs`` above.
-    CONV2D_DEFAULT: Union[CutlassConv2dConfig, CutlassConv2dConfigSm90] = CutlassConv2dConfig(
-        block_m=128,
-        block_n=128,
-        block_k=64,
-        warp_m=64,
-        warp_n=64,
-        warp_k=64,
-        kStages=3,
-        kSmVersion=_sm,
+
+def default_conv2d_config_for_sm(sm: int) -> Union[CutlassConv2dConfig, CutlassConv2dConfigSm90]:
+    """The non-autotuned default Conv2D config for *sm*: its line of the shared table.
+
+    ``include/oasr/gemm/default_configs.inc`` -- the dispatching ``conv2d.cuh``
+    instantiates the same line (:mod:`oasr.jit.default_configs`).
+
+    It **must** be one of the variants the arch's generator emits: the module
+    compiles exactly those and the functional API looks the default up by
+    ``compile_name``, so a default outside the set raises ``AttributeError:
+    Module has no function ...`` on the first un-tuned call.  SM90 and SM100
+    differ in the K tile they are generated at, so the default does too;
+    ``tests/kernels/test_default_configs.py`` enforces the invariant.
+    """
+    from .default_configs import conv2d_default
+
+    entry = conv2d_default(sm)
+    f = entry.fields
+    if entry.lane == "mma":
+        return CutlassConv2dConfig(
+            block_m=f["block_m"],
+            block_n=f["block_n"],
+            block_k=f["block_k"],
+            warp_m=f["warp_m"],
+            warp_n=f["warp_n"],
+            warp_k=f["warp_k"],
+            kStages=f["stages"],
+            kSmVersion=sm,
+        )
+    return CutlassConv2dConfigSm90(
+        tile_m=f["tile_m"],
+        tile_n=f["tile_n"],
+        tile_k=f["tile_k"],
+        cluster_m=f["cluster_m"],
+        cluster_n=f["cluster_n"],
+        kStages=f["stages"],
+        kSmVersion=sm,
     )
-else:
-    # It **must** be one of the variants the arch's generator emits: the module
-    # compiles exactly those and the functional API looks the default up by
-    # ``compile_name``, so a default outside the set raises ``AttributeError:
-    # Module has no function ...`` on the first un-tuned call.  SM90 and SM100
-    # differ in the K tile they are generated at, so the default does too;
-    # ``tests/kernels/test_jit.py`` enforces the invariant for both.
-    CONV2D_DEFAULT = CutlassConv2dConfigSm90(
-        tile_m=128,
-        tile_n=128,
-        tile_k=128 if _sm == 90 else 64,
-        cluster_m=1,
-        cluster_n=1,
-        kStages=3,
-        kSmVersion=_sm,
-    )
+
+
+CONV2D_DEFAULT: Union[CutlassConv2dConfig, CutlassConv2dConfigSm90] = default_conv2d_config_for_sm(
+    _sm
+)
 
 
 def conv_config_to_params(

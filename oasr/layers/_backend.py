@@ -358,6 +358,25 @@ def format_gap_report() -> str:
             f"{t}={by_tier[t]}" for t in ("user", "system", "model", "default") if by_tier.get(t)
         )
         lines.append(f"  tuned-kernel selection by tier (distinct shapes): {parts}")
+    # A family that reached a kernel, but not its first choice: where compiling
+    # is forbidden and the tuned module is not precompiled, the next backend
+    # that computes the same function serves (``oasr.jit.fallback``).  Not a
+    # missing kernel and not a decision -- a deployment built without it.
+    try:
+        from oasr.jit import fallback
+
+        standing_in = fallback.fallbacks()
+    except Exception:  # noqa: BLE001 — diagnostics must never break the caller
+        standing_in = []
+    if standing_in:
+        lines.append(
+            "  kernel families on a stand-in (first choice not precompiled, JIT disabled):"
+        )
+        for entry in standing_in:
+            note = f" -- {entry.note}" if entry.note else ""
+            passed = ", ".join(name for name, _why in entry.skipped)
+            lines.append(f"    {entry.family:<18} {entry.chosen}{note} (instead of {passed})")
+        lines.append("    build the tuned modules with → python -m oasr.aot --out-dir DIR")
     # And a fourth thing, one level up from an untuned *width*: an untuned
     # *architecture*, where the table is not consulted at all and every shape
     # takes the fallback tile.  It reads as silence in every other counter --

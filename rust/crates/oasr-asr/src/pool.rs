@@ -17,6 +17,7 @@
 //! milliseconds at its tail under load.  Such a body runs inline up to
 //! [`INLINE_MAX_SAMPLES`].
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -40,6 +41,22 @@ const ASSUMED_EXPANSION: u64 = 64;
 /// microseconds of work for the former and a few hundred for the latter.
 pub const INLINE_MAX_SAMPLES: usize = 1 << 18;
 
+/// One decode waiting for a slot, counted until dropped.
+struct Waiting(Arc<AtomicUsize>);
+
+impl Waiting {
+    fn enter(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Runs [`decode_audio`] on tokio's blocking pool, at most
 /// [`max_concurrent`](Self::max_concurrent) at a time.
 ///
@@ -49,6 +66,8 @@ pub const INLINE_MAX_SAMPLES: usize = 1 << 18;
 pub struct DecodePool {
     permits: Arc<Semaphore>,
     max_concurrent: usize,
+    /// Decodes waiting for a permit: the queue a burst of long uploads forms.
+    waiting: Arc<AtomicUsize>,
     /// What every waveform this pool produces is counted against.
     budget: AudioBudget,
 }
@@ -60,6 +79,7 @@ impl DecodePool {
         Self {
             permits: Arc::new(Semaphore::new(max_concurrent)),
             max_concurrent,
+            waiting: Arc::new(AtomicUsize::new(0)),
             budget: AudioBudget::unlimited(),
         }
     }
@@ -138,6 +158,18 @@ impl DecodePool {
         self.max_concurrent
     }
 
+    /// Decodes holding a slot now.  A decode keeps its slot until it has
+    /// finished, also when the request that asked for it is gone.
+    pub fn running(&self) -> usize {
+        self.max_concurrent
+            .saturating_sub(self.permits.available_permits())
+    }
+
+    /// Decodes waiting for a slot now.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
     /// [`decode_audio`] off the calling task's worker thread, unless it is a
     /// short raw-PCM pass (see [`INLINE_MAX_SAMPLES`]), which runs in place.
     ///
@@ -181,10 +213,15 @@ impl DecodePool {
         if linear_pass_samples(&body, opts).is_some_and(|n| n <= INLINE_MAX_SAMPLES) {
             return self.hold(held, decode_audio(&body, opts)?);
         }
-        let permit = Arc::clone(&self.permits)
-            .acquire_owned()
-            .await
-            .map_err(|_| AudioError::DecodeTask("the decode pool is closed".into()))?;
+        let permit = {
+            // Counted while it waits, and not after: also when the request is
+            // dropped before a slot comes free.
+            let _waiting = Waiting::enter(&self.waiting);
+            Arc::clone(&self.permits)
+                .acquire_owned()
+                .await
+                .map_err(|_| AudioError::DecodeTask("the decode pool is closed".into()))?
+        };
         let hint = opts.hint.map(str::to_owned);
         let (encoding, source_sample_rate, target_sample_rate, max_samples) = (
             opts.encoding,
@@ -330,6 +367,46 @@ mod tests {
     /// Only a short raw-PCM pass with no rate conversion stays on the caller's
     /// thread: the hop costs more than that work.  A resample, a container or a
     /// long body each goes to the pool.
+    /// The queue a burst of long uploads forms is countable: how many decodes
+    /// hold a slot, and how many wait for one.  A request that gives up while
+    /// it waits is no longer waiting.
+    #[tokio::test]
+    async fn the_pool_says_how_many_decodes_run_and_how_many_wait() {
+        let pool = DecodePool::new(1);
+        assert_eq!((pool.running(), pool.waiting()), (0, 0));
+
+        // The one slot is taken, as a long decode would hold it.
+        let slot = Arc::clone(&pool.permits).acquire_owned().await.unwrap();
+        assert_eq!(pool.running(), 1);
+
+        // Resampled (8 kHz to 16 kHz), so not one pass in place: it needs a slot.
+        let decode = |pool: DecodePool| {
+            tokio::spawn(async move {
+                pool.decode(pcm_i16(800), &opts(16_000))
+                    .await
+                    .map(|d| d.samples.len())
+            })
+        };
+        let (first, second) = (decode(pool.clone()), decode(pool.clone()));
+        for _ in 0..200 {
+            if pool.waiting() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(pool.waiting(), 2);
+
+        // One gives up while it waits.
+        second.abort();
+        let _ = second.await;
+        assert_eq!(pool.waiting(), 1);
+
+        // The slot comes free: the other runs, and nothing is left counted.
+        drop(slot);
+        assert!(first.await.unwrap().is_ok());
+        assert_eq!((pool.running(), pool.waiting()), (0, 0));
+    }
+
     #[tokio::test]
     async fn only_a_short_raw_pass_runs_in_place() {
         let pool = DecodePool::new(4);

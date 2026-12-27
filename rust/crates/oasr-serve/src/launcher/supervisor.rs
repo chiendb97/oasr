@@ -22,7 +22,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
-use super::plan;
+use super::plan::{self, Mode, ReplicaSpec};
 use super::replica::{BoundAddrs, Replica};
 use super::router::{probe_ready, ProxyClient};
 
@@ -57,6 +57,10 @@ pub struct LaunchContext {
     /// memory its GPU has free when it starts, so two starting together would
     /// each count what the other is about to take.
     gpu_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per device, how many of its replicas have had their first start decided
+    /// (ready, or failed).  A replica's first start waits for those ranked
+    /// before it on its device, so the first starts go in replica order.
+    first_turns: Mutex<std::collections::HashMap<String, Arc<watch::Sender<usize>>>>,
 }
 
 impl LaunchContext {
@@ -82,7 +86,22 @@ impl LaunchContext {
             wedged_after: WEDGED_AFTER,
             first_starts,
             gpu_locks: Mutex::default(),
+            first_turns: Mutex::default(),
         }
+    }
+
+    fn first_turn(&self, device: &str) -> Arc<watch::Sender<usize>> {
+        let mut turns = self.first_turns.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            turns
+                .entry(device.to_string())
+                .or_insert_with(|| Arc::new(watch::channel(0).0)),
+        )
+    }
+
+    /// One more replica on `device` has had its first start decided.
+    fn first_start_decided(&self, device: &str) {
+        self.first_turn(device).send_modify(|decided| *decided += 1);
     }
 
     fn gpu_lock(&self, device: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -165,6 +184,7 @@ pub async fn supervise(
         };
         if std::mem::take(&mut first_start) {
             ctx.first_starts.failed(i, &why);
+            ctx.first_start_decided(&device);
         }
         if *stop.borrow() {
             return;
@@ -192,6 +212,16 @@ async fn run_once(
     let device = replica.spec.device.clone();
     let _ = std::fs::remove_file(report);
 
+    if *first_start {
+        // Its turn among the replicas on this GPU: the lock below orders
+        // nothing by itself, since it is taken by whichever task asks first.
+        let mut turn = ctx.first_turn(&device).subscribe();
+        let rank = replica.spec.device_rank;
+        tokio::select! {
+            _ = turn.wait_for(|decided| *decided >= rank) => {}
+            _ = super::stopped(stop) => return Ended::Stopped,
+        }
+    }
     // Held from spawn until ready, or until the process is gone.
     let lock = ctx.gpu_lock(&device);
     let mut start_lock = tokio::select! {
@@ -199,7 +229,7 @@ async fn run_once(
         _ = super::stopped(stop) => return Ended::Stopped,
     };
 
-    let mut child = match spawn(ctx, &device, report) {
+    let mut child = match spawn(ctx, &replica.spec, report) {
         Ok(child) => child,
         Err(e) => return Ended::Exited(format!("could not be started: {e}")),
     };
@@ -248,7 +278,14 @@ async fn run_once(
             addrs = read_report(report, pid);
             if let Some(a) = addrs {
                 replica.set_addrs(Some(a));
-                info!(replica = i, gpu = %device, http = %a.http, grpc = %a.grpc, "replica bound");
+                info!(
+                    replica = i,
+                    gpu = %device,
+                    http = %a.http,
+                    grpc = %a.grpc,
+                    mode = %a.mode.map(Mode::as_str).unwrap_or("unreported"),
+                    "replica bound"
+                );
             }
         }
         let Some(a) = addrs else { continue };
@@ -268,6 +305,7 @@ async fn run_once(
                 *backoff = RESTART_BACKOFF_MIN;
                 if std::mem::take(first_start) {
                     ctx.first_starts.ready();
+                    ctx.first_start_decided(&device);
                 }
             }
             unready_since = None;
@@ -287,11 +325,30 @@ async fn run_once(
     }
 }
 
-fn spawn(ctx: &LaunchContext, device: &str, report: &Path) -> std::io::Result<Child> {
-    let mut cmd = Command::new(&ctx.program);
-    cmd.args(&ctx.prefix_args)
-        .args(plan::replica_args(&ctx.argv, report))
-        .env("CUDA_VISIBLE_DEVICES", device)
+fn spawn(ctx: &LaunchContext, spec: &ReplicaSpec, report: &Path) -> std::io::Result<Child> {
+    replica_command(&ctx.program, &ctx.prefix_args, &ctx.argv, spec, report).spawn()
+}
+
+/// The command that starts one replica: this launcher's own command line and
+/// environment, less what makes a process a launcher, plus its set's flags.
+fn replica_command(
+    program: &OsString,
+    prefix_args: &[OsString],
+    argv: &[OsString],
+    spec: &ReplicaSpec,
+    report: &Path,
+) -> Command {
+    let mut cmd = Command::new(program);
+    for name in plan::launcher_env() {
+        cmd.env_remove(name);
+    }
+    // A set's flags travel as their variables, over whatever the launcher's
+    // own environment holds for them.  The command line would win over both,
+    // which is why a set may not name a flag that is on it (`sets::resolve`).
+    cmd.envs(spec.env.iter().map(|(name, value)| (name, value)));
+    cmd.args(prefix_args)
+        .args(plan::replica_args(argv, report))
+        .env("CUDA_VISIBLE_DEVICES", &spec.device)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -332,7 +389,7 @@ fn spawn(ctx: &LaunchContext, device: &str, report: &Path) -> std::io::Result<Ch
             });
         }
     }
-    cmd.spawn()
+    cmd
 }
 
 fn read_report(path: &Path, pid: u32) -> Option<BoundAddrs> {
@@ -509,6 +566,59 @@ impl LogSinks {
 mod tests {
     use super::*;
 
+    /// A launcher configured through the environment hands that environment to
+    /// its replicas, which is how they learn the checkpoint.  What made it a
+    /// launcher must not go with it: a replica that read `OASR_GPUS` would
+    /// start replicas of its own, each of which would start more.
+    #[test]
+    fn a_replica_does_not_inherit_what_makes_a_launcher() {
+        let argv: Vec<OsString> = ["oasr-server", "--gpus", "0,1", "--dtype", "float16"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let mut spec = ReplicaSpec::on(0, "GPU-a");
+        spec.env = vec![("OASR_SERVICE_MODE".into(), "streaming".into())];
+        let cmd = replica_command(
+            &"oasr-server".into(),
+            &[],
+            &argv,
+            &spec,
+            Path::new("/run/r0.json"),
+        );
+        let env: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
+        for name in ["OASR_GPUS", "OASR_PROCESSES_PER_GPU", "OASR_REPLICA_SET"] {
+            assert_eq!(
+                env.get(std::ffi::OsStr::new(name)),
+                Some(&None),
+                "{name} is not removed from a replica's environment"
+            );
+        }
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("CUDA_VISIBLE_DEVICES")),
+            Some(&Some(std::ffi::OsStr::new("GPU-a")))
+        );
+        // Its set's flags reach it as their variables.
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("OASR_SERVICE_MODE")),
+            Some(&Some(std::ffi::OsStr::new("streaming")))
+        );
+        // Everything else is inherited: nothing else is set or removed but
+        // the unbuffered-output default.
+        assert!(env.keys().all(|k| [
+            "OASR_GPUS",
+            "OASR_PROCESSES_PER_GPU",
+            "OASR_REPLICA_SET",
+            "OASR_SERVICE_MODE",
+            "CUDA_VISIBLE_DEVICES",
+            "PYTHONUNBUFFERED"
+        ]
+        .iter()
+        .any(|n| k == &std::ffi::OsStr::new(n))));
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert!(!args.iter().any(|a| *a == "--gpus"));
+        assert!(args.iter().any(|a| *a == "--dtype"));
+    }
+
     #[test]
     fn text_lines_are_prefixed_and_json_lines_gain_fields() {
         let t = LogTag::new(1, "GPU-a", true);
@@ -534,6 +644,7 @@ mod tests {
             pid: 42,
             http: "127.0.0.1:1".parse().unwrap(),
             grpc: "127.0.0.1:2".parse().unwrap(),
+            mode: Some(Mode::Streaming),
         };
         std::fs::write(&path, serde_json::to_vec(&a).unwrap()).unwrap();
         assert_eq!(read_report(&path, 42), Some(a));

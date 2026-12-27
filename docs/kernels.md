@@ -38,14 +38,14 @@ Python functional API (oasr/<family>.py)  — @oasr_api decorated
 | `include/oasr/recurrent/` | LSTM and tanh/ReLU RNN inference: fused GEMV/cohort kernels (`recurrent.cuh`), CUTLASS 2.x recurrent GEMM and state epilogues (`recurrent_cutlass.cuh`) with Stream-K/Split-K candidates, the CUTLASS 3.x TMA warp-specialized path for SM90/SM100 (`recurrent_cutlass_sm90.cuh`), and the CuTe fused recurrent step (`recurrent_step_*.h`) |
 | `include/oasr/attention/` | The CuTe fused multi-head attention (`fmha_*.h`, `cutlass_fmha_configs.h`) |
 | `include/oasr/mlp/` | The CuTe fused gated MLP (`gated_mlp_*.h`, `cutlass_gated_mlp_configs.h`) |
-| `include/oasr/gemm/` | `gemm.cuh` facade, `bmm.cuh`, `group_gemm.cuh` |
+| `include/oasr/gemm/` | `gemm_cutlass_template.h` and `cutlass_gemm_configs.h` (the GEMM and grouped-GEMM kernels, instantiated once per config from `csrc/templates/`), `bmm.cuh`, and the dispatching entry points `gemm.cuh`, `group_gemm.cuh` and `gemm_log_softmax.cuh`: each names a tile per architecture, and instantiates one architecture when pinned or all of them when portable (see [Pinned and portable](#pinned-and-portable-modules)) |
 | `include/oasr/quant/`, `include/oasr/scaled_mm/` | Per-token and static 8-bit activation quantization, int8 and fp8 e4m3 (`quantize.cuh`'s `QuantTraits`; pinned numerics, bit-exact with the torch twins) and the 8-bit scaled GEMM: CUTLASS 2.x int8 `mma.sync` (int32 accumulator) or Ada e4m3 `mma.sync` (fp32, fast accumulation, one summation order for every tile) with an Sm80 EVT epilogue that dequantizes (per-token × per-channel), adds the bias and applies the activation — in the three-header layout, one JIT module per format. On sm90 / sm100 the native lanes (`*_sm90.h`): CUTLASS 3.x collective builders over TMA and wgmma (ping-pong or cooperative warpgroups) or tcgen05 (1-SM / 2-SM, a double-buffered tensor-memory accumulator), with the same epilogue as an Sm90 EVT tree whose activation is a runtime argument (one kernel per tile and output dtype, not five) and whose activation-scale leaf is a dynamic per-token / per-tensor broadcast; one JIT module per format and lane, int8 on sm100 built for `sm_100a` (`sm_100f` has no tcgen05 `kind::i8`). The element functors both generations share are `scaled_mm_functors.h`; the launcher checks, `csrc/scaled_mm_launcher.h`. The int8 `mma.sync` lane, and on sm90 the native int8 lane, also builds small-M *GEMV* variants (`scaled_gemv.cuh`: a CTA per few output channels, K split across its warps, `dp4a` into an exact int32 and the tiled epilogue's own functors, so the same bits) for decode-step M. See [quantization.md](quantization.md#gpu-support) |
 | `include/oasr/scaled_conv/` | The int8 implicit-GEMM forward convolution of a quantized `Conv2d` / `Conv1d` (NHWC int8 input, KRSC int8 filter, exact int32 accumulator): CUTLASS 2.x has no EVT convolution, so it is `DefaultConv2dFpropWithBroadcast` with `ScaledConvOutputOp` -- the per-channel `input_scale * weight_scale` as the broadcast vector, the bias as a zero-stride source, the activation fused. JIT module `scaled_conv` (`oasr/jit/scaled_conv.py`), functional `oasr.scaled_conv2d` / `scaled_conv1d`. See [quantization.md](quantization.md#convolutions-and-module_types) |
 | `include/oasr/{softmax,topk,fft,features}.cuh`, `sort/` | The remaining families |
 | `include/oasr/ctc_decoder.cuh`, `include/oasr/wfst/` | GPU decoder kernels |
 | `csrc/<family>.cu` | TVM-FFI launcher |
 | `csrc/<family>_jit_binding.cu` | JIT binding exports |
-| `csrc/tvm_ffi_utils.h` | DLPack dtype dispatch, validation macros (`CHECK_GEMM_ALIGNMENT`, `CHECK_CONTIGUOUS_INPUT`, `CHECK_LAST_DIM_CONTIGUOUS_INPUT`, `CHECK_VECTOR_ALIGNED`, `FLATTENED_ROWS`), `OptionalDataPtr` |
+| `csrc/tvm_ffi_utils.h` | DLPack dtype dispatch, validation macros (`CHECK_CONTIGUOUS_INPUT`, `CHECK_LAST_DIM_CONTIGUOUS_INPUT`, `CHECK_VECTOR_ALIGNED`, `FLATTENED_ROWS`), the operand checks of the GEMM and convolution launchers (`CheckGemmOperands`, `CheckBmmOperands`, `CheckGroupGemmOperands`, `CheckConv2dOperands`), `OptionalDataPtr` |
 | `csrc/templates/` | Jinja2 templates for config-specific CUTLASS instantiations (`gemm_cutlass_template.cu.jinja`, `bmm_cutlass_template.cu.jinja`, `group_gemm_cutlass_template.cu.jinja`, `scaled_mm_cutlass_template.cu.jinja`, `scaled_gemv_template.cu.jinja`, `scaled_conv2d_cutlass_template.cu.jinja`) |
 | `csrc/decoder/ctc/` | GPU CTC launcher + binding (`ctc_decoder.cu`, `ctc_decoder_jit_binding.cu`); `ctc/cpu/` holds the CPU-side C++ decoders compiled into `_C.so` — greedy search, prefix beam search, WFST beam search (via k2), the streaming WFST decoder, `ContextGraph` for phrase boosting, and shared `common/utils` |
 | `csrc/decoder/wfst/` | In-tree GPU WFST decoder (TVM-FFI JIT). Its exact-semantics CPU reference oracle is **test-only** and lives separately under `csrc/tests/wfst/`, out of the production decoder library. |
@@ -66,7 +66,7 @@ Each CUTLASS kernel family splits config, template, and dispatch:
 |---|---|---|
 | `cutlass_*_configs.h` | Config structs (`GemmConfig`), per-SM MMA traits (`SmMMATraits`), default configs (`DefaultGemmConfig`) | `gemm/cutlass_gemm_configs.h` |
 | `*_cutlass_template.h` | CUTLASS kernel template parameterized by Config + MMATraits | `gemm/gemm_cutlass_template.h` |
-| `*_cutlass.h` | Public dispatch interface (JIT mode via `OASR_TARGET_SM`, AOT mode via `OASR_DISPATCH_SM`) | `gemm/gemm_cutlass.h` |
+| `*_cutlass.h` | Public dispatch interface (pinned to `OASR_TARGET_SM`, or portable through `OASR_DISPATCH_SM`) | `gemm/gemm_cutlass.h` |
 
 Non-CUTLASS kernels (Conv1D, Norm, Activation) use `*_dispatch.inc` files with
 VecSize / block_size dispatch macros instead.
@@ -92,14 +92,159 @@ by an arch-free kernel shell, and the dispatch is `*_launch_template.h` — see
 | Recurrent | **direct + CUTLASS** | `recurrent/recurrent.cuh` + `recurrent/recurrent_cutlass{,_sm90}.cuh` | fused low-latency GEMV at small batch, shared-weight batch warps for cohorts, sequence-wide input projection, state epilogues, autotuned Stream-K/Split-K for wide states, and TMA warp-specialized collectives on SM90/SM100 |
 | Fused attention, gated MLP, recurrent step (C++ CuTe) | **jinja (per variant)** | `cutlass_{fmha,gated_mlp,recurrent_step}_configs.h` + the CuTe-free tile headers | Jinja renders one `.cu` per variant of a *cell*; the tile is derived (attention) or chosen from a compiled table (MLP, recurrent step) — see [The C++ CuTe families](#the-c-cute-families) |
 
-- **JIT mode** (`OASR_TARGET_SM` defined): a single SM instantiation, with an
-  optional `JitGemmConfig` / `JitConv2dConfig` passed via `-D` flags.
-- **AOT mode** (no `OASR_TARGET_SM`): the `OASR_DISPATCH_SM` macro switches on
-  the runtime SM version.
+### Pinned and portable modules
 
-SM targets default to 75, 80, 86, 89, 90, 100, 120 in `CMakeLists.txt`;
-`setup.py` queries the host GPUs and falls back to 80;86;89;90. Override either
-with `CUDA_ARCHITECTURES`.
+A module is compiled in one of two modes. Which one is a property of the
+build, not of when it happens: either can be built on first use or ahead of
+time.
+
+| | Pinned | Portable |
+|---|---|---|
+| `OASR_TARGET_SM` | defined: one architecture family | undefined |
+| `-gencode` targets | one | one per architecture of the list |
+| Architecture chosen | when the module is generated | at run time, from the device (`OASR_DISPATCH_SM`) |
+| Which modules | all of them | the launchers written for it |
+| Exported functions | per tile where a family has tiles (`gemm_<tile>`) | fixed (`gemm`) |
+| Built by | the JIT for the device it finds; `oasr.aot` once per architecture | `oasr.jit.portable`; `oasr.aot --portable` |
+
+The portable mode is the headers' own: `gemm.cuh`, `group_gemm.cuh`,
+`gemm_log_softmax.cuh` and `conv2d.cuh` each take the architecture's
+[default configuration](#one-default-configuration-per-architecture) and wrap
+the choice in `OASR_DISPATCH_SM`, which is a `constexpr` when `OASR_TARGET_SM`
+is defined and a `switch` on the device's architecture when it is not. The
+recurrent launcher takes its architecture-neutral composition in that mode.
+So `csrc/{gemm,group_gemm,gemm_log_softmax,conv2d,recurrent}.cu` compile both
+ways, and `oasr/jit/portable.py` lists them (`PORTABLE_SOURCES`) and builds
+their `<family>_portable` modules. The WFST decoder is in the list too, for
+another reason: it has no architecture-specific kernel at all, so its sources
+build for one target or for many unchanged.
+
+A portable module is a baseline, not a replacement. It runs the architecture's
+one default configuration for every shape; the tiles the shape heuristic and
+the autotuner choose between are rendered per architecture and are pinned by
+construction. The engine's layers call the pinned modules. A portable one
+serves in a pinned module's place in exactly one situation -- the pinned
+module cannot be had and compiling is forbidden -- and says so when it does:
+[when a backend cannot be had](#when-a-backend-cannot-be-had).
+`oasr.jit.portable.load("gemm")` hands the module to a caller who wants one
+binary for several GPU generations.
+
+A binary runs only where it lists a target. `a`-suffixed targets (`sm_90a`,
+`sm_120a`) are not forward compatible and a newer generation does not run an
+older one's code, so a portable build names every generation it must serve:
+`OASR_CUDA_ARCH_LIST="8.0 9.0a 12.0a"`. A launch on a GPU the binary has no
+image for raises with CUDA's own message (`no kernel image is available`).
+
+Nothing on the serving path builds the portable mode, so it is kept alive by
+its tests: `tests/kernels/test_aot.py` builds each portable module and runs it
+against a reference on the test GPU, and the `aot` workflow compiles them for
+several architectures at once on every change to the kernel sources. That is
+not hypothetical care: the grouped GEMM's Hopper and Blackwell branches did not
+compile for months, and nothing noticed, because nothing built them.
+
+`CUDA_ARCHITECTURES` (`CMAKE_CUDA_ARCHITECTURES`) configures the CMake graph,
+which builds `oasr/_C.so` and compiles no kernel. The kernels' architectures
+are the JIT's device, or `OASR_CUDA_ARCH_LIST`.
+
+### One default configuration per architecture
+
+`include/oasr/gemm/default_configs.inc` holds one GEMM configuration, and one
+Conv2D configuration, per GPU architecture. It is the only place either is
+spelled:
+
+```cpp
+OASR_GEMM_DEFAULT_MMA(80, 64, 128, 64, 32, 64, 64, 3)        // sm, block m/n/k, warp m/n/k, stages
+OASR_GEMM_DEFAULT_WGMMA(90, 128, 64, 64, 1, 1, 1, 3, 0)      // sm, tile m/n/k, cluster m/n, sms, stages, pingpong
+```
+
+| Reader | How | What it makes |
+|---|---|---|
+| C++ | `oasr/gemm/default_config.h` (and `oasr/conv/default_config.h`) includes the file with the macros defined | `DefaultGemmConfig<SM>::type`, which every dispatching header names instead of a tile |
+| Python | `oasr/jit/default_configs.py` parses the same lines | `oasr.jit.gemm.GEMM_DEFAULT`, `oasr.jit.conv.CONV2D_DEFAULT` |
+
+So three kernels that used to be chosen in three places are one: the variant a
+shape with no tuning entry runs, the kernel a portable module runs, and the
+GEMM inside the fused `gemm_log_softmax` launcher. They were not: the headers
+ran a `16x128x64` tile and Python a `128x128x64` one. On the CUTLASS 2.x
+architectures a default must stay in the
+[batch-invariant](#batch-invariant-gemm-batch_invarianttrue) class (one 64-wide K
+tile, not sliced), which also makes the choice of default invisible in the
+output: every member of the class gives a row the same bits.
+
+**How a line is chosen.** `scripts/gemm_default_config.py rank` reads the
+tuner's measurements for an architecture and scores every candidate by its
+geometric-mean slowdown against the best kernel of each cell of the shape
+census, cuBLAS included. A cell a candidate was not measured in counts as that
+cell's slowest: the tuner screens, so a candidate's measured cells are the ones
+that flatter it. Candidates within 2 % of the best are told apart by total time
+over the cells all of them were measured in, which is where a large problem
+counts for more than a small one. `... measure` takes named candidates and
+measures each on every cell of a list on the GPU at hand, with the tuner's
+protocol. The table's header says which architectures were measured and which
+inherit a neighbour's line.
+
+`tests/kernels/test_default_configs.py` holds the arrangement: no dispatching
+header spells a tile, every line is a variant the architecture's generator
+emits (the module that is compiled must contain the default it is asked for by
+name), and on a GPU the portable `gemm` and the pinned default variant give the
+same bits.
+
+### When a backend cannot be had
+
+Every family has a best backend and, usually, others that compute the same
+function more slowly. `oasr/jit/fallback.py` is the one rule for stepping down
+that list, fastest first:
+
+| Family | Order |
+|---|---|
+| `gemm`, `gemm_activation`, `group_gemm`, `gemm_log_softmax` | the pinned module (tuned variants) → the portable module |
+| `conv2d` (dense and grouped), `recurrent`, `wfst_decoder` | the pinned module → the portable module |
+| attention (`fmha`), unnamed (`auto`) | the tuned or preferred lane → the other fused lane, where it serves the call → SDPA |
+| gated MLP, recurrent step (`auto`) | the preferred fused lane → the other → the unfused path |
+
+**A backend is passed over for one reason: it cannot be had in this process.**
+That is `JitDisabledError` -- nothing precompiled matches this device and
+these sources, and `OASR_DISABLE_JIT` forbids compiling. A backend that
+*fails* (a compile error, a launch that faults, a wrong shape) is never stepped
+past: that would turn a defect into a slowdown and a green test run. With the
+JIT enabled nothing here engages, so a development machine and the test suite
+see every failure as one.
+
+Each step keeps three promises:
+
+- **Hardware.** A stand-in is loaded only if it was built for this device's
+  architecture: a provider's manifest lists its targets and the lookup matches
+  them.
+- **Constraints.** The stand-in comes through the same lifecycle, so it is not
+  compiled where compiling is forbidden either. When nothing is left the error
+  names every backend and why it was passed over.
+- **Correctness.** A stand-in computes the same function. A portable GEMM runs
+  the default configuration for every shape -- what is lost is the shape-aware
+  choice of tile, and the split-K and cuBLAS routes a tuning entry may name
+  still run, since they need no module. A lane steps down only to a lane that
+  serves the call's masks and layout. A caller that *named* a backend
+  (`OASR_ATTN_BACKEND=cute`, `backend="cxx"`) is not stepped past: naming one
+  requires it.
+
+A step is remembered, because the caller above a refusal asks again on every
+call. A module that was refused is not looked for again while compiling stays
+forbidden, and an attention geometry (head dim, dtype, head counts, layout,
+masks) whose CuTe-DSL kernel was missing goes straight to its stand-in lane
+from then on. Without that, a stepped-down attention call cost three times the
+call it was for, most of it spent being refused.
+
+Not every entry point steps down. Packed attention (`fmha_varlen`), the FP8-KV
+attention kernels, `bmm` and the CUDA-core families (normalisation,
+activations, Conv1d, the CTC decoder, ...) have no stand-in: where their module
+cannot be had they are refused by name, as before. A CUDA-core module has no
+tile to lose, so there is nothing a portable build of it would trade away --
+only the WFST decoder has one so far.
+
+Nothing is silent (rule 3). The first step in a family is logged once at
+WARNING; `oasr.jit.fallback.fallbacks()` lists every one for the process;
+`oasr jit status` says beforehand which modules have a stand-in in reach, and
+`oasr doctor` reports a deployment that would run on stand-ins as a warning and
+one that would be refused as a failure.
 
 ### Conv2D on SM90 / SM100
 
@@ -226,7 +371,14 @@ autotuner.
 - Output allocation stays in **Python** (`new_empty` varargs) — allocating in
   the C++ launcher was measured and is slower.
 - Every GEMM-family launcher enforces the CUTLASS alignment-8 rule uniformly via
-  `CHECK_GEMM_ALIGNMENT`, with a message naming the fix.
+  `RequireGemmAligned`, with a message naming the fix.
+- **A GEMM or Conv2D launcher checks every operand before it takes a pointer**
+  (`CheckGemmOperands` and its siblings in `csrc/tvm_ffi_utils.h`): device,
+  element type, shape, contiguity, the size of `out`, and that `out` shares no
+  memory with an input. `oasr.layers` always passes valid operands, but
+  `oasr.gemm(..., out=)` is public, and a short `out` used to be a write past
+  the tensor. A wrong operand raises `TypeError` (device, dtype) or
+  `ValueError` (shape, layout), not the `RuntimeError` of a failed launch.
 - **One convolution launch addresses at most 2 GiB per tensor.** CUTLASS's
   implicit-GEMM convolutions use 32-bit byte offsets and refuse anything larger;
   the launchers say so via `CHECK_CONV_LAUNCH_BYTES`. Every `oasr.conv*` entry
@@ -242,7 +394,13 @@ autotuner.
 
 | Module | Role |
 |---|---|
-| `oasr/jit/core.py` | `JitSpec` (static sources) and `JinjaJitSpec` (Jinja-rendered), `gen_jit_spec()`, `gen_jinja_jit_spec()`, `build_and_load()` |
+| `oasr/jit/core.py` | `JitSpec` (static sources) and `JinjaJitSpec` (Jinja-rendered), `gen_jit_spec()` (pinned), `gen_portable_jit_spec()`, `gen_jinja_jit_spec()`, and the lifecycle `try_load()` / `build()` / `load()` behind `build_and_load()` |
+| `oasr/jit/artifacts.py` | Precompiled providers: where they are looked for, the manifest, and `find()`, which returns a module only when its source key and architectures match |
+| `oasr/jit/portable.py` | The portable modules: which launchers build without `OASR_TARGET_SM`, their generators and `load()` |
+| `oasr/jit/cute_dsl.py` | `CuteDslJitSpec`: a CuTe-DSL kernel as a module with the same lifecycle -- exported as an object, kept in the JIT cache, found in a provider |
+| `oasr/jit/fallback.py` | Which backend serves a family when its first choice cannot be had, and the record of every step |
+| `oasr/jit/default_configs.py` | Python's reader of `include/oasr/gemm/default_configs.inc`, the one table of default GEMM and Conv2D configurations |
+| `oasr/aot.py` | `gen_all_modules()` (every module a server loads) and the ahead-of-time builder, `python -m oasr.aot` |
 | `oasr/jit/templates.py` | Jinja2 rendering (`get_template_env()`, `render_template()`) |
 | `oasr/jit/env.py` | Path constants (`OASR_TEMPLATE_DIR`, `OASR_JIT_DIR`), `cutlass_version_stamp` |
 | `oasr/jit/cpp_ext.py` | The compile and link commands (`build_commands`), the `build.ninja` made from them, and their part of the cache key (`build_identity`) |
@@ -251,7 +409,7 @@ autotuner.
 | `oasr/jit/gated_mlp.py`, `oasr/jit/recurrent_step.py` | The gated-MLP and recurrent-step C++ CUTLASS/CuTe lanes — one module per `(sm, dtype, activation)` / `(sm, dtype, kind)` cell |
 | `oasr/jit/arch_facts.py` | The Python mirror of `include/oasr/common/{arch_facts,tile_rules}.h` the three CuTe lanes' tile mirrors are built on |
 | `oasr/jit/attention.py` | The backend arbiter, **and** the CuTeDSL lane — different model, see below |
-| `oasr/compilation_context.py` | `CompilationContext` detects GPU SMs at import time; pass `supported_major_versions=[...]` to `get_nvcc_flags_list()` for arch-restricted kernels |
+| `oasr/compilation_context.py` | Which architectures to compile for: the current device (`current_device_capability`, asked of the driver so that no CUDA context is created at import) and the list of a portable or ahead-of-time build (`CompilationContext`, from `OASR_CUDA_ARCH_LIST` or the visible devices) |
 
 Compiled modules are cached in `~/.cache/oasr/jit/<name>/<key>/` (`OASR_JIT_DIR`).
 The key covers what is compiled, how, and with which tools:
@@ -1519,12 +1677,44 @@ Ninja pipeline.
   `mask.py`, `softmax.py`, `tile_scheduler.py`, `pack_gqa.py`, `paged_kv.py`,
   `named_barrier.py`, `copy_utils.py`, `layout_utils.py`, `ampere_helpers.py`, `utils.py`
 
-Each is compiled via `cutlass.cute.compile()` into a Python callable and cached
-per config — `oasr/jit/attention.py::_compiled_fmha`,
+Each is compiled via `cutlass.cute.compile()` and cached per config —
+`oasr/jit/attention.py::_compiled_fmha`,
 `oasr/jit/recurrent_cute.py::_compiled_step`,
-`oasr/jit/mlp.py::_compiled_gated_mlp` — always with
-`options="--enable-tvm-ffi"`, which is what lets the callable take torch tensors
-directly and be captured into a CUDA graph.
+`oasr/jit/mlp.py::_compiled_gated_mlp` — always with `--enable-tvm-ffi`, which
+is what lets the callable take torch tensors directly and be captured into a
+CUDA graph.
+
+**The compiled kernel is kept.** A compile site does not call `cute.compile`
+for its result; it hands a `CuteDslJitSpec` (`oasr/jit/cute_dsl.py`) the
+function that would, and the spec follows the lifecycle of every other module:
+
+1. a precompiled object in an [ahead-of-time provider](#ahead-of-time-compilation);
+2. the JIT cache's: `<OASR_JIT_DIR>/cute_<family>/<key>/<kernel>.o`;
+3. a compile -- without the DSL's execution engine, which an exported kernel
+   never uses -- exported with `export_to_c` and published under the object's
+   file lock by an atomic rename. `OASR_DISABLE_JIT` refuses this step.
+
+What a process calls is always the object reloaded through
+`cute.runtime.load_module`, whether it compiled the kernel or found it, so a
+hit and a miss run the same code; the reloaded kernel is the in-process one bit
+for bit. This is FlashInfer's mechanism (`JitSpecCuteDsl`); the store differs,
+being addressed by content like the rest of the cache rather than wiped when a
+`meta.json` stops matching.
+
+A kernel is four things, and each is in its key:
+
+| | In the key as | Changes when |
+|---|---|---|
+| Its sources | a digest of every file under `oasr/kernels/cute` and of the module that compiles the family | a kernel, a shared helper or a compile site is edited |
+| Its parameters | the object's name: a label and a digest of the whole specialization, the same values the in-process cache is keyed on | another head count, dtype, tile, mask |
+| Its target | `--gpu-arch`, named to the compiler explicitly (`sm_120a`) | another architecture, or `CUTE_DSL_ARCH` |
+| The compiler | every `nvidia-cutlass-dsl*` distribution and TVM-FFI | an upgrade; for the local cache also a rebuilt wheel of one version (`RECORD`) |
+
+An edit therefore leaves the old key directory for `oasr jit prune` rather
+than deleting objects another process may be about to load. Sources that
+cannot be read are not half-keyed: the kernel is compiled in process and not
+kept. `OASR_CUTE_PERSIST=0` does the same for every kernel (the A/B arm).
+`tests/kernels/test_cute_dsl_cache.py` holds each row of the table.
 
 Each of the three also owns a **routing** module beside its compile cache, because
 a fused kernel that is faster on some shapes and slower on others has to say
@@ -1602,9 +1792,95 @@ returning `(median_s, std_s)`.
 
 ## Ahead-of-time compilation
 
-`oasr/aot.py` registers every kernel family for AOT builds, including
-`gen_all_gemm_variants()` for systematic variant enumeration. AOT is optional —
-the default path is JIT-on-first-call.
+Kernels compile on first use by default. An ahead-of-time build compiles them
+beforehand and puts them where the JIT looks first, so a process starts without
+waiting for a compiler, or without having one.
+
+```bash
+python -m oasr.aot --out-dir /opt/oasr/aot --arch "9.0a 12.0a"   # the nvcc modules need no GPU
+OASR_AOT_DIR=/opt/oasr/aot OASR_DISABLE_JIT=1 oasr-server --ckpt-dir ...
+oasr jit status            # where each module would come from, compiling nothing
+```
+
+Nothing is compiled differently for it. `oasr.aot.gen_all_modules()` returns
+the same `JitSpec` objects the JIT builds, and the build runs them: one set of
+sources, generators and flags, which is why a new kernel family is registered
+there once and is then both. What an ahead-of-time build adds is where the
+result goes.
+
+**Two kinds of module, one lifecycle.** `KernelSpec` (`oasr/jit/core.py`) is
+what both are: `JitSpec`, a module of C++/CUDA sources that `nvcc` builds into
+a shared library, and `CuteDslJitSpec`, one
+[CuTe-DSL kernel](#cutedsl-kernels-oasrkernels) kept as an object file. A
+provider holds both and `try_load` → `build` → `load` is the same three steps
+for either.
+
+**CuTe-DSL kernels in a build.** A pinned provider takes them when the build
+machine can compile them: it needs the DSL and a CUDA device *of the
+architecture being built for*, because a compile site describes its operands
+with device tensors and reads its kernel class from the device. Otherwise the
+build says so and the provider holds the `nvcc` modules alone
+(`--no-cute-dsl` skips them outright). Which kernels: the recurrent step's
+tile table, which is finite, and **every kernel this machine's JIT cache holds
+for the current sources** -- attention and the gated MLP are specialized on a
+model's geometry, which no table lists, so the set a deployment needs is the
+set its own start-up and traffic compiled. Warm the cache with the model first
+(start the server, or run a benchmark), then build. A kernel recorded under an
+older key is not rebuilt: the warm-up is what says which are wanted now. A specialization the provider
+lacks is not fatal under `OASR_DISABLE_JIT`: an unnamed attention call
+[steps down](#when-a-backend-cannot-be-had) to the C++ lane.
+
+**Providers.** A build writes one directory per architecture (`sm90a/`,
+`sm120a/`: every module as that device would build it) and, with `--portable`,
+one for the [portable](#pinned-and-portable-modules) modules. Each holds
+`<module>/<module>.so`, `cute_<family>/<kernel>.o` for the CuTe-DSL kernels,
+and a `manifest.json` describing what every one was built from. Providers are looked for, in order, in `OASR_AOT_DIR` (one or more
+directories, each a provider or a directory of them), in the package's own
+`oasr/_data/aot`, and in installed packages that name a directory in the
+`oasr.jit_cache` entry-point group, so a package per architecture can ship
+them. They are only ever read.
+
+**The lifecycle** (`KernelSpec.build_and_load`):
+
+1. `try_load()`: a precompiled copy that matches, else the JIT cache's library;
+2. `build()`: a compile into the JIT cache, under the module's file lock;
+3. `load()`.
+
+**A precompiled module is loaded only when it is the one this process would
+build.** The manifest records each module's *source key* (its sources, the
+project headers, CUTLASS's version and the flags the spec declares;
+`JitSpec.source_key`) and its `-gencode` targets. It is used when the key is the
+caller's and the targets include the caller's. So an edited kernel is compiled,
+not shadowed by a stale copy, and a module built for another GPU generation is
+passed over with the reason kept. The source key asks no compiler, which is how
+a machine without a toolkit recognises what a build machine wrote. It is
+deliberately weaker than the JIT cache's key, which also names the compiler and
+the expanded commands: that one names a file in a cache this machine writes.
+
+**`OASR_DISABLE_JIT=1`** forbids compiling. A module that is neither
+precompiled nor in the JIT cache then raises `JitDisabledError`, naming the
+module, the providers that were looked at and why each candidate did not match,
+instead of starting a compiler. `oasr jit status --require-prebuilt` answers
+the same question for every module before a deployment does.
+
+What an ahead-of-time build does not cover:
+
+- **CuTe-DSL kernels for another architecture, or with no GPU.** See above:
+  they are built on the architecture they run on. The `nvcc` modules have no
+  such limit.
+- **The tuning modules** (`gemm_tune`, ...): what `oasr tune build` measures,
+  not what a server loads. `oasr tune prebuild` compiles those.
+- **A mixed-GPU process.** A process still serves one architecture; providers
+  for several can sit side by side, and each process loads its own.
+
+The design follows FlashInfer's: one set of module generators, an abstract
+spec with an `nvcc` kind and a CuTe-DSL kind, per-architecture precompiled
+providers consulted before the JIT, and a switch that turns a miss into an
+error. Three things differ. A provider's module is matched by content rather
+than by package version. A miss under that switch steps down to another
+backend where one computes the same function, instead of always raising. And
+the per-call dispatch across architectures that FlashInfer does for mixed
+hosts is not implemented.
 
 ## Autotuning
 

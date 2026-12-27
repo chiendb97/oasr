@@ -15,6 +15,7 @@
 #include "oasr/common/arch_dispatch.h"
 #include "oasr/common/types.h"
 #include "oasr/gemm/cutlass_gemm_configs.h"
+#include "oasr/gemm/default_config.h"
 #include "oasr/gemm/gemm_cutlass_template.h"
 // SM120 (GeForce Blackwell / RTX 50) falls back to the CUTLASS 2.x path for
 // FP16/BF16, so it does NOT need the SM90+ template.  Only pull it in when
@@ -39,29 +40,29 @@ static GemmStatus dispatchGemmWithSmVersion(const ElementA* A_ptr, const Element
                                           int K, uint64_t lda, uint64_t ldb, uint64_t ldc,
                                           float alpha, cudaStream_t stream, int split_k_slices = 1) {
     if constexpr (SM_VERSION == 75) {
-        using Config = CutlassGemmConfig<16, 128, 64, 16, 32, 64, 2, 75>;
+        using Config = DefaultGemmConfig<75>::type;
         return CutlassGemmKernel<Config, ElementA, ElementB, ElementCD, activation_type>::run(A_ptr, B_ptr, C_ptr, D_ptr, M, N, K, lda, ldb, ldc, alpha, stream, split_k_slices);
     } else if constexpr (SM_VERSION == 80) {
-        using Config = CutlassGemmConfig<16, 128, 64, 16, 32, 64, 3, 80>;
+        using Config = DefaultGemmConfig<80>::type;
         return CutlassGemmKernel<Config, ElementA, ElementB, ElementCD, activation_type>::run(A_ptr, B_ptr, C_ptr, D_ptr, M, N, K, lda, ldb, ldc, alpha, stream, split_k_slices);
     } else if constexpr (SM_VERSION == 86) {
-        using Config = CutlassGemmConfig<16, 128, 64, 16, 32, 64, 3, 86>;
+        using Config = DefaultGemmConfig<86>::type;
         return CutlassGemmKernel<Config, ElementA, ElementB, ElementCD, activation_type>::run(A_ptr, B_ptr, C_ptr, D_ptr, M, N, K, lda, ldb, ldc, alpha, stream, split_k_slices);
     } else if constexpr (SM_VERSION == 89) {
-        using Config = CutlassGemmConfig<16, 128, 64, 16, 32, 64, 3, 89>;
+        using Config = DefaultGemmConfig<89>::type;
         return CutlassGemmKernel<Config, ElementA, ElementB, ElementCD, activation_type>::run(A_ptr, B_ptr, C_ptr, D_ptr, M, N, K, lda, ldb, ldc, alpha, stream, split_k_slices);
 #if !defined(OASR_TARGET_SM) || OASR_TARGET_SM == 90 || OASR_TARGET_SM == 100
     } else if constexpr (SM_VERSION == 90) {
-        using Config = CutlassGemmConfigSm90<128, 128, 64, 1, 1, 1, 3, 90>;
+        using Config = DefaultGemmConfig<90>::type;
         return CutlassGemmKernelSm90<Config, ElementA, ElementB, ElementCD, activation_type>::run(A_ptr, B_ptr, C_ptr, D_ptr, M, N, K, lda, ldb, ldc, alpha, stream, split_k_slices);
     } else if constexpr (SM_VERSION == 100) {
-        using Config = CutlassGemmConfigSm90<128, 128, 64, 1, 1, 1, 3, 100>;
+        using Config = DefaultGemmConfig<100>::type;
         return CutlassGemmKernelSm90<Config, ElementA, ElementB, ElementCD, activation_type>::run(A_ptr, B_ptr, C_ptr, D_ptr, M, N, K, lda, ldb, ldc, alpha, stream, split_k_slices);
 #endif
     } else if constexpr (SM_VERSION == 120) {
         // SM120 TMA warp-specialised builder supports only F8/F6/F4 MMA; fall
         // back to the CUTLASS 2.x path (Sm80 tensor op is forward-compatible).
-        using Config = CutlassGemmConfig<16, 128, 64, 16, 32, 64, 3, 120>;
+        using Config = DefaultGemmConfig<120>::type;
         return CutlassGemmKernel<Config, ElementA, ElementB, ElementCD, activation_type>::run(A_ptr, B_ptr, C_ptr, D_ptr, M, N, K, lda, ldb, ldc, alpha, stream, split_k_slices);
     } else {
         return GemmStatus::INVALID_ARGUMENT;

@@ -1,0 +1,327 @@
+{
+  "_comment": "The stable Python API (oasr/_api.py: STABLE), as data. Regenerate with `python scripts/public_api.py --update`, which refuses a removal or an incompatible change that has no Deprecation. '?' marks an optional parameter or field.",
+  "names": {
+    "oasr.ASREngine": {
+      "kind": "class",
+      "members": {
+        "__init__": [
+          "config"
+        ],
+        "abort_request": [
+          "request_id"
+        ],
+        "add_request": [
+          "audio",
+          "request_id?",
+          "sample_rate?",
+          "streaming?",
+          "priority?",
+          "decoding?"
+        ],
+        "add_streaming_request": [
+          "request_id?",
+          "sample_rate?",
+          "priority?",
+          "decoding?"
+        ],
+        "capabilities": "property",
+        "dead_reason": "property",
+        "decode_method": "property",
+        "feed_chunk": [
+          "request_id",
+          "chunk",
+          "is_last?"
+        ],
+        "health_check": [],
+        "num_running": "property",
+        "num_waiting": "property",
+        "quantization": "property",
+        "request_options": "property",
+        "run": [],
+        "sample_rate": "property",
+        "service_mode": "property",
+        "shutdown": [],
+        "step": [],
+        "transcribe": [
+          "audio",
+          "sample_rate?",
+          "streaming?",
+          "decoding?"
+        ],
+        "transcribe_offline": [
+          "audio",
+          "sample_rate?",
+          "decoding?"
+        ],
+        "transcribe_outputs": [
+          "audio",
+          "sample_rate?",
+          "streaming?",
+          "decoding?"
+        ],
+        "word_timing_modes": "property"
+      }
+    },
+    "oasr.DecodingOptions": {
+      "kind": "dataclass",
+      "fields": [
+        "n_best?",
+        "max_new_tokens?",
+        "temperature?",
+        "top_k?",
+        "top_p?",
+        "prompt?",
+        "task?",
+        "language?",
+        "word_timestamps?",
+        "single_utterance?",
+        "vad_events?",
+        "endpoint_silence_ms?"
+      ]
+    },
+    "oasr.EngineConfig": {
+      "kind": "dataclass",
+      "fields": [
+        "ckpt_dir?",
+        "checkpoint_name?",
+        "architecture?",
+        "device?",
+        "dtype?",
+        "service_mode?",
+        "overlap_admit?",
+        "streaming_feature_lookahead?",
+        "offline_collate_prefetch?",
+        "offline_decode_overlap?",
+        "gc_freeze?",
+        "chunk_size?",
+        "num_left_chunks?",
+        "finalize_silence_pad?",
+        "max_batch_size?",
+        "preferred_batch_size?",
+        "length_bucket_ratio?",
+        "max_offline_pad_ratio?",
+        "max_offline_pad_ratio_backlogged?",
+        "offline_backlog_requests?",
+        "offline_backlog_pad_free_frames?",
+        "max_batch_frames?",
+        "max_wait_time?",
+        "schedule_policy?",
+        "length_window_factor?",
+        "streaming_cohort_admit?",
+        "enable_sequence_packing?",
+        "max_packed_frames?",
+        "max_num_blocks?",
+        "block_size_frames?",
+        "max_blocks_per_seq?",
+        "gpu_memory_utilization?",
+        "cuda_expandable_segments?",
+        "torch_num_threads?",
+        "precompile_attention?",
+        "precompile_attention_budget_s?",
+        "use_cuda_graphs?",
+        "use_feature_cuda_graphs?",
+        "use_ctc_cuda_graphs?",
+        "use_transducer_cuda_graphs?",
+        "feature_graph_batch_buckets?",
+        "streaming_graph_cache_growth?",
+        "streaming_graph_batch_ladder?",
+        "streaming_graph_pad_batch?",
+        "streaming_graph_max_shapes?",
+        "use_offline_cuda_graphs?",
+        "offline_graph_batch_buckets?",
+        "offline_graph_frame_granularity?",
+        "offline_graph_max_frames?",
+        "offline_graph_max_captures?",
+        "offline_graph_capture_after?",
+        "offline_graph_evict?",
+        "offline_graph_defer_when_backlogged?",
+        "offline_graph_prewarm_batches?",
+        "offline_graph_prewarm_seconds?",
+        "offline_graph_capture?",
+        "offline_graph_frame_buckets?",
+        "offline_graph_max_padded_frames?",
+        "feature_config?",
+        "vad?",
+        "decoder_type?",
+        "ctc_decoder_config?",
+        "wfst_decoder_config?",
+        "fst_path?",
+        "decode_method?",
+        "decode_options?",
+        "rescoring_ctc_weight?",
+        "rescoring_reverse_weight?",
+        "transducer_max_sym_per_frame?",
+        "decode_steps_per_tick?",
+        "max_decode_slots?",
+        "decode_kv_budget_gib?",
+        "recycle_streaming_history?",
+        "long_form?",
+        "long_form_overlap_seconds?",
+        "max_tick_ms?",
+        "decode_admit_window_ms?",
+        "max_new_tokens?",
+        "llm_prompt?",
+        "partial_decode_interval?",
+        "overlap_partial_readback?",
+        "sentencepiece_model?",
+        "unit_table?",
+        "audio_scale?",
+        "max_pinned_audio_seconds?",
+        "max_pinned_audio_total_seconds?",
+        "tuning?",
+        "quantization?"
+      ]
+    },
+    "oasr.EngineDeadError": {
+      "kind": "class",
+      "bases": [
+        "RuntimeError",
+        "Exception"
+      ]
+    },
+    "oasr.RequestOutput": {
+      "kind": "dataclass",
+      "fields": [
+        "request_id",
+        "text",
+        "tokens",
+        "scores?",
+        "finished?",
+        "timestamps?",
+        "words?",
+        "confidence?",
+        "nbest_texts?",
+        "finish_reason?",
+        "error_stage?",
+        "segments?",
+        "speech_events?",
+        "no_speech_prob?",
+        "language?",
+        "endpoint_reason?",
+        "search_overflow?"
+      ]
+    },
+    "oasr.client.AsyncOASRClient": {
+      "kind": "class",
+      "members": {
+        "__init__": [
+          "base_url?",
+          "kw:api_key?",
+          "kw:model?",
+          "kw:timeout?"
+        ],
+        "stream": [
+          "chunks",
+          "kw:sample_rate?",
+          "kw:encoding?",
+          "kw:language?",
+          "kw:task?",
+          "kw:prompt?",
+          "kw:model?",
+          "kw:interim_results?"
+        ],
+        "transcribe": [
+          "audio",
+          "kw:model?",
+          "kw:language?",
+          "kw:prompt?",
+          "kw:response_format?",
+          "kw:temperature?",
+          "kw:timestamp_granularities?",
+          "kw:timeout?"
+        ],
+        "translate": [
+          "audio",
+          "kw:model?",
+          "kw:language?",
+          "kw:prompt?",
+          "kw:response_format?",
+          "kw:temperature?",
+          "kw:timeout?"
+        ]
+      }
+    },
+    "oasr.client.OASRClient": {
+      "kind": "class",
+      "members": {
+        "__init__": [
+          "base_url?",
+          "kw:api_key?",
+          "kw:model?",
+          "kw:timeout?"
+        ],
+        "is_ready": [],
+        "models": [],
+        "transcribe": [
+          "audio",
+          "kw:model?",
+          "kw:language?",
+          "kw:prompt?",
+          "kw:response_format?",
+          "kw:temperature?",
+          "kw:timestamp_granularities?",
+          "kw:timeout?"
+        ],
+        "translate": [
+          "audio",
+          "kw:model?",
+          "kw:language?",
+          "kw:prompt?",
+          "kw:response_format?",
+          "kw:temperature?",
+          "kw:timeout?"
+        ]
+      }
+    },
+    "oasr.client.OASRClientError": {
+      "kind": "class",
+      "bases": [
+        "RuntimeError",
+        "Exception"
+      ],
+      "members": {
+        "__init__": [
+          "message",
+          "kw:status?",
+          "kw:body?",
+          "kw:request_id?"
+        ]
+      }
+    },
+    "oasr.client.TranscriptEvent": {
+      "kind": "dataclass",
+      "fields": [
+        "text",
+        "delta?",
+        "is_final?",
+        "finish_reason?"
+      ]
+    },
+    "oasr.client.Transcription": {
+      "kind": "dataclass",
+      "fields": [
+        "text",
+        "request_id?",
+        "duration?",
+        "language?",
+        "finish_reason?",
+        "segments?",
+        "words?",
+        "raw?"
+      ]
+    },
+    "oasr.from_pretrained": {
+      "kind": "function",
+      "parameters": [
+        "model_id_or_path",
+        "kw:checkpoint_name?",
+        "kw:device?",
+        "kw:dtype?",
+        "kw:revision?",
+        "kw:cache_dir?",
+        "kw:allow_patterns?",
+        "kw:architecture?"
+      ]
+    }
+  }
+}

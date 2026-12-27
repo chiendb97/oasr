@@ -145,11 +145,29 @@ def contradictions() -> List[str]:
 
 
 #: Block name → what writes it.
-BLOCKS: Dict[str, Callable[[], str]] = {"models": models, "gpus": gpus}
+def switches() -> str:
+    """Every environment variable without a flag, from the one table that declares them."""
+    return _load("oasr/_switches.py", "oasr_switches").reference().rstrip("\n")
+
+
+def plugins() -> str:
+    """The entry-point group of each extension axis, from the table the registries read."""
+    return _load("oasr/_plugins.py", "oasr_plugins").reference()
+
+
+BLOCKS: Dict[str, Callable[[], str]] = {
+    "models": models,
+    "gpus": gpus,
+    "switches": switches,
+    "plugins": plugins,
+}
 #: Page → the blocks it holds.
 PAGES: Dict[str, List[str]] = {
     "docs/checkpoints.md": ["models"],
     "docs/install.md": ["gpus"],
+    "docs/environment.md": ["switches"],
+    "docs/architecture.md": ["plugins"],
+    "AGENTS.md": ["switches"],
 }
 
 

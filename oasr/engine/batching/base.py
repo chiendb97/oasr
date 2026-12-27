@@ -33,6 +33,8 @@ from typing import (
     Type,
 )
 
+from oasr import _plugins
+
 from ..request import Request
 
 if TYPE_CHECKING:
@@ -282,6 +284,7 @@ def register_partition_policy(name: str):
 
 def build_batching_policy(config: "EngineConfig") -> BatchingPolicy:
     """Construct the batching policy for ``config.schedule_policy``."""
+    _plugins.load(_plugins.AXES["batching"].group)
     name = config.schedule_policy
     cls = _BATCHING.get(name)
     if cls is None:
@@ -298,6 +301,7 @@ def build_partition_policy(config: "EngineConfig") -> PartitionPolicy:
     Dispatch order matches the original scheduler: sequence packing →
     padded-frame budget → count / preferred-size.
     """
+    _plugins.load(_plugins.AXES["batching"].group)
     if config.enable_sequence_packing:
         name = "packing"
     elif config.max_batch_frames is not None:

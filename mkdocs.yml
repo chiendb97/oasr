@@ -87,6 +87,7 @@ nav:
       - checkpoints.md
       - troubleshooting.md
       - upgrading.md
+      - api_stability.md
   - Measuring and testing:
       - benchmarks.md
       - asrbench.md
@@ -110,5 +111,6 @@ nav:
   - Operations:
       - deployment.md
       - serving.md
+      - environment.md
       - releasing.md
       - development_image.md

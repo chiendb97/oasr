@@ -318,7 +318,16 @@ prepare_offline                    prepare_streaming
 
 ## 6. Configuration Options
 
-`EngineConfig` aggregates every knob. Key groups:
+`EngineConfig` aggregates every knob. Key groups below.
+
+**A config is checked when it is built**, before any weight is loaded. Every
+field has a rule in `oasr/engine/config_rules.py`: its type, and for a number
+its range. A value of the wrong type is a `TypeError` and one out of range a
+`ValueError`, and either names the field and what it accepts
+(`EngineConfig.max_batch_size must be an integer >= 1; got str '32'`). A switch
+takes `True` or `False` only: the string `"false"` is not one. `dtype` may be
+named as the server's `--dtype` names it (`"bfloat16"`). A field added without
+a rule fails `tests/engine/test_config_rules.py`.
 
 ### Model and runtime
 
@@ -327,7 +336,7 @@ prepare_offline                    prepare_streaming
 | `ckpt_dir` | `""` | A directory in any supported checkpoint format, or a Hugging Face Hub repo id. See [checkpoints.md](checkpoints.md). |
 | `checkpoint_name` | converter default | Filename inside `ckpt_dir`. |
 | `device` | `"cuda"` | Target device. |
-| `dtype` | `torch.bfloat16` | Model + cache precision. |
+| `dtype` | `torch.bfloat16` | Model + cache precision: `float16`, `bfloat16` or `float32`, as a `torch.dtype` or by name. |
 | `quantization` | `None` | Online quantization of the model's GEMM layers: a scheme name (`"int8_w8a8"`) or `{"scheme": ..., "ignore": "glob,...", "module_types": "linear,pointwise_conv", "kv_cache": ...}` (`QuantizationConfig`; `module_types` picks the layer kinds, and a convolution kind needs `oasr quantize`). `None` follows the checkpoint — one written by `oasr quantize` is served quantized with no flag; naming one of its schemes is a no-op, and another scheme, `ignore` or `module_types` raises (they select layers for *online* quantization, so they also need a `scheme`). `kv_cache="fp8_e4m3"` stores an AR decoder's KV cache in fp8 with per-(token, head) scales, independently of `scheme` ([cache_manager.md §10.6](cache_manager.md#106-fp8-kv-for-the-ar-decoders)). See [quantization.md](quantization.md). |
 | `audio_scale` | `32768.0` | Multiplied into the float waveform. **Per framework** — adopted from `FeatureSpec.audio_scale` unless set explicitly. See [features.md](features.md). |
 | `service_mode` | `"auto"` | Pins the engine to `"streaming"` or `"offline"` for its whole lifecycle; mismatched requests are rejected at admission. `"offline"` builds no streaming backend and no paged pool. `"auto"` chooses when the checkpoint is loaded: `"streaming"` when its encoder and the decode family can stream, `"offline"` otherwise (Whisper, Paraformer, a speech-LLM, attention rescoring). `engine.config.service_mode` reads back the mode it chose. |
@@ -350,7 +359,7 @@ prepare_offline                    prepare_streaming
 | `offline_graph_prewarm_batches` | `None` | Lazy mode only: batch widths to pre-capture at construction, at every frame bucket up to `offline_graph_prewarm_seconds` (default 35 s); the rest still capture lazily. Refused with `offline_graph_capture="startup"`, which captures every width. `oasr-server` keeps the lazy mode for a config that sets it. |
 | `cuda_expandable_segments` | `True` | Set the caching allocator to expandable segments before the weights load, unless `PYTORCH_CUDA_ALLOC_CONF` already says. Measured peak reserved vs allocated fell from 30.4 to 20.5 GiB on Zipformer under mixed traffic, and capture refusals from 535 to 3. |
 | `torch_num_threads` | `None` | Intra-op CPU threads. `None` caps torch's default (one per core) at 8 unless `OMP_NUM_THREADS` is set: host-bound engines ran ~14× slower under host load with 64. |
-| `precompile_attention` | `True` | Compile, at construction, every CuTeDSL attention variant the tuning table can route the model's attention signatures to (and warm one decode for an incremental family), within `precompile_attention_budget_s` (120 s). A variant compiles in ~1.3 s on first use, which otherwise lands on a live request: Whisper-tiny's first request took 2.58 s instead of 17 ms. |
+| `precompile_attention` | `True` | Compile, at construction, every CuTeDSL attention variant the tuning table can route the model's attention signatures to (and warm one decode for an incremental family), within `precompile_attention_budget_s` (120 s). A variant compiles in ~1.3 s on first use, which otherwise lands on a live request: Whisper-tiny's first request took 2.58 s instead of 17 ms. Each compiled variant is kept in the kernel cache ([kernels](kernels.md#cutedsl-kernels-oasrkernels)), so only a machine's first start compiles them; later ones load them, and this is what records the set an ahead-of-time build packages. |
 | `long_form` | `None` (on for a fixed-window frontend) | Fan a request longer than a fixed-window frontend's window out into consecutive windows, decode them through the normal batched path **in parallel**, and stitch one output. The caller sees one request id, so HTTP/gRPC need no change. Each window is at most the frontend's window long and is **cut in a pause**: the longest one the `energy` detector hears in the second half of the window (it has no weights, so nothing else needs configuring), or its quietest frame when it hears none. A pause longer than twice the `segment` preset's `speech_pad_ms` keeps that padding on each side and its middle is left out; nothing else is dropped, unlike `vad.mode="segment"`, which also leaves out what it reads as non-speech and supersedes this splitter when both are set. Cutting every 30 s wherever that fell started and ended windows in the middle of words, and Whisper answers such a window with a word or two: on 150 s recordings, Whisper large-v3 scored 9.4 % WER that way, against 1.8 % cut in pauses. `long_form_overlap_seconds` is deprecated and ignored, because the windows share no audio. `None`, the default, turns this on for an offline engine whose frontend has a fixed window (Whisper, Qwen2-Audio), so a file longer than the window is transcribed rather than refused; `False` refuses it at admission. |
 | `recycle_streaming_history` | `False` | At the streaming cache ceiling, recycle the oldest KV block instead of finalising the request with `finish_reason="length"`. |
 | `overlap_admit` | `False` | Offline only (`oasr-server --overlap-admit`): run each request's admission prep (waveform canonicalisation, frame-count stamp) on a daemon thread, so it overlaps `step()`. The caller gets its id back before the prep runs, so a prep failure comes back as an output with `error_stage="offline_prep"`, and `abort_request` also withdraws requests still being prepared. GIL-bound: it helps only with a deep admission backlog, and can cost a little at low concurrency. |

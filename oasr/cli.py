@@ -192,6 +192,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="list what would be removed and remove nothing"
     )
     q.set_defaults(func=_cmd_jit_prune)
+    q = jit.add_parser(
+        "status",
+        help="where each kernel module would be loaded from: precompiled, cached, or compiled",
+        description=(
+            "List the kernel modules a server loads on this device and where each one "
+            "would come from: a precompiled provider (OASR_AOT_DIR, the package, an "
+            "installed oasr.jit_cache package), the JIT cache, or a compile on first use. "
+            "Nothing is compiled or loaded."
+        ),
+    )
+    q.add_argument(
+        "--portable",
+        action="store_true",
+        help="list the portable (multi-architecture) modules instead of the pinned ones",
+    )
+    q.add_argument(
+        "--require-prebuilt",
+        action="store_true",
+        help="exit 1 if any module would have to be compiled: what OASR_DISABLE_JIT=1 needs",
+    )
+    q.add_argument("--json", action="store_true", help="print the list as JSON")
+    q.set_defaults(func=_cmd_jit_status)
     return parser
 
 
@@ -464,6 +486,86 @@ def _cmd_jit_prune(args: argparse.Namespace) -> int:
         f"{verb} {len(report.removed)} keys, {report.freed_bytes / gib:.2f} GiB"
     )
     return 0
+
+
+def _cmd_jit_status(args: argparse.Namespace) -> int:
+    from oasr.aot import generate_jit_specs
+    from oasr.jit import artifacts
+    from oasr.jit.core import _headers_digest
+    from oasr.jit.cubin_loader import is_complete_shared_object
+
+    headers = _headers_digest()
+    rows = []
+    specs = list(generate_jit_specs(portable=args.portable))
+    cute_note = None
+    if not args.portable:
+        # The CuTe-DSL kernels this machine knows of: the recurrent table and
+        # whatever its cache has recorded.  A device that cannot compile them
+        # still loads the ones a provider or the cache holds.
+        from oasr.aot import cute_dsl_unavailable, gen_cute_dsl_specs
+
+        cute_note = cute_dsl_unavailable()
+        try:
+            specs += gen_cute_dsl_specs()
+        except Exception as exc:  # noqa: BLE001 - a report, not a requirement
+            cute_note = cute_note or f"{type(exc).__name__}: {exc}"
+    for spec in specs:
+        module, misses = spec.aot_module(headers)
+        if module is not None:
+            source, where = "precompiled", str(module.path)
+        elif is_complete_shared_object(spec._get_lib_path(headers)):
+            source, where = "cached", str(spec._get_lib_path(headers))
+        else:
+            source, where = "compile", "; ".join(misses)
+        # What serves in its place where compiling is forbidden: a portable
+        # module for the families that have one (oasr.jit.fallback).
+        stand_in = None
+        if source == "compile" and spec.mode == "pinned":
+            from oasr.jit import fallback
+
+            stand_in = fallback.stand_in_available(spec.name)
+        rows.append(
+            {
+                "module": spec.name,
+                "kind": spec.mode,
+                "source": source,
+                "where": where,
+                "gencode": list(spec.gencode_targets()),
+                "stand_in": list(stand_in) if stand_in else None,
+            }
+        )
+    # A CuTe-DSL kernel that is missing is not a refusal: its lane steps aside
+    # for the next one (oasr.jit.fallback).  --require-prebuilt is about the
+    # modules nothing else can stand in for.
+    compiles = [r["module"] for r in rows if r["source"] == "compile" and r["kind"] != "cute_dsl"]
+    if args.json:
+        found = [
+            {"label": p.label, "dir": str(p.root), "origin": p.origin, "modules": len(p.modules)}
+            for p in artifacts.providers()
+        ]
+        print(json.dumps({"providers": found, "modules": rows, "cute_dsl": cute_note}, indent=1))
+    else:
+        for p in artifacts.providers():
+            print(f"provider {p.label}: {len(p.modules)} modules in {p.root} (from {p.origin})")
+        for r in rows:
+            print(f"{r['module']:<34} {r['source']:<11} {r['where']}")
+            if r["stand_in"]:
+                print(f"{'':<34} {'stand-in':<11} {r['stand_in'][0]} at {r['stand_in'][1]}")
+        counts = {k: sum(r["source"] == k for r in rows) for k in ("precompiled", "cached")}
+        to_compile = sum(r["source"] == "compile" for r in rows)
+        print(
+            f"{len(rows)} modules: {counts['precompiled']} precompiled, {counts['cached']} cached, "
+            f"{to_compile} to compile on first use"
+        )
+        stood_in = sum(bool(r["stand_in"]) for r in rows)
+        if stood_in:
+            print(
+                f"{stood_in} of those have a portable stand-in loaded in their place when "
+                "OASR_DISABLE_JIT forbids compiling"
+            )
+        if cute_note:
+            print(f"CuTe-DSL kernels cannot be compiled here: {cute_note}")
+    return 1 if args.require_prebuilt and compiles else 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

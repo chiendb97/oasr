@@ -42,6 +42,8 @@ from typing import (
 
 import torch
 
+from oasr import _plugins
+
 from ..request import DecodingOptions, Request, RequestOutput
 from .alignment import (
     AlignmentFields,
@@ -851,6 +853,7 @@ def get_decode_strategy_class(decode_type: str, config: "EngineConfig") -> Type[
     ``decoder_type`` has no registered strategy (the extension point for new
     decode families).
     """
+    _plugins.load(_plugins.AXES["decode"].group)
     name = _strategy_name(decode_type, config)
     cls = _REGISTRY.get(name)
     if cls is None:

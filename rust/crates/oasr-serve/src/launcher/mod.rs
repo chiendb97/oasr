@@ -23,10 +23,12 @@ mod exposition;
 mod plan;
 mod replica;
 mod router;
+mod sets;
 mod supervisor;
 #[cfg(test)]
 mod tests;
 
+pub use plan::Mode;
 pub use replica::BoundAddrs;
 
 use std::ffi::OsString;
@@ -63,12 +65,28 @@ pub async fn run(cli: Cli, argv: Vec<OsString>, relaunch: SelfCommand) -> Result
     }
 
     let visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
-    let specs = plan::plan_replicas(
-        cli.gpus.as_deref(),
-        cli.processes_per_gpu,
-        visible.as_deref(),
-        plan::count_gpus_with_nvidia_smi,
-    )?;
+    let specs = if cli.replica_set.is_empty() {
+        plan::plan_replicas(
+            cli.gpus.as_deref(),
+            cli.processes_per_gpu,
+            visible.as_deref(),
+            plan::count_gpus_with_nvidia_smi,
+        )?
+    } else {
+        // Checked before a port is bound or a process started: a set that
+        // could not start is refused here, by name.
+        let sets = sets::resolve(&cli, &argv)?;
+        sets::plan(
+            &sets,
+            cli.gpus.as_deref(),
+            cli.processes_per_gpu,
+            visible.as_deref(),
+            plan::count_gpus_with_nvidia_smi,
+        )?
+    };
+
+    let mut specs = specs;
+    plan::rank_by_device(&mut specs);
 
     // Bound before any replica starts: a port in use fails in a second, not
     // after every replica has loaded a model.
@@ -109,6 +127,10 @@ pub async fn run(cli: Cli, argv: Vec<OsString>, relaunch: SelfCommand) -> Result
     info!(
         replicas = replicas.len(),
         devices = ?replicas.iter().map(|r| r.spec.device.as_str()).collect::<Vec<_>>(),
+        modes = ?replicas
+            .iter()
+            .map(|r| r.spec.declared_mode.map(Mode::as_str).unwrap_or("auto"))
+            .collect::<Vec<_>>(),
         http = %http_addr,
         grpc = %grpc_addr,
         "launching replicas; every flag but the binds applies to each replica"

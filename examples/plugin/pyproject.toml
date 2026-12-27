@@ -1,0 +1,41 @@
+# A plugin package for OASR: copy this directory, rename it, keep what you need.
+#
+#     pip install -e examples/plugin
+#
+# Each table below names a module in one extension axis's entry-point group.
+# OASR imports the module the first time that axis's registry is asked for a
+# name, and the import makes the registration.  docs/architecture.md lists the
+# groups (§ From a package of your own).
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oasr-demo-plugin"
+version = "0.1.0"
+description = "A template: one variant registered on each OASR extension axis"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+# The distribution is `oasr-server`; the import name is `oasr`.
+dependencies = ["oasr-server"]
+
+[tool.setuptools]
+packages = ["oasr_demo_plugin"]
+
+[project.entry-points."oasr.decode"]
+demo = "oasr_demo_plugin.decode"
+
+[project.entry-points."oasr.streaming"]
+demo = "oasr_demo_plugin.streaming"
+
+[project.entry-points."oasr.batching"]
+demo = "oasr_demo_plugin.batching"
+
+[project.entry-points."oasr.tokenizers"]
+demo = "oasr_demo_plugin.tokenizer"
+
+[project.entry-points."oasr.features"]
+demo = "oasr_demo_plugin.features"
+
+[project.entry-points."oasr.quantization"]
+demo = "oasr_demo_plugin.quantization"

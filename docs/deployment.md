@@ -32,7 +32,8 @@ docker run -d --name asr --gpus all --restart=on-failure \
   Without the volume every start compiles for minutes and downloads again.
 - **The first start is slow.** Kernels compile on first use. The image's health
   check allows 15 minutes before it counts a failing `/readyz` against the
-  container.
+  container. [Kernels built ahead of time](#kernels-built-ahead-of-time) removes
+  the wait.
 - **A checkpoint of your own** is a read-only mount:
   `-v /srv/models:/models:ro … --ckpt-dir /models/my-model`.
 - **The container listens on every interface** (`OASR_HTTP_BIND=0.0.0.0:8080`,
@@ -41,6 +42,84 @@ docker run -d --name asr --gpus all --restart=on-failure \
   when a proxy on the same host is the only client.
 - It runs as UID 1000, not root, and needs the host's NVIDIA driver (R580 or
   newer) and the NVIDIA Container Toolkit.
+
+## Kernels built ahead of time
+
+By default a server compiles its kernels for the GPU it finds, the first time
+it needs them, and keeps them in `/cache` -- the CuTe-DSL attention kernels
+included, so only the first start on a machine pays for them. They can be
+compiled once instead, on any machine with the CUDA toolkit, GPU or not:
+
+```bash
+# One directory per architecture: sm90a/ for H100, sm120a/ for an RTX 5090.
+python -m oasr.aot --out-dir /srv/oasr-aot --arch "9.0a 12.0a"
+
+docker run -d --gpus all -v /srv/oasr-aot:/aot:ro -e OASR_AOT_DIR=/aot \
+    -e OASR_DISABLE_JIT=1 ... ghcr.io/chiendb97/oasr:0.1.0 --ckpt-dir whisper-large-v3-turbo
+```
+
+- **Build with the image you run.** A precompiled module is loaded only when
+  it was built from the sources and flags of the running version, for the
+  architecture of the running GPU. Anything else is passed over, and compiled
+  as before. Building inside the same image (`docker run --rm -v
+  /srv/oasr-aot:/aot --entrypoint python IMAGE -m oasr.aot --out-dir /aot
+  --arch ...`) is the simple way to get that.
+- **`OASR_DISABLE_JIT=1` makes it a contract.** Without it a module that was
+  not precompiled is compiled on first use, silently. With it the server
+  refuses to compile and the first request that needs such a module fails with
+  an error naming it. `oasr jit status --require-prebuilt` checks every module
+  before traffic does.
+- **`--arch` takes the compute capability:** `7.5` (T4), `8.0` (A100), `8.6`
+  (A10G), `8.9` (L4, L40S), `9.0a` (H100), `10.0f` (B200), `12.0a` (RTX 50).
+  Each is its own directory, so one mount serves a mixed fleet.
+- **The attention kernels need a GPU and a warm-up.** The CuTe-DSL kernels
+  are specialized on a model (its head count and width), so the build packages
+  the ones the machine's cache has recorded: start the server once with your
+  checkpoint and send it a request, then build on that machine, which must
+  have a GPU of the architecture being built for. Without one the build says
+  so and packages everything else.
+- **A gap degrades before it fails.** With `OASR_DISABLE_JIT=1`, a kernel no
+  provider holds is served by the next backend that computes the same thing,
+  where there is one: a portable module (`--portable` builds them, one binary
+  for every architecture listed) in place of a tuned one, the C++ attention
+  lane in place of a missing CuTe-DSL kernel. The log says so once per kernel
+  family (`kernel family 'gemm': ... using the portable module`), and
+  `oasr doctor` reports it before traffic does: a warning for a stand-in, a
+  failure for a kernel that would be refused.
+  [kernels.md § When a backend cannot be had](kernels.md#when-a-backend-cannot-be-had)
+  has the order and the rules.
+
+## Configuration from the environment
+
+Every flag of `oasr-server` is also an environment variable, named after it:
+`--max-batch-size 48` is `OASR_MAX_BATCH_SIZE=48`, `--ckpt-dir` is
+`OASR_CKPT_DIR`. `oasr-server --help` prints each flag's variable.
+
+```bash
+docker run -d --name asr --gpus all --restart=on-failure \
+    -p 127.0.0.1:8080:8080 -v oasr-cache:/cache \
+    -e OASR_CKPT_DIR=whisper-large-v3-turbo \
+    -e OASR_REQUEST_TIMEOUT_SECS=60 \
+    -e OASR_API_KEY="$(openssl rand -hex 32)" \
+    ghcr.io/chiendb97/oasr:0.1.0
+```
+
+- **A flag wins over its variable**, and the variable over the default. A value
+  the flag would refuse is refused from the variable too, at start-up.
+- **A switch** (`--log-transcripts`) is on for `true`, `1`, `yes` or `on`, and
+  off for `false`, `0`, `no` or `off`.
+- **A flag that can be repeated** takes its values comma-separated:
+  `OASR_SERVED_MODEL_NAME=whisper,large-v3`. For the `KEY=VALUE` flags
+  (`--decode-option`, `--vad-option`, `--quantization-option`) a comma ends a
+  pair only where another `KEY=` follows, so a value keeps its own commas:
+  `OASR_DECODE_OPTION=beam_size=8,blank_penalty=0.5`.
+- **With `--gpus`**, the replicas inherit the launcher's environment, apart
+  from the variables that make a launcher (`OASR_GPUS`,
+  `OASR_PROCESSES_PER_GPU`) and its two binds.
+- These are the server's flags only. The variables that switch a kernel or an
+  engine path (`OASR_ATTN_BACKEND` and the others in
+  [Environment variables](environment.md)) are read by the engine itself and
+  have no flag.
 
 ## Access
 
@@ -164,6 +243,20 @@ exits (after a backoff), and serves one merged `/metrics`. Every limit applies p
 two replicas admit twice as much. In a container this is `--gpus all` twice:
 once for Docker, once for the server.
 
+A server process serves one mode. To take uploads and live sessions at one
+address, give the launcher a replica set per mode:
+
+```bash
+OASR_API_KEY=... oasr-server --ckpt-dir /path/to/ckpt \
+    --replica-set 'gpus=0 service-mode=offline' \
+    --replica-set 'gpus=1 service-mode=streaming' \
+    --http-bind 0.0.0.0:8080 --grpc-bind 0.0.0.0:50051
+```
+
+Uploads then go to the offline replica and realtime sessions and gRPC streams
+to the streaming one
+([serving.md § Both modes behind one port](serving.md#both-modes-behind-one-port)).
+
 Across hosts, run one server (or one launcher) per host behind your load
 balancer, with `/readyz` as its health check.
 [serving.md § Multi-GPU topology](serving.md#multi-gpu-topology) covers
@@ -191,27 +284,55 @@ None of the three asks for the key.
   15 seconds more. Give it at least 30 seconds before SIGKILL
   (`docker stop -t 30`, `terminationGracePeriodSeconds: 30`).
 
-A Kubernetes container, in outline:
+## Kubernetes
 
-```yaml
-containers:
-  - name: oasr
-    image: ghcr.io/chiendb97/oasr:0.1.0
-    args: ["--ckpt-dir", "whisper-large-v3-turbo"]
-    env:
-      - name: OASR_API_KEY
-        valueFrom: {secretKeyRef: {name: oasr, key: api-key}}
-    ports: [{containerPort: 8080}, {containerPort: 50051}]
-    resources: {limits: {nvidia.com/gpu: 1}}
-    volumeMounts: [{name: cache, mountPath: /cache}]
-    startupProbe:   {httpGet: {path: /readyz, port: 8080}, periodSeconds: 10, failureThreshold: 90}
-    readinessProbe: {httpGet: {path: /readyz, port: 8080}, periodSeconds: 5}
-    livenessProbe:  {httpGet: {path: /healthz, port: 8080}, periodSeconds: 10}
-terminationGracePeriodSeconds: 30
+The repository has a Helm chart, `charts/oasr`. It needs a cluster whose GPU
+nodes run the NVIDIA device plugin (the pod asks for `nvidia.com/gpu: 1`).
+
+```bash
+kubectl create namespace asr
+kubectl -n asr create secret generic oasr-key --from-literal=api-key="$(openssl rand -hex 32)"
+helm install asr charts/oasr -n asr \
+    --set model=whisper-large-v3-turbo \
+    --set apiKey.existingSecret=oasr-key
+kubectl -n asr rollout status statefulset/asr-oasr --timeout=20m
 ```
 
-with `cache` a PersistentVolumeClaim, so a rescheduled pod does not compile
-again.
+What the chart does, and why:
+
+- **A StatefulSet with one cache volume per replica** (`cache.size`, 20 GiB).
+  The compiled kernels and the downloaded checkpoint are kept across restarts,
+  so only a replica's first start compiles and downloads.
+- **Three probes.** A start-up probe on `/readyz` that waits 15 minutes
+  (`startup.failureThreshold`) for the first compile; readiness on `/readyz`;
+  liveness on `/healthz`, which fails only once the engine can never serve
+  again. A liveness probe on `/readyz` would kill a pod for being busy.
+- **A stop that loses nothing.** `preStopSeconds` (5) keeps the pod serving
+  while the Service stops sending to it, then SIGTERM drains the requests in
+  flight; `terminationGracePeriodSeconds` (60) covers both.
+- **Configuration through the environment.** `config` takes any server flag by
+  its name: `--set config.max-batch-size=48` becomes `OASR_MAX_BATCH_SIZE`.
+- **Optional scraping and autoscaling.** `metrics.serviceMonitor.enabled` adds
+  a Prometheus Operator `ServiceMonitor`. `autoscaling.enabled` adds a KEDA
+  `ScaledObject` on the server's own numbers: `metric: queue` scales on
+  requests waiting in the engine, for an offline server, and `metric:
+  sessions` on open streaming sessions. Scaling out costs a cold start, so
+  keep `minReplicas` at what the quiet hours need.
+
+`helm show values charts/oasr` lists every value. One replica is one GPU and
+one model, and two models are two releases. Both modes of one model can share
+a pod and its GPU, through the launcher
+([serving.md § Both modes behind one port](serving.md#both-modes-behind-one-port)):
+
+```yaml
+config:
+  replica-set: "service-mode=offline; service-mode=streaming max-num-blocks=2048"
+```
+
+The chart is checked without a cluster: it lints, renders with the value sets
+in `charts/oasr/ci/` and is validated against the Kubernetes schemas
+(`ci/check_chart.sh`, in the lint workflow). It has not been installed by CI on
+a cluster with a GPU.
 
 ## Limits worth setting
 

@@ -130,6 +130,9 @@ class TestJitInfrastructure:
             "features",
             "transducer",
             "transducer_lstm",
+            # What decoder_type="ctc_wfst" loads: without it a server whose JIT
+            # is disabled could decode with every family but that one.
+            "wfst_decoder",
             "quant",
             # The int8 scaled GEMM on this device's lane: ``scaled_mm`` (mma.sync),
             # or the native module on sm90 / sm100 (``scaled_mm_sm90``, ...).
@@ -351,6 +354,7 @@ class TestTheTargetArchIsNeverGuessedAtCompileTime:
         from an A100, so every caller downstream believed it."""
         import torch
 
+        from oasr import compilation_context
         from oasr.jit import core
 
         def _no_smi(*args, **kwargs):
@@ -358,8 +362,13 @@ class TestTheTargetArchIsNeverGuessedAtCompileTime:
 
         monkeypatch.setattr(core, "_arch_from_env", lambda: None)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-        monkeypatch.setattr(core.subprocess, "check_output", _no_smi)
-        assert core._detect_cuda_arch() is None
+        monkeypatch.setattr(compilation_context.subprocess, "check_output", _no_smi)
+        # The driver's answer is kept for the process; ask again, here and after.
+        compilation_context.forget_host_gpus()
+        try:
+            assert core._detect_cuda_arch() is None
+        finally:
+            compilation_context.forget_host_gpus()
 
     def test_import_time_resolution_still_answers_without_a_device(self, monkeypatch):
         """The property that keeps ``import oasr`` working on a CPU box."""
@@ -844,20 +853,24 @@ class TestTuringIsTwoStageOnly:
     def test_no_gemm_dispatch_tile_asks_turing_for_three_stages(self, header):
         """``CutlassGemmConfig<..., Stages, 75>`` with Stages != 2 is a build break.
 
-        Two of these three are not currently instantiated — ``csrc/gemm.cu`` and
-        ``csrc/group_gemm.cu`` are in no JIT module — which is exactly why they
-        kept the wrong constant while the third took a module down. A latent copy
-        of a known-broken line is worth the same one token as the live one.
+        The three headers that pick a configuration per architecture.  A pinned
+        build instantiates one architecture's branch, so on any one machine the
+        others are text nothing compiles.  They no longer spell a tile: each
+        names ``DefaultGemmConfig<75>``, whose one definition is the shared
+        table (``include/oasr/gemm/default_configs.inc``,
+        ``tests/kernels/test_default_configs.py``), so this reads the table --
+        and that the header still goes through it.  The portable build
+        (``oasr.jit.portable``, ``tests/kernels/test_aot.py``) compiles every
+        branch at once; this stays as the check that needs no compiler.
         """
         from helpers import REPO_ROOT
 
+        from oasr.jit.default_configs import gemm_default
+
         src = (REPO_ROOT / header).read_text()
-        offenders = [
-            ln.strip()
-            for ln in src.splitlines()
-            if "CutlassGemmConfig<" in ln and ln.rstrip().endswith("75>;") and ", 2, 75>" not in ln
-        ]
-        assert not offenders, offenders
+        assert "DefaultGemmConfig<75>::type" in src, f"{header} no longer reads the shared table"
+        assert "CutlassGemmConfig<" not in src, f"{header} spells a tile of its own again"
+        assert gemm_default(75).fields["stages"] == 2
 
     def test_the_bmm_general_lane_drops_to_two_on_turing(self):
         """``kGeneralStages`` is a measured 3 on Ampere and later, and must be
@@ -875,14 +888,24 @@ class TestTuringIsTwoStageOnly:
         """The one 3-stage sm_75 config that is *correct*, and must not be "fixed".
 
         CUTLASS's conv is not its GEMM: ``DefaultConv2dFprop`` does have an Sm75
-        multistage specialisation, and the conv2d module builds all 12 of its
-        sm_75 TUs with this tile. A reader arriving with the audit note in hand
-        would change it to match the others; this says why not.
+        multistage specialisation, and the conv2d module builds its three-stage
+        sm_75 TUs. A reader arriving with the audit note in hand would drop them
+        to match the GEMM family; this says why not.
+
+        The dispatching header used to spell that tile itself.  It now takes
+        Conv2D's default from the shared table like every other launcher
+        (``tests/kernels/test_default_configs.py`` checks the line is a variant
+        the generator emits -- the old Python default for Turing was not), so
+        what this holds is the generator: three stages stay available there.
         """
         from helpers import REPO_ROOT
 
+        from oasr.jit.conv import get_all_conv2d_autotune_configs
+
+        emitted = {str(getattr(c, "compile_name", c)) for c in get_all_conv2d_autotune_configs(75)}
+        assert "sm75_b16x128x64_w16x32x64_s3" in emitted
         src = (REPO_ROOT / "include/oasr/conv/conv2d.cuh").read_text()
-        assert "CutlassConv2dConfig<16, 128, 64, 16, 32, 64, 3, 75>" in src
+        assert "DefaultConv2dConfig<75>::type" in src and "CutlassConv2dConfig<" not in src
 
 
 class TestCutlass2xArchTagIsInstantiable:

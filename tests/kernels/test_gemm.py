@@ -27,6 +27,7 @@ import torch.nn.functional as F
 from helpers import assert_dest_passing, assert_graph_replay
 
 import oasr
+import oasr.functionals.gemm as fg
 
 # The per-variant sweeps and the split-K tests exercise the whole *tuning* space
 # (``get_unique_compile_configs``), which lives in the tuning module; the
@@ -1073,3 +1074,176 @@ class TestEveryCompiledVariantIsCorrect:
         assert torch.isfinite(out).all(), f"{name}: left NaN behind"
         err = (out.float() - ref).abs().max().item()
         assert err < _tol(torch.float16, K), f"{name}: max abs err {err:.4g}"
+
+
+class TestOperandsAreCheckedBeforeAPointerIsTaken:
+    """A wrong operand is refused by name, on every lane, and nothing is written.
+
+    The launchers are called directly, because which lane a public call takes is
+    decided by a rule table: a test that went through ``oasr.gemm`` alone would
+    check whichever lane its shape happened to be routed to.  ``oasr.layers``
+    always passes valid operands, which is how the launchers went without these
+    checks: a short ``out=`` through the public function was a write past the
+    end of the tensor.
+    """
+
+    M, N, K = 16, 64, 32
+
+    def _operands(self, dtype=torch.float16):
+        torch.manual_seed(0)
+        A = torch.randn(self.M, self.K, device="cuda", dtype=dtype)
+        B = torch.randn(self.N, self.K, device="cuda", dtype=dtype)
+        out = torch.zeros(self.M, self.N, device="cuda", dtype=dtype)
+        return A, B, out
+
+    @staticmethod
+    def _gemm(out, A, B, C=None):
+        fg._default_gemm_fn()(out, A, B, C, 1)
+
+    @staticmethod
+    def _gemm_activation(out, A, B, C=None):
+        fg._default_gemm_activation_fn()(out, A, B, C, oasr.ACTIVATION_RELU, 1)
+
+    @staticmethod
+    def _gemm_log_softmax(out, A, B, C=None):
+        fg._get_gemm_log_softmax_module().gemm_log_softmax(out, A, B, C, 1)
+
+    LAUNCHERS = ["_gemm", "_gemm_activation", "_gemm_log_softmax"]
+
+    @pytest.mark.parametrize("launcher", LAUNCHERS)
+    def test_valid_operands_still_run(self, launcher):
+        A, B, out = self._operands()
+        bias = torch.randn(self.N, device="cuda", dtype=A.dtype)
+        getattr(self, launcher)(out, A, B, bias)
+        assert bool(out.float().abs().sum() > 0)
+
+    @pytest.mark.parametrize("launcher", LAUNCHERS)
+    @pytest.mark.parametrize("rows", [M - 1, M + 1], ids=["short", "long"])
+    def test_an_out_of_another_size_is_refused(self, launcher, rows):
+        """The short one is the write past the tensor."""
+        A, B, _ = self._operands()
+        out = torch.zeros(rows, self.N, device="cuda", dtype=A.dtype)
+        with pytest.raises(ValueError, match=f"out must hold {self.M} rows of {self.N}"):
+            getattr(self, launcher)(out, A, B)
+        assert not bool(out.any()), "a refused call wrote to out"
+
+    @pytest.mark.parametrize("launcher", LAUNCHERS)
+    @pytest.mark.parametrize("dtype", [torch.int8, torch.float32, torch.bfloat16])
+    def test_an_out_of_another_dtype_is_refused(self, launcher, dtype):
+        """int8 is half the bytes the kernel writes; fp32 would hold garbage."""
+        A, B, _ = self._operands()
+        out = torch.zeros(self.M, self.N, device="cuda", dtype=dtype)
+        with pytest.raises(TypeError, match="out must have the input's dtype"):
+            getattr(self, launcher)(out, A, B)
+
+    @pytest.mark.parametrize("launcher", LAUNCHERS)
+    def test_a_weight_of_another_shape_or_layout_is_refused(self, launcher):
+        A, B, out = self._operands()
+        narrow = torch.randn(self.N, self.K - 8, device="cuda", dtype=A.dtype)
+        with pytest.raises(ValueError, match="B must be .N, K. with A's last dimension"):
+            getattr(self, launcher)(out, A, narrow)
+        stacked = torch.randn(2, self.N, self.K, device="cuda", dtype=A.dtype)
+        with pytest.raises(ValueError, match="expected A .*B .N, K."):
+            getattr(self, launcher)(out, A, stacked)
+        strided = torch.randn(self.N, 2 * self.K, device="cuda", dtype=A.dtype)[:, ::2]
+        assert strided.shape == B.shape and not strided.is_contiguous()
+        with pytest.raises(ValueError, match="B must be contiguous"):
+            getattr(self, launcher)(out, A, strided)
+        with pytest.raises(TypeError, match="B must have the input's dtype"):
+            getattr(self, launcher)(out, A, B.to(torch.bfloat16))
+        with pytest.raises(TypeError, match="B must be a CUDA tensor"):
+            getattr(self, launcher)(out, A, B.cpu())
+
+    @pytest.mark.parametrize("launcher", LAUNCHERS)
+    def test_a_bias_is_one_row(self, launcher):
+        """An ``[M, N]`` bias used to be read as its first row, silently."""
+        A, B, out = self._operands()
+        matrix = torch.randn(self.M, self.N, device="cuda", dtype=A.dtype)
+        with pytest.raises(ValueError, match=f"bias must hold {self.N} elements"):
+            getattr(self, launcher)(out, A, B, matrix)
+        strided = torch.randn(2 * self.N, device="cuda", dtype=A.dtype)[::2]
+        with pytest.raises(ValueError, match="bias must be contiguous"):
+            getattr(self, launcher)(out, A, B, strided)
+        with pytest.raises(TypeError, match="bias must have the input's dtype"):
+            getattr(self, launcher)(out, A, B, torch.zeros(self.N, device="cuda"))
+
+    @pytest.mark.parametrize("launcher", LAUNCHERS)
+    def test_out_may_not_be_an_input(self, launcher):
+        A = torch.randn(self.M, self.N, device="cuda", dtype=torch.float16)
+        B = torch.randn(self.N, self.N, device="cuda", dtype=torch.float16)
+        with pytest.raises(ValueError, match="out must not share memory with A or B"):
+            getattr(self, launcher)(A, A, B)
+
+    def test_the_public_function_refuses_a_short_out(self):
+        A, B, _ = self._operands()
+        short = torch.zeros(self.M - 1, self.N, device="cuda", dtype=A.dtype)
+        with pytest.raises(ValueError, match="out must hold"):
+            oasr.gemm(A, B, out=short)
+        with pytest.raises(ValueError, match="out must hold"):
+            oasr.gemm_activation(A, B, None, oasr.ACTIVATION_RELU, out=short)
+
+    @pytest.mark.parametrize("op", ["gemm", "gemm_activation", "gemm_log_softmax"])
+    def test_the_torch_lane_refuses_the_same_operands(self, op, monkeypatch):
+        """Which lane a shape takes is a table's choice: both must answer alike."""
+        A, B, out = self._operands()
+        ran = []
+        monkeypatch.setattr(
+            fg, "_plan", lambda *a, **k: (None, fg._PLAN_RUNNER, lambda *x: ran.append(x), 1)
+        )
+        extra = (oasr.ACTIVATION_RELU,) if op == "gemm_activation" else ()
+
+        def dispatch(out, C=None):
+            getattr(fg, f"_dispatch_{op}")(out, A, B, C, *extra, self.N, self.K, self.M)
+
+        dispatch(out, torch.zeros(self.N, device="cuda", dtype=A.dtype))
+        assert len(ran) == 1, "the stand-in runner was not reached"
+        with pytest.raises(ValueError, match=f"bias must hold {self.N} elements"):
+            dispatch(out, torch.zeros(self.M, self.N, device="cuda", dtype=A.dtype))
+        with pytest.raises(ValueError, match="out must hold"):
+            dispatch(torch.zeros(self.M - 1, self.N, device="cuda", dtype=A.dtype))
+        with pytest.raises(TypeError, match="out must have the input's dtype"):
+            dispatch(torch.zeros(self.M, self.N, device="cuda", dtype=torch.float32))
+        assert len(ran) == 1, "a refused call reached the runner"
+
+    def test_the_tiled_bmm_checks_its_three_tensors(self):
+        A = torch.randn(2, 16, 32, device="cuda", dtype=torch.float16)
+        B = torch.randn(2, 64, 32, device="cuda", dtype=torch.float16)
+        bmm = fg._default_bmm_fn()
+        out = torch.zeros(2, 16, 64, device="cuda", dtype=torch.float16)
+        bmm(out, A, B)
+        torch.testing.assert_close(
+            out.float(), A.float() @ B.float().transpose(1, 2), rtol=2e-2, atol=2e-2
+        )
+        with pytest.raises(ValueError, match=r"out must be \(2, 16, 64\)"):
+            bmm(torch.zeros(2, 15, 64, device="cuda", dtype=torch.float16), A, B)
+        with pytest.raises(TypeError, match="out must have the input's dtype"):
+            bmm(torch.zeros(2, 16, 64, device="cuda", dtype=torch.int8), A, B)
+        with pytest.raises(ValueError, match="B must be .B, N, K. with A's batch and K"):
+            bmm(out, A, B[:1])
+        with pytest.raises(ValueError, match="A must be contiguous"):
+            bmm(out, torch.randn(2, 16, 64, device="cuda", dtype=torch.float16)[:, :, ::2], B)
+
+    def test_the_grouped_gemm_checks_its_offsets(self):
+        """``offset`` becomes row pointers on the host: a bad one is an address."""
+        rows, N, K = [8, 24], 64, 32
+        A = torch.randn(sum(rows), K, device="cuda", dtype=torch.float16)
+        B = torch.randn(len(rows), N, K, device="cuda", dtype=torch.float16)
+        out = torch.zeros(sum(rows), N, device="cuda", dtype=torch.float16)
+        grouped = fg._default_group_gemm_fn()
+
+        def offsets(values, dtype=torch.int32):
+            return torch.tensor(values, device="cuda", dtype=dtype)
+
+        grouped(out, A, B, offsets([8, 32]))
+        assert bool(out.float().abs().sum() > 0)
+        for bad in ([8, 33], [24, 8], [-1, 32]):
+            with pytest.raises(ValueError, match="is not a cumulative row count"):
+                grouped(out, A, B, offsets(bad))
+        with pytest.raises(TypeError, match="offset must be an int32 CUDA tensor"):
+            grouped(out, A, B, offsets([8, 32], torch.int64))
+        with pytest.raises(ValueError, match="one group per offset"):
+            grouped(out, A, B, offsets([8, 16, 32]))
+        with pytest.raises(ValueError, match=r"out must be \(32, 64\)"):
+            grouped(torch.zeros(31, N, device="cuda", dtype=torch.float16), A, B, offsets([8, 32]))
+        with pytest.raises(TypeError, match="out must have the input's dtype"):
+            grouped(torch.zeros(32, N, device="cuda", dtype=torch.int8), A, B, offsets([8, 32]))
