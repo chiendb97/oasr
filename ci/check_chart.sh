@@ -16,6 +16,27 @@ KUBECONFORM=${KUBECONFORM:-kubeconform}
 chart=charts/oasr
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+# kubeconform fetches each schema from raw.githubusercontent.com.  Kept here,
+# a schema is fetched once for all the renders instead of once per render --
+# the first run of this check in CI validated three renders and then failed to
+# download, for the fourth, the schemas it had just used.
+schemas="$out/schemas"
+mkdir -p "$schemas"
+
+# One render against the schemas, tried again when it fails: a download that
+# did not arrive is an error kubeconform reports like any other, and a second
+# attempt reads what the first one cached.  A render Kubernetes would refuse
+# fails every attempt.
+conforms() {
+    local attempt
+    for attempt in 1 2 3; do
+        if "$KUBECONFORM" -strict -ignore-missing-schemas -summary -cache "$schemas" "$1"; then
+            return 0
+        fi
+        [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+    done
+    return 1
+}
 
 for values in "$chart"/ci/*-values.yaml; do
     name=$(basename "$values" -values.yaml)
@@ -24,7 +45,7 @@ for values in "$chart"/ci/*-values.yaml; do
     "$HELM" template release "$chart" --namespace asr -f "$values" > "$out/$name.yaml"
     # The CRDs (ServiceMonitor, ScaledObject) have no schema here: skipped,
     # and counted as skipped in the summary.
-    "$KUBECONFORM" -strict -ignore-missing-schemas -summary "$out/$name.yaml"
+    conforms "$out/$name.yaml"
 done
 
 # What the chart must refuse, and say why.

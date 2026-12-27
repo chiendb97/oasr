@@ -86,12 +86,18 @@ jobs:
           submodules: true
 
       # CPU torch: nothing here runs on a device.  The versions are the ones
-      # test-cpu.yml installs; `ninja` is the build tool the JIT drives.
+      # test-cpu.yml installs.  The second line is what the JIT itself imports,
+      # as pyproject.toml declares it: `ninja` runs the build, `filelock`
+      # serialises it, `packaging` compares the toolkit's version.  The package
+      # is not installed here (that would build its extensions), so a
+      # dependency the JIT gains has to be added to this list too -- the job's
+      # first run failed on the last of the three.
       - name: Python environment
         run: |
           python3 -m venv /opt/venv
           /opt/venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.12.*"
-          /opt/venv/bin/pip install numpy "apache-tvm-ffi>=0.1.0" "jinja2>=3.0" "PyYAML>=5.4" ninja
+          /opt/venv/bin/pip install numpy "apache-tvm-ffi>=0.1.0" "jinja2>=3.0" "PyYAML>=5.4" \
+              ninja "filelock>=3.0" "packaging>=21.0"
           nvcc --version
 
       - name: Compile ${{ matrix.family }}_portable for ${{ env.ARCHS }}
