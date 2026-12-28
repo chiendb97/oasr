@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <oasr/common/utils.h>
 #include <oasr/common/vec_dtypes.h>
 
 namespace oasr {
@@ -188,7 +189,9 @@ cudaError_t AvgPool1d(const T* input, T* output, int batch_size, int input_lengt
     }
 
     constexpr int kVectorSize = VecTypeTrait<T>::VecSize;
-    const bool vectorized = channels % kVectorSize == 0;
+    // Both operands are accessed in vectors, so both bases must sit on one.
+    const bool vectorized = channels % kVectorSize == 0 && oasr::isAligned<T, kVectorSize>(input) &&
+                            oasr::isAligned<T, kVectorSize>(output);
     const int vector_size = vectorized ? kVectorSize : 1;
     const int vector_channels = channels / vector_size;
 
@@ -297,7 +300,9 @@ cudaError_t MaxPool1d(const T* input, T* output, int batch_size, int input_lengt
     }
 
     constexpr int kVectorSize = VecTypeTrait<T>::VecSize;
-    const bool vectorized = channels % kVectorSize == 0;
+    // Both operands are accessed in vectors, so both bases must sit on one.
+    const bool vectorized = channels % kVectorSize == 0 && oasr::isAligned<T, kVectorSize>(input) &&
+                            oasr::isAligned<T, kVectorSize>(output);
     const int vector_size = vectorized ? kVectorSize : 1;
     const int vector_channels = channels / vector_size;
 
