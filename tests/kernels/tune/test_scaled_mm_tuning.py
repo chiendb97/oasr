@@ -279,7 +279,10 @@ class TestShippedFiles:
         for sm, path, family, fmt in self._files():
             tf = db.load_file(path, family, sm)
             assert tf is not None, f"{path} failed its hard validators"
-            built = jsm.get_production_configs(sm, fmt)
+            # The lane the file was measured on, named: the default is this
+            # machine's, and a file is checked wherever the suite runs.  A lane
+            # with a companion (sm120 fp8) names tiles of both.
+            built = jsm.selectable_configs(sm, fmt, tf.arch["lane"])
             for cid in tf.referenced_configs():
                 choice = jsm.choice_from_params(tf.configs[cid])
                 if choice == jsm.HEURISTIC_ID:
@@ -299,7 +302,19 @@ class TestShippedFiles:
                         assert not tf.configs[cid].get("stream_k"), f"{path}: {key}"
                 for m_hi, _ in entry.regions:
                     m = 1 << 20 if m_hi is None else m_hi
-                    assert jsm.covering_tier(f["op"], m, int(f["N"]), int(f["K"]), sm) == "system"
+                    tier = jsm.covering_tier(
+                        f["op"], m, int(f["N"]), int(f["K"]), sm, lane=tf.arch["lane"]
+                    )
+                    assert tier == "system", f"{path}: {key} at M={m}"
+
+    def test_the_fp8_file_is_measured_on_its_architectures_default_lane(self, monkeypatch):
+        """A file measured before a lane existed pins what that lane's tiles would win."""
+        for sm, path, family, fmt in self._files():
+            if fmt != "fp8":
+                continue
+            monkeypatch.setattr(jsm, "_device_capability", lambda sm=sm: (sm // 10, sm % 10))
+            tf = db.load_file(path, family, sm)
+            assert tf.arch["lane"] == jsm.default_lane(sm, fmt), path
 
 
 @pytest.mark.cuda
@@ -499,12 +514,29 @@ FP8_BIG = "b128x128x64_w64x64x64_s4_e4m3"
 FP8_SMALL = "b16x64x128_w16x16x128_s4_e4m3"
 
 
+FP8_TMA = "sm120_b64x128x128_c1x1_pp_e4m3"
+
+
+@pytest.fixture
+def rtx50(monkeypatch):
+    """``SM = 120`` with its device: the default fp8 lane is then every machine's.
+
+    The default lane asks the device (a native lane runs on its own family
+    only), so without this the fp8 resolver tests would test the TMA lane and
+    its companion on an RTX 50 and the ``mma.sync`` lane alone anywhere else.
+    """
+    monkeypatch.setattr(jsm, "_device_capability", lambda: (12, 0))
+    jsm._MEMO.clear()
+    yield
+    jsm._MEMO.clear()
+
+
 def _fp8_file(root, op, n, k, regions, sm=SM):
     configs = {
         cid: (
             {"kind": jsm.HEURISTIC_ID}
             if cid == jsm.HEURISTIC_ID
-            else jsm.config_to_params(jsm.get_production_configs(sm, "fp8")[cid])
+            else jsm.config_to_params(jsm.selectable_configs(sm, "fp8")[cid])
         )
         for _, cid in regions
     }
@@ -545,7 +577,7 @@ class TestFp8Family:
         assert jsm.scaled_mm_sig_key("scaled_mm_fp8", 256, 512).startswith("scaled_mm_fp8|")
         assert jsm.scaled_mm_sig_key("scaled_mm", 256, 512).startswith("scaled_mm|")
 
-    def test_an_fp8_entry_is_served_to_the_fp8_op_only(self, user_db):
+    def test_an_fp8_entry_is_served_to_the_fp8_op_only(self, rtx50, user_db):
         _fp8_file(user_db, "scaled_mm_fp8", N, K, [(64, FP8_BIG), (None, jsm.HEURISTIC_ID)])
         cfg = jsm.select_config(64, N, K, SM, NUM_SMS, fmt="fp8")
         assert jsm.config_id(cfg) == FP8_BIG
@@ -559,10 +591,93 @@ class TestFp8Family:
         counts = db.tier_counts()  # M=65 is the entry's heuristic region: still the user tier
         assert counts[("scaled_mm_fp8", "scaled_mm_fp8", "user")] == 2
 
-    def test_the_heuristic_picks_fp8_tiles(self):
+    def test_the_heuristic_picks_fp8_tiles(self, rtx50):
+        both = jsm.selectable_configs(SM, "fp8")
         for m in (1, 300, 16384):
-            cfg = jsm.heuristic_config(m, N, K, SM, NUM_SMS, fmt="fp8")
+            # The mma.sync lane's: one K extent per warp, so one summation order.
+            cfg = jsm.heuristic_config(m, N, K, SM, NUM_SMS, fmt="fp8", lane=jsm.LANE_ID["fp8"])
             assert cfg.fp8 and cfg.block_k == cfg.warp_k
+            # The device's: that pick, or a TMA tile where the launch fills the GPU.
+            served = jsm.heuristic_config(m, N, K, SM, NUM_SMS, fmt="fp8")
+            assert both[served.compile_name] == served
+            assert served == cfg or served.lane == jsm.NATIVE_LANE_ID[(SM, "fp8")]
+        assert jsm.heuristic_config(16384, N, K, SM, NUM_SMS, fmt="fp8").lane != jsm.LANE_ID["fp8"]
+
+    def test_an_entry_names_a_tile_of_either_lane(self, rtx50, user_db, caplog):
+        """sm120: a region the TMA tile won and one the mma.sync tile won, in one entry."""
+        regions = [(64, FP8_SMALL), (None, FP8_TMA)]
+        _fp8_file(user_db, "scaled_mm_fp8", N, K, regions)
+        assert jsm.config_id(jsm.select_config(64, N, K, SM, NUM_SMS, fmt="fp8")) == FP8_SMALL
+        cfg = jsm.select_config(4096, N, K, SM, NUM_SMS, fmt="fp8")
+        assert jsm.config_id(cfg) == FP8_TMA and cfg.lane == jsm.NATIVE_LANE_ID[(SM, "fp8")]
+        assert jsm.covering_tier("scaled_mm_fp8", 4096, N, K, SM) == "user"
+        # Named, the mma.sync lane is the 2.x arm: the TMA region falls through to
+        # its own heuristic, with a warning that says why.
+        mma = jsm.LANE_ID["fp8"]
+        with caplog.at_level(logging.WARNING, logger="oasr.jit.scaled_mm"):
+            arm = jsm.select_config(4096, N, K, SM, NUM_SMS, fmt="fp8", lane=mma)
+        assert arm.lane == mma and "belongs to lane" in caplog.text
+        assert arm == jsm.heuristic_config(4096, N, K, SM, NUM_SMS, fmt="fp8", lane=mma)
+
+    def test_a_tma_entry_at_a_k_of_part_mma_steps_falls_through(self, rtx50, user_db, caplog):
+        """The lanes round such a K differently, so no entry may put a row on the TMA one."""
+        k = K + 16
+        _fp8_file(user_db, "scaled_mm_fp8", N, k, [(None, FP8_TMA)])
+        with caplog.at_level(logging.WARNING, logger="oasr.jit.scaled_mm"):
+            cfg = jsm.select_config(16384, N, k, SM, NUM_SMS, fmt="fp8")
+        assert cfg.lane == jsm.LANE_ID["fp8"] and f"K={k} is not a multiple of 32" in caplog.text
+        assert jsm.covering_tier("scaled_mm_fp8", 16384, N, k, SM) is None
+
+    @pytest.mark.parametrize("sm", sorted(jsm.SCALED_MM_FP8_LANE_BY_SM))
+    def test_a_k_of_part_mma_steps_is_served_by_one_k_depth(self, sm):
+        """The ``mma.sync`` tiles are 64 and 128 deep, and take a K remainder first.
+
+        So at ``K % 32 == 16`` the two depths cut K into the same 32-element
+        MMA steps only when ``K % 64 == K % 128``; otherwise they round apart
+        (measured: 13-68 of 67 M outputs), and M, which picks the tile, would
+        decide a row's bits.  Such a K is the 128-deep tiles' alone.
+        """
+        mma = jsm.LANE_ID["fp8"]
+        cfgs = jsm.get_production_configs(sm, "fp8", mma)
+        deep = {name for name, cfg in cfgs.items() if cfg.block_k == 128}
+        assert deep and deep != set(cfgs), "both depths are built: the reason for the rule"
+        for k in (80, 112, 208, 240, 592, 18928):
+            assert k % 16 == 0 and k % 128 in (80, 112)
+            assert {name for name, cfg in cfgs.items() if jsm.serves_shape(cfg, k)} == deep
+            for m in (1, 16, 300, 4096, 16384):
+                pick = jsm.heuristic_config(m, N, k, sm, _LANE_SMS[sm], fmt="fp8", lane=mma)
+                assert pick.compile_name in deep, (k, m, pick.compile_name)
+        # Whole MMA steps, or one remainder at both depths: every tile serves.
+        for k in (16, 48, 144, 176, 272, 96, 256, 2048):
+            assert all(jsm.serves_shape(cfg, k) for cfg in cfgs.values()), k
+
+    def test_int8_serves_any_k(self):
+        """An int32 accumulator has no order to disagree about."""
+        for cfg in jsm.get_production_configs(SM).values():
+            assert jsm.serves_shape(cfg, 80) and jsm.serves_shape(cfg, 112), cfg
+
+    def test_a_64_deep_entry_at_such_a_k_falls_through(self, user_db, caplog):
+        mma = jsm.LANE_ID["fp8"]
+        tf = db.new_file("scaled_mm_fp8", SM, mma)
+        tf.configs[FP8_BIG] = jsm.config_to_params(
+            jsm.get_production_configs(SM, "fp8", mma)[FP8_BIG]
+        )
+        for k in (512, 592):  # 592 = 4 * 128 + 80
+            tf.entries[jsm.scaled_mm_sig_key("scaled_mm_fp8", N, k)] = db.Entry(
+                regions=[(None, FP8_BIG)]
+            )
+        db.save_file(tf, user_db / f"sm{SM}" / "scaled_mm_fp8.json")
+        db.reload()
+
+        def select(k):
+            return jsm.select_config(4096, N, k, SM, NUM_SMS, fmt="fp8", lane=mma)
+
+        assert jsm.config_id(select(512)) == FP8_BIG and not caplog.text
+        with caplog.at_level(logging.WARNING, logger="oasr.jit.scaled_mm"):
+            cfg = select(592)
+        assert cfg.block_k == 128 and "is 64 deep and K=592" in caplog.text
+        assert jsm.covering_tier("scaled_mm_fp8", 4096, N, 592, SM, lane=mma) is None
+        assert jsm.covering_tier("scaled_mm_fp8", 4096, N, 512, SM, lane=mma) == "user"
 
     def test_an_int8_config_in_an_fp8_entry_falls_through(self, user_db, caplog):
         tf = db.new_file("scaled_mm_fp8", SM, jsm.LANE_ID["fp8"])
@@ -582,9 +697,12 @@ class TestFp8Family:
         assert C.kernel_family("scaled_mm_fp8") == "scaled_mm_fp8"
         assert C.kernel_family("scaled_mm_fp8_quant") == "scaled_mm_fp8"
         assert C._weight_bytes("scaled_mm_fp8", 256, 512, "float8_e4m3fn", 1) == 256 * 512
-        fp8 = module_name("fp8")  # this device's lane, as above
-        assert [n for n, _ in modules_for({"scaled_mm_fp8"})] == [fp8]
-        assert fp8 not in [n for n, _ in modules_for({"scaled_mm"})]
+        # This device's lane, as above -- and its companion's, where it keeps one
+        # (sm120): a build measures the tiles of both.
+        fp8 = [spec.name for spec in jsm.gen_scaled_mm_modules("fp8")]
+        assert fp8[0] == module_name("fp8") and len(fp8) == len(jsm.served_lanes(fmt="fp8"))
+        assert [n for n, _ in modules_for({"scaled_mm_fp8"})] == fp8
+        assert not set(fp8) & {n for n, _ in modules_for({"scaled_mm"})}
 
 
 @pytest.mark.cuda
@@ -617,6 +735,28 @@ class TestFp8CaptureAndBuild:
             res = measure_case(op, 200, 256, 512, sm=sm, issue_cost=False)
             assert not res.rejected, res.rejected
             assert set(res.results) == set(candidates(op, sm)) | {jsm.HEURISTIC_ID}
+
+    def test_a_k_of_part_mma_steps_is_measured_on_one_lane(self):
+        """Where two lanes serve (sm120), only whole MMA steps of K are both's to win."""
+        from oasr.tune.build_scaled_mm import candidates, measure_case
+
+        sm = jsm._process_sm()
+        lanes = jsm.served_lanes(sm, "fp8")
+        every = candidates("scaled_mm_fp8", sm)
+        assert {cfg.lane for cfg in every.values()} == set(lanes)
+        assert candidates("scaled_mm_fp8", sm, 512) == every
+        odd = candidates("scaled_mm_fp8", sm, 528)
+        assert {cfg.lane for cfg in odd.values()} == {lanes[-1]}
+        res = measure_case("scaled_mm_fp8", 200, 256, 528, sm=sm, issue_cost=False)
+        assert not res.rejected, res.rejected
+        assert set(res.results) == set(odd) | {jsm.HEURISTIC_ID}
+        # 592 = 4 * 128 + 80: the 64- and 128-deep tiles would place that remainder
+        # differently, so only one depth is measured -- and the bitwise gate holds.
+        deep = candidates("scaled_mm_fp8", sm, 592)
+        assert deep and {cfg.block_k for cfg in deep.values()} == {128}
+        res = measure_case("scaled_mm_fp8", 200, 256, 592, sm=sm, issue_cost=False)
+        assert not res.rejected, res.rejected
+        assert set(res.results) == set(deep) | {jsm.HEURISTIC_ID}
 
 
 @pytest.mark.cuda

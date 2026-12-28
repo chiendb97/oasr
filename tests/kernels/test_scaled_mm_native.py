@@ -1,6 +1,6 @@
 # Copyright 2024 OASR Authors
 # SPDX-License-Identifier: Apache-2.0
-"""The native (CUTLASS 3.x) scaled-GEMM lanes on Hopper (sm90) and Blackwell (sm100).
+"""The native (CUTLASS 3.x) scaled-GEMM lanes: Hopper (sm90), Blackwell (sm100, and fp8 on sm120).
 
 Two halves:
 
@@ -9,12 +9,15 @@ Two halves:
   builds (one that is not fails its whole JIT module), the default lane on each
   device, int8 on sm100 confined to compute capability 10.0 (tcgen05 ``kind::i8``
   exists for ``sm_100a`` only) and built for that target, tuning entries routed to
-  the lane they were measured on.
-* **The kernels** -- run only where the device's native lane exists (H100, B200),
-  and skipped elsewhere: every variant against the reference, the quantizing
-  epilogue against the unfused pair bit for bit, every tile computing the same
-  bits (the batch invariance each format's lane promises), graph replay, and the
-  ``mma.sync`` A/B arm on the same device.
+  the lane they were measured on -- and, for sm120, whose TMA lane keeps the
+  ``mma.sync`` lane as its companion, which of the two a shape is served by.
+* **The kernels** -- run only where the device's native lane exists (H100, B200,
+  an RTX 50 for fp8), and skipped elsewhere: every variant against the
+  reference, the quantizing epilogue against the unfused pair bit for bit, every
+  tile computing the same bits (the batch invariance each format's lane
+  promises), graph replay, and the ``mma.sync`` A/B arm on the same device.  On
+  sm120 also what the companion rests on: both lanes' tiles compute the same
+  bits, so a row's value does not depend on which lane its batch was sent to.
 """
 
 from __future__ import annotations
@@ -87,6 +90,15 @@ class TestConfigSpace:
             NativeScaledMmConfig(100, 256, 160, 2, 1, "2sm"),  # 16-bit 2-SM TMA epilogue: N%64
             NativeScaledMmConfig(90, 64, 120, 1, 1, "pingpong"),  # N % 16
             NativeScaledMmConfig(90, 64, 128, 1, 1, "pingpong", block_k=64),  # BK = 128
+            # sm120: f8f6f4 only, no multicast, a 64 x 32 epilogue sub-tile, and
+            # two pipeline stages of A and B in 99 KiB of shared memory.
+            NativeScaledMmConfig(120, 64, 128, 1, 1, "pingpong"),  # int8
+            NativeScaledMmConfig(120, 64, 128, 2, 1, "pingpong", fp8=True),  # a cluster
+            NativeScaledMmConfig(120, 128, 128, 1, 1, "cooperative", fp8=True),  # not built
+            NativeScaledMmConfig(120, 32, 64, 1, 1, "pingpong", fp8=True),  # under 64 rows
+            NativeScaledMmConfig(120, 64, 80, 1, 1, "pingpong", fp8=True),  # N % 32
+            NativeScaledMmConfig(120, 128, 256, 1, 1, "pingpong", fp8=True),  # one stage fits
+            NativeScaledMmConfig(120, 64, 128, 1, 1, "pingpong", block_k=64, fp8=True),  # BK
         ],
         ids=lambda c: c.compile_name,
     )
@@ -141,7 +153,9 @@ class TestDefaultLane:
             ((10, 0), "sm100_int8_umma", "sm100_fp8_umma"),
             # B300: the sm100 family, but no tcgen05 int8 to build for.
             ((10, 3), "sm80_int8_mma", "sm100_fp8_umma"),
-            ((12, 0), "sm80_int8_mma", "sm89_fp8_mma"),
+            # RTX 50: CUTLASS's sm120 builder takes f8f6f4 and nothing else.
+            ((12, 0), "sm80_int8_mma", "sm120_fp8_tma"),
+            ((12, 1), "sm80_int8_mma", "sm120_fp8_tma"),
             ((8, 9), "sm80_int8_mma", "sm89_fp8_mma"),
         ],
     )
@@ -168,11 +182,29 @@ class TestDefaultLane:
     def test_the_8bit_output_alignment(self):
         assert jsm.quant_n_alignment("sm90_int8_wgmma") == 16
         assert jsm.quant_n_alignment("sm100_fp8_umma") == 16
+        assert jsm.quant_n_alignment("sm120_fp8_tma") == 16
         assert jsm.quant_n_alignment("sm80_int8_mma") == jsm.N_ALIGNMENT
+
+    @pytest.mark.parametrize(
+        "cap, fmt, lanes",
+        [
+            ((9, 0), "fp8", ["sm90_fp8_wgmma"]),
+            ((10, 0), "int8", ["sm100_int8_umma"]),
+            ((12, 0), "int8", ["sm80_int8_mma"]),
+            # The one device served from two lanes, so from two modules.
+            ((12, 0), "fp8", ["sm120_fp8_tma", "sm89_fp8_mma"]),
+            ((8, 9), "fp8", ["sm89_fp8_mma"]),
+        ],
+    )
+    def test_the_lanes_a_call_is_served_from(self, monkeypatch, cap, fmt, lanes):
+        _as_device(monkeypatch, *cap)
+        assert jsm.served_lanes(jcore.sm_family(*cap), fmt) == lanes
 
 
 class TestHeuristic:
-    @pytest.mark.parametrize("key", sorted(NATIVE_LANE_ID))
+    @pytest.mark.parametrize(
+        "key", sorted(k for k, lane in NATIVE_LANE_ID.items() if not jsm.companion_lane(lane))
+    )
     def test_it_picks_a_production_tile_and_no_padding_tile(self, key):
         sm, fmt = key
         lane = NATIVE_LANE_ID[key]
@@ -221,7 +253,118 @@ class TestHeuristic:
             jsm._select.cache_clear()
 
 
+class TestCompanionLane:
+    """sm120 fp8: the TMA lane serves beside the ``mma.sync`` lane, not instead of it.
+
+    The numbers are an RTX 5090's (170 SMs), where the rule was measured.
+    """
+
+    SM, SMS = 120, 170
+    LANE, MMA = "sm120_fp8_tma", LANE_ID["fp8"]
+
+    def _pick(self, m, n, k, sms=SMS, lane=LANE, op=None):
+        return jsm.heuristic_config(m, n, k, sm=self.SM, num_sms=sms, fmt="fp8", lane=lane, op=op)
+
+    def test_only_sm120_keeps_a_companion(self):
+        assert jsm.companion_lane(self.LANE) == self.MMA
+        others = [lane for lane in NATIVE_LANE_ID.values() if lane != self.LANE]
+        assert others and all(jsm.companion_lane(lane) is None for lane in others)
+        assert jsm.companion_lane(self.MMA) is None
+
+    def test_a_call_chooses_among_both_lanes_tiles(self):
+        own = get_production_configs(self.SM, "fp8", self.LANE)
+        mma = get_production_configs(self.SM, "fp8", self.MMA)
+        both = jsm.selectable_configs(self.SM, "fp8", self.LANE)
+        assert both == {**own, **mma} and len(both) == len(own) + len(mma)
+        assert {c.lane for c in both.values()} == {self.LANE, self.MMA}
+        # Named, the mma.sync lane is itself alone: the A/B arm.
+        assert jsm.selectable_configs(self.SM, "fp8", self.MMA) == mma
+        # A lane without a companion chooses among its own.
+        assert jsm.selectable_configs(90, "fp8", "sm90_fp8_wgmma") == get_production_configs(
+            90, "fp8", "sm90_fp8_wgmma"
+        )
+
+    @pytest.mark.parametrize(
+        "m, n, k, tile",
+        [
+            # Measured against the best mma.sync tile: 0.88x, 0.78x ...
+            (4096, 2048, 256, (64, 128)),
+            (16384, 2048, 256, (64, 128)),  # K = 256 never takes the tall tile
+            (8192, 1536, 384, (64, 128)),
+            # ... and from K = 384 the tall tile once it has five CTAs an SM.
+            (16384, 1536, 384, (128, 128)),
+            (2048, 3072, 1024, (64, 128)),
+            (4096, 4096, 1024, (128, 128)),
+            (16384, 1024, 4096, (128, 128)),
+        ],
+    )
+    def test_a_launch_that_fills_the_gpu_takes_a_tma_tile(self, m, n, k, tile):
+        cfg = self._pick(m, n, k)
+        assert cfg.lane == self.LANE and (cfg.block_m, cfg.block_n) == tile
+        assert get_production_configs(self.SM, "fp8", self.LANE)[cfg.compile_name] == cfg
+
+    @pytest.mark.parametrize(
+        "m, n, k",
+        [
+            (1, 256, 256),  # a decode step: the warp-specialized launch costs 1.3x there
+            (200, 2048, 256),
+            (2048, 2048, 256),  # 512 CTAs of 64 x 128 on 170 SMs: three an SM, not 4.5
+            (1024, 3072, 1024),
+            (16384, 1280, 5120),  # past the deepest K a TMA tile won at
+            (4096, 18944, 18944),
+        ],
+    )
+    def test_any_other_launch_is_the_mma_sync_lanes_pick(self, m, n, k):
+        cfg = self._pick(m, n, k)
+        assert cfg.lane == self.MMA
+        assert cfg == self._pick(m, n, k, lane=self.MMA)
+
+    def test_the_threshold_is_per_sm(self):
+        """A part with fewer SMs fills sooner: the rule counts CTAs an SM, not outputs."""
+        m, n, k = 1024, 2048, 256  # 256 CTAs of 64 x 128
+        assert self._pick(m, n, k).lane == self.MMA  # 1.5 an SM on 170
+        assert self._pick(m, n, k, sms=48).lane == self.LANE  # 5.3 an SM on 48
+
+    @pytest.mark.parametrize("k", [16, 272, 1040, 4080])
+    def test_a_k_of_part_mma_steps_stays_on_mma_sync(self, k):
+        """The lanes put the K remainder at opposite ends, and round differently for it."""
+        assert jsm.COMPANION_K_STEP == 32 and k % 32
+        native = next(iter(get_production_configs(self.SM, "fp8", self.LANE).values()))
+        mma = next(iter(get_production_configs(self.SM, "fp8", self.MMA).values()))
+        assert not jsm.serves_shape(native, k) and jsm.serves_shape(mma, k)
+        assert jsm.serves_shape(native, k + 16)
+        assert self._pick(16384, 4096, k).lane == self.MMA
+        # A lane that serves alone rounds one way at any K.
+        hopper = next(iter(get_production_configs(90, "fp8", "sm90_fp8_wgmma").values()))
+        assert jsm.serves_shape(hopper, k)
+
+    def test_a_quantizing_launch_a_tma_tile_cannot_store_is_fused_on_mma_sync(self):
+        """N % 16 == 8: the TMA lane would run two launches, the mma.sync launcher fuses."""
+        quant = jsm.FORMAT_OPS["fp8"][1]
+        assert self._pick(4096, 2056, 256).lane == self.LANE
+        assert self._pick(4096, 2056, 256, op=quant).lane == self.MMA
+        assert self._pick(4096, 2048, 256, op=quant).lane == self.LANE
+        with pytest.raises(ValueError, match="is a int8 launch, not fp8"):
+            self._pick(4096, 2048, 256, op=jsm.FORMAT_OPS["int8"][1])
+
+
 class TestTuningEntries:
+    def test_a_companion_lanes_entry_serves_the_native_lane(self, monkeypatch):
+        """sm120: one tuning file names tiles of both lanes, and both resolve."""
+        _as_device(monkeypatch, 12, 0)
+        op, lane, mma_lane = "scaled_mm_fp8", "sm120_fp8_tma", LANE_ID["fp8"]
+        native = next(iter(get_production_configs(120, "fp8", lane).values()))
+        mma = next(iter(get_production_configs(120, "fp8", mma_lane).values()))
+        assert jsm._unusable_reason(op, native, 120, lane) is None
+        assert jsm._unusable_reason(op, mma, 120, lane) is None
+        assert jsm._unusable_reason(op, mma, 120) is None  # the default on this (faked) device
+        # Named, the mma.sync lane is the 2.x arm and takes no TMA tile.
+        assert "belongs to lane" in jsm._unusable_reason(op, native, 120, mma_lane)
+        # A TMA tile at a K the two lanes round differently is refused, by K.
+        assert "K=272" in jsm._unusable_reason(op, native, 120, lane, 272)
+        assert jsm._unusable_reason(op, native, 120, lane, 256) is None
+        assert jsm._unusable_reason(op, mma, 120, lane, 272) is None
+
     def test_an_entry_serves_only_the_lane_it_was_measured_on(self, monkeypatch):
         _as_device(monkeypatch, 9, 0)
         native = next(iter(get_production_configs(90, "int8", "sm90_int8_wgmma").values()))
@@ -271,7 +414,7 @@ class TestBuild:
 
 
 # =============================================================================
-# The kernels (H100 / B200 only)
+# The kernels (H100 / B200, and an RTX 50 for fp8)
 # =============================================================================
 
 
@@ -448,6 +591,141 @@ class TestNativeLaneInvariants:
 
         def launch():
             return oasr.scaled_mm(a, b, a_scale, b_scale, bias, "relu", out=out, lane=lane)
+
+        def mutate():
+            a.copy_((-a.float()).to(a.dtype))
+            a_scale.mul_(2.0)
+
+        assert_graph_replay(
+            launch,
+            out=out,
+            mutate=mutate,
+            expected=lambda: reference_scaled_mm(a, b, a_scale, b_scale, bias, "relu"),
+            rtol=2.0**-8,
+            atol=2e-3,
+        )
+
+
+# -----------------------------------------------------------------------------
+# A lane that serves beside its mma.sync companion (sm120 fp8)
+# -----------------------------------------------------------------------------
+
+_PAIRS = [(fmt, lane, jsm.companion_lane(lane)) for fmt, lane in _HERE if jsm.companion_lane(lane)]
+needs_companion = pytest.mark.skipif(
+    not _PAIRS, reason="no native lane with a mma.sync companion on this device (sm120 fp8)"
+)
+
+#: A width no shipped tuning file covers, so the shape heuristic decides the lane.
+_N = 3104
+
+
+def _uncovered(fmt: str, n: int, k: int) -> None:
+    for op in jsm.FORMAT_OPS[fmt]:
+        assert jsm.signature_tier(op, n, k) is None, f"a tuning entry covers {op} N={n} K={k}"
+
+
+@needs_companion
+@pytest.mark.cuda
+class TestCompanionLaneOnDevice:
+    @pytest.mark.parametrize("fmt,lane,mma", _PAIRS)
+    @pytest.mark.parametrize("dtype", _DTYPES)
+    @pytest.mark.parametrize("m,n,k", [(1000, 768, 2048), (300, 896, 18944), (2500, 1024, 96)])
+    def test_every_tile_of_both_lanes_computes_the_same_bits(self, fmt, lane, mma, dtype, m, n, k):
+        """What lets one call go to either lane: fp- and 8-bit-output launchers alike.
+
+        Every activation, with and without a bias, a scale per token and one per
+        tensor: the two kernels are separate translation units of one epilogue,
+        and under fast math nothing but this says they contract it alike.
+        """
+        assert k % jsm.COMPANION_K_STEP == 0
+        a, b, a_scale, b_scale, bias = _operands(fmt, m, n, k, dtype, seed=k)
+        out_mul = static_multiplier(torch.tensor([0.05], device="cuda"), None, n)
+        static = torch.tensor([3e-4], device="cuda")
+        configs = jsm.selectable_configs(fmt=fmt, lane=lane)
+        assert {cfg.lane for cfg in configs.values()} == {lane, mma}
+        cases = [(act, bias, a_scale) for act in _ACTIVATIONS]
+        cases += [("swish", None, a_scale), (None, bias, static), ("relu", None, static)]
+        for act, case_bias, scale in cases:
+            fp, q = {}, {}
+            for name, cfg in configs.items():
+                mod = _get_scaled_mm_module(fmt, cfg.lane)
+                fp[name] = torch.empty(m, n, dtype=dtype, device="cuda")
+                getattr(mod, scaled_mm_func_name(cfg))(
+                    fp[name], a, b, scale, b_scale, case_bias, activation_id(act)
+                )
+                q[name] = torch.empty(m, n, dtype=a.dtype, device="cuda")
+                getattr(mod, scaled_mm_quant_func_name(cfg))(
+                    q[name],
+                    a,
+                    b,
+                    scale,
+                    b_scale,
+                    case_bias,
+                    out_mul,
+                    activation_id(act),
+                    int(dtype != torch.float16),
+                )
+            for kind, outs in (("fp", fp), ("8-bit", q)):
+                first = _bytes(next(iter(outs.values())))
+                differ = [name for name, out in outs.items() if not torch.equal(_bytes(out), first)]
+                where = f"{kind} output, activation {act}, bias {case_bias is not None}"
+                assert not differ, f"other bits from {differ} ({where})"
+
+    @pytest.mark.parametrize("fmt,lane,mma", _PAIRS)
+    @pytest.mark.parametrize("k", [1056, 1040])
+    def test_rows_are_bitwise_independent_of_the_lane_their_batch_took(self, fmt, lane, mma, k):
+        """A batch on a TMA tile, its rows again in batches the mma.sync lane serves.
+
+        K = 1056 is whole MMA steps: the full batch is a TMA tile's.  K = 1040
+        is not, and there the two lanes round apart (about one output in 50 000
+        in its last bit): the selection keeps that K on one lane, and this is
+        the test that fails if it stops.
+        """
+        m = 8192
+        _uncovered(fmt, _N, k)
+        a, b, a_scale, b_scale, bias = _operands(fmt, m, _N, k, torch.float16, seed=k)
+        cuts = (0, 1, 17, 300, 2000, m)
+        picks = [jsm.select_config(hi - lo, _N, k, fmt=fmt).lane for lo, hi in zip(cuts, cuts[1:])]
+        full_lane = jsm.select_config(m, _N, k, fmt=fmt).lane
+        if k % jsm.COMPANION_K_STEP == 0:
+            assert full_lane == lane and mma in picks, "the test must cross the lanes"
+        else:
+            assert full_lane == mma and set(picks) == {mma}
+        full = oasr.scaled_mm(a, b, a_scale, b_scale, bias, "swish")
+        parts = [
+            oasr.scaled_mm(
+                a[lo:hi].contiguous(), b, a_scale[lo:hi].contiguous(), b_scale, bias, "swish"
+            )
+            for lo, hi in zip(cuts, cuts[1:])
+        ]
+        assert torch.equal(torch.cat(parts), full)
+        assert torch.equal(full, oasr.scaled_mm(a, b, a_scale, b_scale, bias, "swish", lane=mma))
+
+    @pytest.mark.parametrize("fmt,lane,mma", _PAIRS)
+    @pytest.mark.parametrize("n", [_N, _N + 8])
+    def test_a_quantizing_launch_is_the_unfused_pair_on_either_lane(self, fmt, lane, mma, n):
+        """N % 16 == 0 fuses on a TMA tile; N % 16 == 8 on the mma.sync lane's."""
+        m, k = 4096, 256
+        _uncovered(fmt, n, k)
+        want = lane if n % 16 == 0 else mma
+        assert jsm.select_quant_config(m, n, k, fmt=fmt).lane == want
+        a, b, a_scale, b_scale, bias = _operands(fmt, m, n, k, torch.bfloat16)
+        out_mul = static_multiplier(torch.tensor([0.05], device="cuda"), None, n)
+        q = scaled_mm_quant(a, b, a_scale, b_scale, bias, "relu", out_mul, torch.bfloat16)
+        y = oasr.scaled_mm(a, b, a_scale, b_scale, bias, "relu", out_dtype=torch.bfloat16, lane=mma)
+        assert torch.equal(_bytes(q), _bytes(oasr.quantize_static(y, out_mul, dtype=a.dtype)))
+
+    @pytest.mark.parametrize("fmt,lane,mma", _PAIRS)
+    def test_graph_replay_recomputes_on_a_tma_tile(self, fmt, lane, mma):
+        """A captured TMA launch reads its operands again: the descriptors hold addresses."""
+        m, k = 4096, 256
+        _uncovered(fmt, _N, k)
+        assert jsm.select_config(m, _N, k, fmt=fmt).lane == lane
+        a, b, a_scale, b_scale, bias = _operands(fmt, m, _N, k, torch.float16)
+        out = torch.empty(m, _N, dtype=torch.float16, device="cuda")
+
+        def launch():
+            return oasr.scaled_mm(a, b, a_scale, b_scale, bias, "relu", out=out)
 
         def mutate():
             a.copy_((-a.float()).to(a.dtype))

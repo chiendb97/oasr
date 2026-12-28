@@ -6,6 +6,11 @@
 
 #pragma once
 
+// The dtype dispatch macros below name ``half`` and ``__nv_bfloat16``.  Include their
+// headers here rather than rely on a kernel header to: libcu++ stopped pulling them in
+// with CUDA 13.4, and a launcher whose kernels are fp32-only (features.cu) then fails.
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <oasr/common/arch_dispatch.h>
 #include <oasr/common/utils.h>

@@ -108,7 +108,7 @@ def set_backend_mode(mode: str) -> None:
 
 #: Oldest verified CuTeDSL release. Reject older APIs before compilation so a
 #: dependency mismatch is not reported as a kernel failure.
-MIN_CUTEDSL_VERSION = (4, 5, 2)
+MIN_CUTEDSL_VERSION = (4, 9, 0)
 
 
 def _version_tuple(text: str) -> Tuple[int, ...]:

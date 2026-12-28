@@ -19,7 +19,10 @@ reference the output agrees to within an output ulp, not bitwise.
 The fp8 e4m3 lane (``TestFp8``) accumulates in fp32, so it is not exact -- but
 every one of its tiles sums each output in the same order (fast accumulation, no
 K sliced across warps, no split), so all of them compute the same bits, and the
-row-alone-vs-in-a-batch check is bitwise there too.
+row-alone-vs-in-a-batch check is bitwise there too.  At a K that is not a whole
+number of 32-element MMA steps that holds only among the tiles which place the
+remainder alike, and the selection serves such a K with those alone
+(``oasr.jit.scaled_mm.serves_shape``).
 """
 
 from __future__ import annotations
@@ -49,6 +52,8 @@ from oasr.jit.scaled_mm import (
     scaled_mm_func_name,
     scaled_mm_quant_func_name,
     select_config,
+    selectable_configs,
+    serves_shape,
 )
 
 pytestmark = pytest.mark.cuda
@@ -355,14 +360,28 @@ def _bytes(t: torch.Tensor) -> torch.Tensor:
     return t.view(torch.uint8)
 
 
+def _fp8_variants() -> dict:
+    """``{name: config}`` of every fp8 variant a call on this device may be served with.
+
+    The device's lane -- and its companion's where it keeps one: on sm120 the
+    TMA lane hands most shapes to the ``mma.sync`` tiles, which are then
+    production kernels and not an A/B arm.  Each is loaded from its own lane's
+    module (``cfg.lane``).
+    """
+    return selectable_configs(fmt="fp8")
+
+
+def _fp8_fn(cfg, name=scaled_mm_func_name):
+    return getattr(_get_scaled_mm_module("fp8", cfg.lane), name(cfg))
+
+
 @pytest.mark.skipif(not _fp8_supported(), reason="fp8 tensor cores need sm89+")
 class TestFp8:
-    @pytest.mark.parametrize("name", sorted(get_production_configs(fmt="fp8")))
+    @pytest.mark.parametrize("name", sorted(_fp8_variants()))
     @pytest.mark.parametrize("dtype", _DTYPES)
     @pytest.mark.parametrize("m,n,k", [(1710, 128, 384), (200, 264, 384), (1, 256, 2048)])
     def test_variant(self, name, dtype, m, n, k):
-        cfg = get_production_configs(fmt="fp8")[name]
-        fn = getattr(_get_scaled_mm_module("fp8"), scaled_mm_func_name(cfg))
+        fn = _fp8_fn(_fp8_variants()[name])
         a, b, a_scale, b_scale, bias = _fp8_operands(m, n, k, dtype, seed=m + n)
         for act in _ACTIVATIONS:
             out = torch.full((m, n), float("nan"), dtype=dtype, device="cuda")
@@ -383,14 +402,48 @@ class TestFp8:
     @pytest.mark.parametrize("m,n,k", [(1000, 768, 2048), (300, 896, 18944)])
     def test_every_tile_computes_the_same_bits(self, m, n, k):
         a, b, a_scale, b_scale, bias = _fp8_operands(m, n, k, torch.float16)
-        mod = _get_scaled_mm_module("fp8")
         outs = {}
-        for name, cfg in get_production_configs(fmt="fp8").items():
+        for name, cfg in _fp8_variants().items():
             out = torch.empty(m, n, dtype=torch.float16, device="cuda")
-            getattr(mod, scaled_mm_func_name(cfg))(out, a, b, a_scale, b_scale, bias, 3)
+            _fp8_fn(cfg)(out, a, b, a_scale, b_scale, bias, 3)
             outs[name] = out
         first = next(iter(outs.values()))
         assert all(torch.equal(o, first) for o in outs.values()), "a tile summed in another order"
+
+    @pytest.mark.parametrize("k", [112, 240])
+    def test_a_k_of_part_mma_steps_is_served_by_tiles_that_agree(self, k):
+        """K % 128 = 112: the 64- and 128-deep tiles cut such a K into other steps.
+
+        A 2.x tile takes the K remainder, ``K % block_k`` elements, as its first
+        K tile, so every 32-element MMA step after it starts at that offset --
+        48 for a 64-deep tile here, 112 for a 128-deep one -- and the fp32 sums
+        round apart in about one output in a million.  M picks the tile, so
+        that would be a row that depends on its batch: ``serves_shape`` leaves
+        such a K to the 128-deep tiles alone.  67 M outputs, because a
+        difference that rare is otherwise a test that passes on a broken rule
+        (54 and 68 outputs differed here with all eight tiles compared).
+        """
+        m, n = 16384, 4096
+        lane = LANE_ID["fp8"]
+        serving = {
+            name: cfg
+            for name, cfg in get_production_configs(fmt="fp8", lane=lane).items()
+            if serves_shape(cfg, k)
+        }
+        assert len(serving) >= 2 and {cfg.block_k for cfg in serving.values()} == {128}
+        a, b, a_scale, b_scale, _ = _fp8_operands(m, n, k, torch.float16, seed=k)
+        first = None
+        for name, cfg in serving.items():
+            out = torch.empty(m, n, dtype=torch.float16, device="cuda")
+            _fp8_fn(cfg)(out, a, b, a_scale, b_scale, None, activation_id(None))
+            if first is None:
+                first = out
+            else:
+                differ = int((out != first).sum())
+                assert differ == 0, f"{name}: {differ} outputs of {m * n} in another order"
+        # What the public path does with it: one K depth at every M.
+        picks = {select_config(rows, n, k, fmt="fp8", lane=lane) for rows in (1, 17, 300, m)}
+        assert len(picks) > 1 and {cfg.block_k for cfg in picks} == {128}
 
     @pytest.mark.parametrize("n,k", [(768, 256), (256, 2048), (1024, 4096)])
     def test_rows_are_bitwise_independent_of_the_batch(self, n, k):
@@ -419,12 +472,11 @@ class TestFp8:
         a, b, a_scale, b_scale, bias = _fp8_operands(m, n, k, dtype)
         out_mul = static_multiplier(torch.tensor([0.05], device="cuda"), None, n)
         code = 0 if dtype == torch.float16 else 1
-        mod = _get_scaled_mm_module("fp8")
         y = oasr.scaled_mm(a, b, a_scale, b_scale, bias, "swish", out_dtype=dtype)
         unfused = oasr.quantize_static(y, out_mul, dtype=_FP8)
-        for cfg in get_production_configs(fmt="fp8").values():
+        for cfg in _fp8_variants().values():
             q = torch.empty(m, n, dtype=_FP8, device="cuda")
-            getattr(mod, scaled_mm_quant_func_name(cfg))(
+            _fp8_fn(cfg, scaled_mm_quant_func_name)(
                 q, a, b, a_scale, b_scale, bias, out_mul, activation_id("swish"), code
             )
             assert torch.equal(_bytes(q), _bytes(unfused)), cfg.compile_name

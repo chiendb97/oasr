@@ -128,7 +128,7 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 # step with `git ls-tree HEAD 3rdparty/cutlass`.
 # ===========================================================================
 FROM system AS cutlass
-ARG CUTLASS_REF=e05f953a5b3d38adc240df2ff928e0421c2abba3
+ARG CUTLASS_REF=0383f97e16189dd5872503395e2f9be7dcf26c3f
 RUN --mount=type=bind,source=docker/dev/steps/cutlass.sh,target=/tmp/steps/cutlass.sh \
     bash /tmp/steps/cutlass.sh
 

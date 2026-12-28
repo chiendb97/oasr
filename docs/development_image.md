@@ -15,7 +15,7 @@ to serve it (see [Releasing](releasing.md)).
 |---|---|---|
 | Base | `nvidia/cuda:13.0.2-devel-ubuntu24.04`: nvcc, the toolkit headers, `cuda-gdb`, `compute-sanitizer`, Nsight Compute (`ncu`), `cuobjdump`, `nvdisasm`. The build fails if any of these is missing | `BASE_IMAGE` |
 | Python | Ubuntu 24.04's 3.12, in a virtual environment at `/opt/venv` | the base |
-| Python packages | torch 2.12.1 (CUDA 13.0), the CuTeDSL 4.6.1, `apache-tvm-ffi` 0.1.10, every `[all]` extra, transformers, the build backends, CI's lint and test toolchain at CI's pins, the release checks (`build`, `twine`, `check-wheel-contents`, `auditwheel`), `modal` for the Modal GPU matrix, `pytest-xdist`, and the profilers `py-spy`, `pyinstrument`, `memray`, `line_profiler` (`kernprof`) and `nvtx` | [`docker/dev/requirements.txt`](../docker/dev/requirements.txt), hash-checked |
+| Python packages | torch 2.12.1 (CUDA 13.0), the CuTeDSL 4.9.0, `apache-tvm-ffi` 0.1.10, every `[all]` extra, transformers, the build backends, CI's lint and test toolchain at CI's pins, the release checks (`build`, `twine`, `check-wheel-contents`, `auditwheel`), `modal` for the Modal GPU matrix, `pytest-xdist`, and the profilers `py-spy`, `pyinstrument`, `memray`, `line_profiler` (`kernprof`) and `nvtx` | [`docker/dev/requirements.txt`](../docker/dev/requirements.txt), hash-checked |
 | torchaudio | 2.11.0, built from source against that torch (CPU ops), as CI builds it | `TORCHAUDIO_REF` |
 | Rust | 1.100.1, with `rustfmt`, `clippy` and `rust-src`; `cargo-deny` 0.22.2 and `cargo-about` 0.9.3 as `lint.yml` pins them | `RUST_VERSION`, `CARGO_*_VERSION` + sha256 |
 | Node.js | 26 LTS, for agent CLIs and editor servers; none is installed | `NODE_VERSION` + sha256 |

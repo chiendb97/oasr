@@ -69,13 +69,14 @@ def modules_for(ops: Iterable[str]) -> List[Tuple[str, Any]]:
         specs.append(("gemm_log_softmax", jg.gen_gemm_log_softmax_module()))
         specs.append(("softmax", gen_softmax_module()))
     if ops & set(SCALED_MM_TUNED_OPS):
-        # One module per format (on this device's lane) holds every variant, fp- and
-        # 8-bit-output launchers alike.
-        from oasr.jit.scaled_mm import FORMAT_OPS, gen_scaled_mm_module, module_name
+        # One module per format and lane holds every variant, fp- and 8-bit-output
+        # launchers alike -- on this device's lane, and on its companion's where
+        # it keeps one (sm120 fp8: the build measures both lanes' tiles).
+        from oasr.jit.scaled_mm import FORMAT_OPS, gen_scaled_mm_modules
 
         for fmt, fmt_ops in FORMAT_OPS.items():
             if ops & set(fmt_ops):
-                specs.append((module_name(fmt), gen_scaled_mm_module(fmt)))
+                specs += [(spec.name, spec) for spec in gen_scaled_mm_modules(fmt)]
     return specs
 
 
@@ -119,7 +120,9 @@ def _mma_sync_arms() -> List[Tuple[str, Any]]:
 
     ``oasr.aot`` names the lane a device runs; this is the one beside it that
     ``OASR_SCALED_MM_BACKEND=mma_sync`` selects and the native lanes' tests
-    compare against.
+    compare against.  (On sm_120 the fp8 one is a module ``oasr.aot`` already
+    names -- the native lane serves with it -- and the caller's de-duplication
+    drops it here.)
     """
     from oasr.jit.core import _get_target_sm
     from oasr.jit.scaled_mm import (

@@ -75,7 +75,7 @@ def _cover(root, op="scaled_mm", n=N, k=K, cid=jsm.HEURISTIC_ID):
     tf.configs[cid] = (
         {"kind": cid}
         if cid == jsm.HEURISTIC_ID
-        else jsm.config_to_params(jsm.get_production_configs(sm, fmt)[cid])
+        else jsm.config_to_params(jsm.selectable_configs(sm, fmt)[cid])
     )
     db.save_file(tf, root / f"sm{sm}" / f"{family}.json")
     db.reload()

@@ -48,7 +48,6 @@ from typing import Optional
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as cutlass_utils
 from cutlass.cute.nvgpu import warp
 
 from oasr.kernels.cute.ampere_helpers import gemm_with_smem_prefetch
@@ -354,7 +353,7 @@ class RecurrentStepCute:
         gA = cute.local_tile(mA, (self._m_block, self._k_block), (m_block, None))
         gB = cute.local_tile(mB, (self._n_block, self._k_block), (n_block, None))
 
-        smem = cutlass_utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(SharedStorage)
         sA = storage.sA.get_tensor(sA_layout)
         sB = storage.sB.get_tensor(sB_layout)

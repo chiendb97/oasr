@@ -128,8 +128,9 @@ tokenizers = []
 attention = [
     # Optional fused-attention compiler; auto mode falls back when absent. The
     # range matches verified APIs and avoids unreviewed major-version changes.
-    # Use --no-deps when an environment must retain an older protobuf.
-    "nvidia-cutlass-dsl>=4.5.2,<5",
+    # The floor is the release of the CUTLASS headers (3rdparty/cutlass): the
+    # kernels use the 4.8+ names (cutlass.memory, cutlass.tensor_utils).
+    "nvidia-cutlass-dsl>=4.9.0,<5",
 ]
 dev = [
     "pytest>=7.0.0",

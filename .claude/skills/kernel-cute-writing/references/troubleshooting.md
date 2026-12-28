@@ -26,9 +26,11 @@ limitations under the License.
 | `CUTE_DSL_LOG_LEVEL=10` | Verbosity (0=off, 10=debug, 50=critical) | Detail control |
 | `CUTE_DSL_DUMP_DIR=path` | Directory for dumped files | IR/PTX output |
 | `CUTE_DSL_PRINT_IR=1` | Display MLIR IR | Code inspection |
-| `CUTE_DSL_KEEP_IR=1` | Preserve IR files | Post-mortem analysis |
-| `CUTE_DSL_KEEP_PTX=1` | Save PTX assembly | Performance tuning |
-| `CUTE_DSL_KEEP_CUBIN=1` | Save binary cubin | SASS analysis |
+| `CUTE_DSL_KEEP=ir` (`ir-debug`) | Preserve IR files | Post-mortem analysis |
+| `CUTE_DSL_KEEP=ptx` | Save PTX assembly | Performance tuning |
+| `CUTE_DSL_KEEP=cubin` (`sass`) | Save the cubin (and its disassembly) | SASS analysis |
+| `CUTE_DSL_COMPILER_OPT="warnings{ptx},remarks{ptx}"` | Report register spills and local-memory use with source lines | Finding a kernel that spills |
+| `CUTE_DSL_WARNINGS_AS_ERRORS=1` | Fail the compile on a spill, a deprecated name or a moving operator | CI, upgrades |
 | `CUTE_DSL_LINEINFO=1` | Python-to-PTX/SASS correlation | Profiler mapping |
 
 ## Runtime Debugging
@@ -89,7 +91,7 @@ compute-sanitizer python script.py
 | `RuntimeError: An MLIR function requires a Context` | Called `@cute.kernel` directly from Python | Always call through `@cute.jit` host function |
 | `OSError: could not get source code` | Kernel code in `exec()` context | Write kernel to file and import as module |
 | `DSLRuntimeError: Missing required argument` | Not all `@cute.jit` params passed | Pass ALL declared parameters including type args |
-| `DSLAstPreprocessorError` on `return` | Early return in `@cute.kernel` | Use `if cutlass.dynamic_expr(cond):` instead |
+| `DSLAstPreprocessorError` on `return` | Early return in `@cute.kernel` | Guard the body with `if cond:` instead |
 | Type mismatch on store | Scalar multiply promoted FP16→FP32 | Use `a + a` instead of `a * 2`, or `.to(dtype)` |
 | `AttributeError: cute.math.sigmoid` | No sigmoid in `cute.math` | Implement: `1.0 / (1.0 + cute.math.exp(-x))` |
 | Scalar loads instead of vector loads | Missing `assumed_align` | Add `from_dlpack(t, assumed_align=16)` |

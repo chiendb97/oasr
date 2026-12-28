@@ -98,10 +98,31 @@ Backend names differ by kernel family. Using the wrong backend name causes an er
 | **recurrent** | lstm, rnn_tanh, rnn_relu, lstm_slot_step, lstm_step_cute | `oasr`, `native`, `cutlass*`, `cudnn` | TFLOPS |
 | **mlp** | gated_mlp | `cute`, `oasr`, `torch` | TFLOPS + TB/s |
 | **feature** | fbank_preprocess, mel_log, dct_lifter, fbank_pipeline, mfcc_pipeline | `cuda`, `torch`, `torchaudio` | TB/s |
+| **scaled_mm** | scaled_mm, quant_scaled_mm, ffn_chain, scaled_mm_fp8, quant_scaled_mm_fp8 | `cutlass`, `mma_sync`, `torch`, `fp16` | time |
 
 - **`cutlass`** -- CUTLASS-based OASR kernels, JIT-compiled via TVM-FFI (GEMM, Conv2D)
 - **`cuda`** -- Handwritten CUDA OASR kernels, JIT-compiled via TVM-FFI (Norm, Conv1D, Activation)
 - **`torch`** -- PyTorch reference baseline
+- **`mma_sync`** (scaled_mm only) -- the CUTLASS 2.x lane, offered where the device's default
+  lane is a native CUTLASS 3.x one (H100, B200, and fp8 on an RTX 50): the A/B arm for what the
+  native kernel buys, interleaved in the same run.
+
+### Comparing two kernel generations (lanes)
+
+A family can serve one call from more than one kernel generation (`oasr.jit.scaled_mm`: a *lane*
+is a generation with its own tiles and JIT module). Three measurements answer three questions:
+
+| Question | Tool |
+|----------|------|
+| Which variant is fastest at one shape? | `oasr.tune.build_scaled_mm.measure_case(op, M, N, K, sm=...)`: every selectable variant, graph-captured, weights rotated out of L2, interleaved rounds, a bitwise gate. This is what the tuning build runs, and the only protocol that resolves arms a few percent apart at microsecond scale. |
+| What does the shipped selection do? | `python benchmarks/run.py --family scaled_mm --subroutine scaled_mm_fp8 --backends cutlass mma_sync --M 8192 --N 2048 --K 256 --refcheck` |
+| What does a model gain? | Capture the model's forward in a CUDA graph under each selection and alternate replays in one process. Timing the *eager* forward measures the host: a Conformer forward is ~12 ms eager at every batch size. `benchmarks/run.py --family engine` in two processes resolves a 3 % change only for slow models; its run-to-run spread on a 20 000x-RTFx model is 5-8 %. |
+
+Sweep **M** from 1 to 16384 and several **K**: a lane that wins by 15 % at K = 256 can be at
+parity by K = 5120, and one that wins on a full GPU can lose 1.3x on a decode step. And before
+timing lanes that are supposed to compute the same bits, compare the bits over tens of millions
+of outputs at K values of *every remainder* modulo the instruction's K step -- layer widths are
+all multiples of 128 and hide a remainder-placement difference.
 
 ## Running Benchmarks
 

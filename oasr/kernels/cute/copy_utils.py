@@ -30,7 +30,7 @@ def async_copy_elements(dtype) -> int:
 def make_cp_async_atom(dtype) -> cute.CopyAtom:
     """128-bit gmem->smem cp.async with the standard GLOBAL cache mode."""
     return cute.make_copy_atom(
-        cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+        cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL),
         dtype,
         num_bits_per_copy=UNIVERSAL_COPY_BITS,
     )

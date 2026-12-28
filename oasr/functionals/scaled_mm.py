@@ -15,7 +15,10 @@ static input scale.  :func:`reference_scaled_mm` and
 ``lane`` picks the kernel generation (``oasr.jit.scaled_mm``): ``None`` is the
 device's default -- the native CUTLASS 3.x lane on Hopper and Blackwell
 data-center parts, the CUTLASS 2.x ``mma.sync`` lane elsewhere -- and a lane id
-names one (the quantized layers' lanes pass theirs).
+names one (the quantized layers' lanes pass theirs).  The module a call loads is
+its *config's* lane's, not the argument's: for fp8 on Blackwell GeForce the
+default lane serves beside the ``mma.sync`` lane, which computes the same bits,
+and the selection hands each shape to the faster of the two.
 """
 
 import functools

@@ -370,7 +370,8 @@ the CNN cache stay in the served dtype.
 | GPU | int8 GEMM | fp8 GEMM | int8 convolution |
 |---|---|---|---|
 | sm80, sm86 | `mma.sync` kernel | refused: no fp8 tensor cores (use `int8_w8a8`) | `mma.sync` kernel |
-| sm89, sm120 | `mma.sync` kernel | `mma.sync` kernel | `mma.sync` kernel |
+| sm89 (L4, RTX 40) | `mma.sync` kernel | `mma.sync` kernel | `mma.sync` kernel |
+| sm120 (RTX 50) | `mma.sync` kernel | native Blackwell kernel on a large launch, `mma.sync` kernel below it | `mma.sync` kernel |
 | sm90 (H100, H200) | native Hopper kernel | native Hopper kernel | `mma.sync` kernel (non-native) |
 | sm100 (B200, GB200) | native Blackwell kernel | native Blackwell kernel | `mma.sync` kernel (non-native) |
 | sm103 (B300) | `mma.sync` kernel (non-native) | native Blackwell kernel | `mma.sync` kernel (non-native) |
@@ -391,6 +392,13 @@ tile's main loop:
   last; 1-SM tiles, and 2-SM (CTA-pair) tiles for large M.  int8 needs the
   `sm_100a` build target, which exists for compute capability 10.0 only, so B300
   serves int8 with the `mma.sync` kernel.
+* **Blackwell GeForce (fp8)** -- the architecture has neither wgmma nor tcgen05:
+  the consumer warps copy each operand tile from the TMA ring to registers and
+  issue `mma.sync`, the instruction of the 2.x kernel, under ping-pong
+  warpgroups.  So here the native kernel does not replace the `mma.sync` one, it
+  serves beside it, each call going to whichever is faster at its shape (below).
+  fp8 only: CUTLASS builds this kernel for the fp8 instruction alone, and int8
+  stays on `mma.sync`.
 
 The native kernels compute what the `mma.sync` kernels compute -- the same
 epilogue, the same launch contract -- and keep each format's guarantee: int8
@@ -418,6 +426,52 @@ yet measured, keeps its tiles).  `OASR_SCALED_MM_GEMV=0` keeps the heuristic off
 them on either lane.  fp8 has no GEMV: its fp32 accumulator's bits depend on the
 summation order.
 
+On an RTX 50 the fp8 GEMM is served from two kernels at once.  Both issue the
+same instruction (`mma.sync` 16x8x32, e4m3 into an fp32 accumulator) in the
+same K order behind the same epilogue, so they compute the same bits, and the
+choice between them is speed alone:
+
+* a **TMA tile** (64 x 128 or 128 x 128, ping-pong) once the launch gives every
+  SM several tiles to chain -- from 4.5 of the 64 x 128 tile per SM, 6.3 M
+  outputs on an RTX 5090 -- and K is at most 4096.  A tile's epilogue then runs
+  under the other warpgroup's main loop: 0.91x the best `mma.sync` tile's time
+  on the 57 measured shapes this serves (five architectures, M up to 16384) and
+  never slower, 0.85x the `mma.sync` heuristic's pick.  The gain is the epilogue,
+  so it shrinks as K grows: 14-18 % at K = 256-384, 9 % at 1024, 6 % at 1280,
+  3-5 % at 3584-4096, parity at 5120;
+* the **`mma.sync` tile** everywhere else.  The warp-specialized launch costs
+  about 1.2 us more than a plain one: the best of seventeen TMA candidates,
+  16-row tiles among them, took 1.3x the `mma.sync` tile's time at a decode
+  step and 1.07x at M = 1024, so the lane builds no small tile.
+
+For a whole model that is a matter of batch size.  The captured offline forward
+of an fp8 model, on 10 s utterances, against the `mma.sync` kernels alone: no
+change at batch 8 on any of six models; at batch 64, 4 % less time for the
+U2++ Conformer, 3 % for the Zipformer, 9 % for Whisper-tiny's encoder and 12 %
+for Nemotron (whose GEMMs are 1024 and 4096 wide), with the same output bits.
+A streaming step stays on the `mma.sync` tiles until the pool is wide: 64
+streams of 16-frame chunks are 1024 rows.
+
+The two kernels put a K remainder at opposite ends of the sum (the 2.x kernel
+takes it first, the TMA kernel last), so they agree bit for bit only when K is
+a whole number of 32-element MMA steps: about one output in 50 000 differed in
+its last bit at K = 1040.  A K that is not a multiple of 32 therefore stays on
+the `mma.sync` kernel at every M, and a tuning entry cannot move it
+(`oasr.jit.scaled_mm.serves_shape`).  The shape rule also leaves it a
+quantizing launch whose N the 8-bit TMA store cannot address (`N % 16 == 8`):
+the `mma.sync` launcher fuses that quantize in one launch, where a TMA tile
+would need two.
+
+The same remainder divides the `mma.sync` tiles among themselves, on every
+GPU.  A tile takes `K % 64` or `K % 128` elements first, by its K depth, and
+the two differ when `K % 128` is 80 or 112: about one output in a million then
+rounds apart between a 64-deep and a 128-deep tile.  Such a K is served by the
+three 128-deep tiles at every M, which keeps a decode step at full speed and
+costs a batch that fills the GPU 1.3-1.4x on that layer.  No shipped
+architecture has one: the Zipformers' 48- and 144-wide layers and Paraformer's
+560-wide one leave the same remainder at both depths, and every other layer is
+a multiple of 32 wide.
+
 A device runs its architecture family's kernels (sm_121 the sm_120 ones, sm_87
 the sm_86 ones).  A GEMM needs `in_features % 16 == 0` and
 `out_features % 8 == 0`; one that does not is left full precision when layers
@@ -429,7 +483,7 @@ architecture has one.
 
 | Value | Runs |
 |---|---|
-| `auto` (default), `cutlass` | the CUTLASS kernels: the native kernel where one runs, else `mma.sync` |
+| `auto` (default), `cutlass` | the CUTLASS kernels: the native kernel where one runs (on an RTX 50, for fp8, beside the `mma.sync` one), else `mma.sync` |
 | `mma_sync` | the CUTLASS 2.x `mma.sync` kernels only -- on Hopper and Blackwell, the A/B arm for what the native kernels buy |
 | `torch` | `torch._int_mm` / `torch._scaled_mm`, an A/B baseline never chosen automatically |
 
@@ -526,7 +580,11 @@ same fused producers and the same recipes (`fp8_w8a8_rtn`, `smoothquant_fp8_w8a8
 * **Batch invariance without an exact accumulator.**  fp32 sums depend on their
   order, so the fp8 kernels are built to sum every output in K order whatever
   the tile: every tile computes the same bits, and a row is bitwise the same
-  alone or in any batch.
+  alone or in any batch.  The order alone does not settle a K that is not a
+  whole number of 32-element MMA steps (an `in_features` that is a multiple of
+  16 and not of 32): its remainder falls where the tile's K depth puts it, so
+  such a layer is served by one K depth at every batch size
+  ([GPU support](#gpu-support)).
 * **Its own kernels.**  An int8-only deployment never compiles them.
 * **Speed** depends on the part ([Choosing a format](#choosing-a-format)).
 * **No convolutions** ([Convolutions](#convolutions-and-module_types)).

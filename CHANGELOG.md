@@ -31,7 +31,9 @@ The first release. It ships as source on GitHub, as `oasr-server` on PyPI
   use and cached. CUDA-graph capture of the offline forward, the streaming
   encoder and autoregressive decoder steps.
 - **Quantization.** W8A8 int8 and fp8, online or calibrated with SmoothQuant
-  (`oasr quantize`), and an fp8 KV cache for autoregressive decoders.
+  (`oasr quantize`), and an fp8 KV cache for autoregressive decoders. On an
+  RTX 50 a large fp8 GEMM runs a TMA, warp-specialized kernel beside the
+  `mma.sync` one, with the same bits: whichever is faster at the shape serves.
 - **Serving.** `oasr-server`, a Rust front-end with an OpenAI-compatible HTTP
   API (`/v1/audio/transcriptions`, `/v1/audio/translations`), a realtime
   WebSocket (`/v1/realtime`) that speaks OpenAI's realtime transcription
@@ -74,7 +76,10 @@ The first release. It ships as source on GitHub, as `oasr-server` on PyPI
   every start; an ahead-of-time provider can carry them
   (`python -m oasr.aot` packages the recurrent table and every kernel the
   machine's cache has recorded). An object is reused only while its sources,
-  parameters, target and compiler are unchanged. `OASR_CUTE_PERSIST=0` is the
+  parameters, target, compile settings and compiler are unchanged -- on the
+  machine that compiled it, also while the DSL's own `CUTE_DSL_*` variables
+  are -- and its launcher is built for any CPU of the architecture, so a
+  provider built on one machine runs on another. `OASR_CUTE_PERSIST=0` is the
   old behaviour.
 - **A backend that cannot be had gives way to the next.** Under
   `OASR_DISABLE_JIT=1` a kernel family whose tuned module is not precompiled
@@ -144,6 +149,9 @@ The first release. It ships as source on GitHub, as `oasr-server` on PyPI
   with a driver that supports CUDA 13 (R580 or newer).
 - A CUDA 13 toolkit (`nvcc`) and a C++ compiler at run time, because the
   kernels compile on first use. The container image includes both.
+- The kernels are built on CUTLASS 4.9.0, whose headers ship with the package.
+  The optional CuTe-DSL attention lane (`oasr-server[attention]`) needs the
+  same release of `nvidia-cutlass-dsl`, 4.9.0 or newer.
 
 ### Known limitations
 

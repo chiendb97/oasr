@@ -39,7 +39,7 @@ Python functional API (oasr/<family>.py)  — @oasr_api decorated
 | `include/oasr/attention/` | The CuTe fused multi-head attention (`fmha_*.h`, `cutlass_fmha_configs.h`) |
 | `include/oasr/mlp/` | The CuTe fused gated MLP (`gated_mlp_*.h`, `cutlass_gated_mlp_configs.h`) |
 | `include/oasr/gemm/` | `gemm_cutlass_template.h` and `cutlass_gemm_configs.h` (the GEMM and grouped-GEMM kernels, instantiated once per config from `csrc/templates/`), `bmm.cuh`, and the dispatching entry points `gemm.cuh`, `group_gemm.cuh` and `gemm_log_softmax.cuh`: each names a tile per architecture, and instantiates one architecture when pinned or all of them when portable (see [Pinned and portable](#pinned-and-portable-modules)) |
-| `include/oasr/quant/`, `include/oasr/scaled_mm/` | Per-token and static 8-bit activation quantization, int8 and fp8 e4m3 (`quantize.cuh`'s `QuantTraits`; pinned numerics, bit-exact with the torch twins) and the 8-bit scaled GEMM: CUTLASS 2.x int8 `mma.sync` (int32 accumulator) or Ada e4m3 `mma.sync` (fp32, fast accumulation, one summation order for every tile) with an Sm80 EVT epilogue that dequantizes (per-token × per-channel), adds the bias and applies the activation — in the three-header layout, one JIT module per format. On sm90 / sm100 the native lanes (`*_sm90.h`): CUTLASS 3.x collective builders over TMA and wgmma (ping-pong or cooperative warpgroups) or tcgen05 (1-SM / 2-SM, a double-buffered tensor-memory accumulator), with the same epilogue as an Sm90 EVT tree whose activation is a runtime argument (one kernel per tile and output dtype, not five) and whose activation-scale leaf is a dynamic per-token / per-tensor broadcast; one JIT module per format and lane, int8 on sm100 built for `sm_100a` (`sm_100f` has no tcgen05 `kind::i8`). The element functors both generations share are `scaled_mm_functors.h`; the launcher checks, `csrc/scaled_mm_launcher.h`. The int8 `mma.sync` lane, and on sm90 the native int8 lane, also builds small-M *GEMV* variants (`scaled_gemv.cuh`: a CTA per few output channels, K split across its warps, `dp4a` into an exact int32 and the tiled epilogue's own functors, so the same bits) for decode-step M. See [quantization.md](quantization.md#gpu-support) |
+| `include/oasr/quant/`, `include/oasr/scaled_mm/` | Per-token and static 8-bit activation quantization, int8 and fp8 e4m3 (`quantize.cuh`'s `QuantTraits`; pinned numerics, bit-exact with the torch twins) and the 8-bit scaled GEMM: CUTLASS 2.x int8 `mma.sync` (int32 accumulator) or Ada e4m3 `mma.sync` (fp32, fast accumulation, one summation order for every tile) with an Sm80 EVT epilogue that dequantizes (per-token × per-channel), adds the bias and applies the activation — in the three-header layout, one JIT module per format. On sm90 / sm100 the native lanes (`*_sm90.h`): CUTLASS 3.x collective builders over TMA and wgmma (ping-pong or cooperative warpgroups) or tcgen05 (1-SM / 2-SM, a double-buffered tensor-memory accumulator), with the same epilogue as an Sm90 EVT tree whose activation is a runtime argument (one kernel per tile and output dtype, not five) and whose activation-scale leaf is a dynamic per-token / per-tensor broadcast; one JIT module per format and lane, int8 on sm100 built for `sm_100a` (`sm_100f` has no tcgen05 `kind::i8`). On sm120 the same template builds an fp8 lane (TMA and ping-pong warpgroups around `mma.sync`, CUTLASS's sm120 builder being fp8 only), which serves *beside* the e4m3 `mma.sync` lane rather than instead of it: one instruction in one K order, so the same bits, and each call takes the faster of the two at its shape. The element functors both generations share are `scaled_mm_functors.h`; the launcher checks, `csrc/scaled_mm_launcher.h`. The int8 `mma.sync` lane, and on sm90 the native int8 lane, also builds small-M *GEMV* variants (`scaled_gemv.cuh`: a CTA per few output channels, K split across its warps, `dp4a` into an exact int32 and the tiled epilogue's own functors, so the same bits) for decode-step M. See [quantization.md](quantization.md#gpu-support) |
 | `include/oasr/scaled_conv/` | The int8 implicit-GEMM forward convolution of a quantized `Conv2d` / `Conv1d` (NHWC int8 input, KRSC int8 filter, exact int32 accumulator): CUTLASS 2.x has no EVT convolution, so it is `DefaultConv2dFpropWithBroadcast` with `ScaledConvOutputOp` -- the per-channel `input_scale * weight_scale` as the broadcast vector, the bias as a zero-stride source, the activation fused. JIT module `scaled_conv` (`oasr/jit/scaled_conv.py`), functional `oasr.scaled_conv2d` / `scaled_conv1d`. See [quantization.md](quantization.md#convolutions-and-module_types) |
 | `include/oasr/{softmax,topk,fft,features}.cuh`, `sort/` | The remaining families |
 | `include/oasr/ctc_decoder.cuh`, `include/oasr/wfst/` | GPU decoder kernels |
@@ -526,7 +526,7 @@ for.
 
 ### CUTLASS
 
-CUTLASS is the **`3rdparty/cutlass` git submodule, pinned to v4.6.1**.
+CUTLASS is the **`3rdparty/cutlass` git submodule, pinned to v4.9.0**.
 `git submodule update --init` is what provides it — CMake fetches only pybind11.
 Nothing links it: every CUTLASS kernel is JIT-compiled, so `oasr/jit/env.py`
 hands the include directories to `nvcc` at runtime.
@@ -548,10 +548,79 @@ experiment on vendored headers its own `OASR_JIT_DIR`.
 
 The CuTeDSL half of CUTLASS is the separate `nvidia-cutlass-dsl` wheel
 (`pip install -e .[attention]`, floor in `oasr/jit/attention.py::MIN_CUTEDSL_VERSION`),
-kept at the same 4.6.1 release. It is **optional**: `OASR_ATTN_BACKEND=auto`
-degrades `oasr.fmha` to SDPA when it is absent.
+kept at the same 4.9.0 release: the floor is the pin, because the kernels spell
+the 4.8+ names (`cutlass.memory`, `cutlass.tensor_utils`). It is **optional**:
+`OASR_ATTN_BACKEND=auto` degrades `oasr.fmha` to SDPA when it is absent. The
+plain wheel is what is installed and measured, which is its `cu12` code
+generator; the `cu13` extra adds a second one that the DSL prefers on a CUDA 13
+driver, and it is a different compiler, to be measured before it is pinned.
 
-Evaluation of the 4.4.2 → 4.6.1 move: `.artifacts/cutlass_upgrade.md`.
+What the release changes for a kernel depends on what compiles it:
+
+| Compiled by | What 4.9.0 changes |
+|---|---|
+| `nvcc` older than 13.3 (the images' 13.0, a 13.2 toolkit) | On sm_75, sm_80, sm_90 and sm_120, nothing in the instructions: every module of a build disassembles to the code 4.6.1 gave. On sm_100 the tcgen05 kernels (GEMM, BMM, Conv2D, the recurrent GEMM, both 8-bit lanes) are other code around the same tensor-core instructions, because the tile scheduler's cluster-launch-control query now declares its outputs read-write. The rest is host code -- a TMA descriptor's 128 KiB out-of-bounds fetch window is closed for every tensor that is not dense for 128 KiB from its base, a small or a strided operand, on any driver (4.6.1 closed it only on drivers up to CUDA 13.1), and a tensor stride of 256 MiB or more no longer overflows the 32-bit scale its TMA coordinates are computed with -- and what refuses to compile |
+| `nvcc` 13.3 and newer | The same, plus `#pragma nv_mma_throughput` on every CUTLASS entry point (`cutlass::Kernel`, `device_kernel`, which the C++ CuTe families launch through). It changes no instruction of the kernels built here on sm_90, sm_100 or sm_120. `lstmGreedyKernel` is the one tensor-core kernel with an entry point of its own, so it does not inherit the pragma; given it by hand under 13.4, its code changes and its speed does not |
+| The CuTe DSL | A newer code generator and two new passes, so every DSL kernel is other code: measure, do not assume |
+
+`tests/kernels/test_cute_dsl_strict.py` holds the DSL kernels to the release:
+each family, and the Hopper kernel cross-compiled from any GPU, compiles under
+`CUTE_DSL_WARNINGS_AS_ERRORS=1`, which fails on a deprecated name, a register
+spill or an operator whose semantics are moving.
+
+Upstream's epilogue thread map now `static_assert`s that its access width
+divides a warp. That is a subset of `oasr.jit.gemm._epilogue_covers_warp`: a
+16-column tile at eight elements per access passes the assert and is still
+wrong, so the rule stays in the config space.
+
+Evaluations: `.artifacts/cutlass_upgrade.md` (4.4.2 → 4.6.1),
+`.artifacts/cutlass_upgrade_490/` (4.6.1 → 4.9.0).
+
+#### Upgrading CUTLASS
+
+The two halves move together, and the pin is in more places than the submodule:
+
+| What | Where |
+|---|---|
+| The headers | `3rdparty/cutlass` (the gitlink), `ci/modal_app.py::_cutlass_ref` (the fallback literal), `docker/Dockerfile.dev` (`CUTLASS_REF`) |
+| The DSL wheel | `pyproject.toml` (`attention`), `oasr/jit/attention.py::MIN_CUTEDSL_VERSION`, `ci/modal_app.py`, `docker/Dockerfile` (`CUTLASS_DSL_VERSION`), `docker/dev/requirements.in` then `docker/dev/lock.sh` |
+| The text | this section, `docs/development_image.md`, `CHANGELOG.md` |
+
+Then, in this order:
+
+1. **Read the changelog and the DSL's deprecation list**
+   (`3rdparty/cutlass/CHANGELOG.md`, `media/docs/pythonDSL/deprecation.rst`).
+   Upstream ships a migration skill beside them
+   (`skills/cute-dsl-deprecation-migration`).
+2. **Compile everything, for every architecture, before running anything.**
+   `oasr tune prebuild --all` with `OASR_CUDA_ARCH_LIST` set to each of `7.5`,
+   `8.0`, `8.6`, `8.9`, `9.0`, `10.0`, `12.0` needs no GPU of that kind, and
+   `python -m oasr.aot --no-pinned --arch "7.5 8.0 9.0a 10.0f 12.0a"` compiles
+   the branches a pinned build never instantiates (the `aot` workflow's
+   command). Do it with the oldest `nvcc` an image ships and the
+   newest one available: a header that a newer toolkit stops including is a
+   compile error on that toolkit only.
+3. **Disassemble before benchmarking, per architecture.** `cuobjdump -sass` on
+   the old and the new library of each module says whether the code changed at
+   all, and the cross-compiles of step 2 are enough to ask it of an architecture
+   that is not here. Identical code needs no A/B and no re-tuning; a benchmark
+   of it measures noise. One architecture does not answer for another: 4.9.0
+   left sm_75, sm_80, sm_90 and sm_120 as they were and changed every tcgen05
+   kernel of sm_100.
+4. **Run the strict test and the DSL families' tests**, then the whole suite
+   per family with the checkpoints exported (rule 8).
+5. **Benchmark what did change**, arms interleaved: the DSL lanes always, the
+   `nvcc` lanes where step 3 found a difference.
+6. **Tuning files go stale, on purpose.** Each carries the CUTLASS stamp and its
+   runners' library versions as soft validators (`oasr tune status`). Entries
+   whose kernels step 3 found identical are still right; entries that choose
+   between a DSL lane and another are the ones to re-measure
+   (`oasr tune build --family fmha`).
+7. **Rebuild ahead-of-time providers**, after warming the JIT cache with the
+   served models: a DSL kernel's key holds the DSL version, so right after an
+   upgrade none of the kernels the cache has recorded is under the new key, and
+   `python -m oasr.aot` would build a provider without the attention and MLP
+   kernels.
 
 ## The Python functional API
 
@@ -1701,14 +1770,31 @@ for bit. This is FlashInfer's mechanism (`JitSpecCuteDsl`); the store differs,
 being addressed by content like the rest of the cache rather than wiped when a
 `meta.json` stops matching.
 
-A kernel is four things, and each is in its key:
+A kernel is five things, and each is in its key:
 
 | | In the key as | Changes when |
 |---|---|---|
 | Its sources | a digest of every file under `oasr/kernels/cute` and of the module that compiles the family | a kernel, a shared helper or a compile site is edited |
 | Its parameters | the object's name: a label and a digest of the whole specialization, the same values the in-process cache is keyed on | another head count, dtype, tile, mask |
 | Its target | `--gpu-arch`, named to the compiler explicitly (`sm_120a`) | another architecture, or `CUTE_DSL_ARCH` |
+| How it is compiled | the options every compile is given (`--enable-tvm-ffi --divmod-semantics=legacy`) and how its launcher is exported (`host_cpu`); for the local cache also every `CUTE_DSL_*` variable of the process | `cute_dsl.compile_options` / `export_options` are edited; a DSL variable is set (`CUTE_DSL_COMPILER_OPT`, `CUTE_DSL_USE_EXTENSION_COMPILER`, `CUTE_DSL_KEEP`, ...) |
 | The compiler | every `nvidia-cutlass-dsl*` distribution and TVM-FFI | an upgrade; for the local cache also a rebuilt wheel of one version (`RECORD`) |
+
+Each compile setting is named because its default moves between DSL releases.
+`--divmod-semantics=legacy`: 4.9 began taking signed `%` to Python's semantics,
+and a compile that says nothing warns at every site it cannot prove unaffected;
+the kernels take `%` of non-negative indices only, so both semantics compute
+the same values and `legacy` keeps the instructions they were measured with.
+`host_cpu`: a kernel's object is a cubin and the host code that launches it,
+and the DSL compiles that host code for the CPU it runs on unless told
+otherwise -- AVX, on the machines these are built on -- so an object built on
+one machine, which is what a provider is, faults on a CPU without it. Every
+export names the baseline of its architecture; the cubin is the same either
+way. The DSL's own variables are keyed for the local cache only, as
+`OASR_EXTRA_CUDAFLAGS` is for an `nvcc` module: they change what the DSL
+compiles on top of the options it is given, and a variable such as
+`CUTE_DSL_KEEP` acts only when a kernel is compiled, which a cache hit would
+skip.
 
 An edit therefore leaves the old key directory for `oasr jit prune` rather
 than deleting objects another process may be about to load. Sources that

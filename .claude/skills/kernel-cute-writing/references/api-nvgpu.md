@@ -138,7 +138,7 @@ from cutlass.cute.nvgpu import cpasync
 ### Non-Bulk Copy
 
 ```python
-copy_op = cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.always_)
+copy_op = cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.ALWAYS)
 ```
 
 ### TMA Copy Operations (SM90+)

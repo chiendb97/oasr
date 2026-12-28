@@ -844,9 +844,9 @@ class TestEveryArchBudgetsItsOwnSmem:
     @staticmethod
     def _device_capacity(sm: int) -> int:
         """What the hardware actually offers, straight from CuTeDSL's table."""
-        import cutlass.utils as cutlass_utils
+        import cutlass
 
-        return cutlass_utils.get_smem_capacity_in_bytes(f"sm_{sm}")
+        return cutlass.memory.get_smem_capacity_in_bytes(f"sm_{sm}")
 
     @pytest.mark.parametrize("cap,sm", SUPPORTED)
     def test_the_class_for_an_sm_declares_that_sm(self, cap, sm):

@@ -24,7 +24,10 @@ transcript -- so the checks here are structural and numerical, per architecture:
   move the output;
 * **online int8** runs every forward path on the CPU reference, and on CUDA in
   fp16 / bf16 every quantized layer's kernel output agrees with its torch
-  reference on the activations the real forward hands it.
+  reference on the activations the real forward hands it;
+* **two fp8 lanes, one result** (sm120): with a TMA tile forced onto every GEMM
+  it may serve, every forward path returns the bits the ``mma.sync`` lane
+  returns alone.
 """
 
 from __future__ import annotations
@@ -669,3 +672,86 @@ class TestCalibratedRecipes:
             plain = PATHS[arch](model, device="cuda", dtype=torch.float16)
         for name in armed:
             assert torch.equal(armed[name], plain[name]), f"{arch}/{name}"
+
+
+# -----------------------------------------------------------------------------
+# sm120: the fp8 TMA lane beside its mma.sync companion
+# -----------------------------------------------------------------------------
+
+
+def _companion_fp8_lanes():
+    """``(native lane, mma.sync lane)`` where this device serves fp8 from both, else ``None``."""
+    if not torch.cuda.is_available():
+        return None
+    import oasr.jit.scaled_mm as jsm
+    from oasr.jit.core import sm_family
+
+    sm = sm_family(*torch.cuda.get_device_capability())
+    if not jsm.lane_available(sm, "fp8"):
+        return None
+    lanes = jsm.served_lanes(sm, "fp8")
+    return tuple(lanes) if len(lanes) == 2 else None
+
+
+@pytest.mark.skipif(
+    _companion_fp8_lanes() is None, reason="fp8 is served from one lane here (two on sm120)"
+)
+@pytest.mark.parametrize("recipe", ["fp8_w8a8", "smoothquant_fp8_w8a8_fused"])
+@pytest.mark.parametrize("arch", ARCHS)
+def test_a_tma_tile_changes_no_bit_on_any_path(arch, recipe, monkeypatch):
+    """Each TMA tile, forced onto every GEMM it may serve, against ``mma.sync`` alone.
+
+    The two lanes share calls because they compute the same bits; the shape rule
+    only ever sends a TMA tile a launch that fills the GPU, which no tiny model
+    is.  Forced, the tile serves what the rule never would -- one row, an N of a
+    fraction of a tile, a chain's quantizing producer -- on every forward path of
+    every architecture, and a bit that moved would be a row whose value depends
+    on its batch.  A K of part MMA steps stays on ``mma.sync`` either way
+    (``serves_shape``), and so does a quantizing launch its 8-bit store cannot
+    address.
+    """
+    import oasr.functionals.scaled_mm as fsm
+    import oasr.jit.scaled_mm as jsm
+
+    lane, mma = _companion_fp8_lanes()
+    if recipe == "fp8_w8a8":
+        model = _quantize_online(_model(arch), FP8_W8A8)
+    else:
+        model = _calibrated(arch, recipe)
+    model = model.to(device="cuda", dtype=torch.float16)
+    bind_quantization(model)
+    tiles = sorted(
+        jsm.get_production_configs(fmt="fp8", lane=lane).values(),
+        key=lambda c: c.block_m * c.block_n,
+    )
+    loaded = []
+    load = fsm._load_scaled_mm_module
+    monkeypatch.setattr(
+        fsm, "_load_scaled_mm_module", lambda fmt, ln: (loaded.append(ln), load(fmt, ln))[1]
+    )
+    monkeypatch.setattr(jsm, "_lookup", lambda *a, **k: None)  # the rule under test, no entry
+
+    def run(pick):
+        monkeypatch.setattr(jsm, "_select_sm120_fp8", pick)
+        jsm._select.cache_clear()
+        jsm._MEMO.clear()
+        loaded.clear()
+        with torch.no_grad():
+            return PATHS[arch](model, device="cuda", dtype=torch.float16), set(loaded)
+
+    try:
+        plain, lanes = run(lambda m, n, k, num_sms, built: None)
+        assert lanes == {mma}
+        for tile in tiles:
+            forced, lanes = run(
+                lambda m, n, k, num_sms, built, tile=tile: (
+                    tile if jsm.serves_shape(tile, k) else None
+                )
+            )
+            assert lane in lanes, f"{arch}: no GEMM a TMA tile may serve"
+            for name in plain:
+                where = f"{arch}/{name} on {tile.compile_name}"
+                assert torch.equal(forced[name], plain[name]), where
+    finally:
+        jsm._select.cache_clear()
+        jsm._MEMO.clear()

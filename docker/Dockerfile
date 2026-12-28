@@ -34,7 +34,7 @@ ARG OASR_VERSION=
 # The CuTeDSL compiler behind the fused attention kernels (the `attention`
 # extra), pinned to the version of the CUTLASS headers the wheel carries: the
 # two halves of CUTLASS are released together, and CI runs this pair.
-ARG CUTLASS_DSL_VERSION=4.6.1
+ARG CUTLASS_DSL_VERSION=4.9.0
 
 LABEL org.opencontainers.image.title="OASR" \
       org.opencontainers.image.description="oasr-server: CUDA speech recognition behind an OpenAI-compatible HTTP API, a realtime WebSocket and gRPC" \

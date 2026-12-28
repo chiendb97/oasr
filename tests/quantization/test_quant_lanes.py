@@ -169,7 +169,11 @@ class TestNativeLanes:
             # B300: no tcgen05 int8 (sm_100a only), so the mma.sync lane, reported as such.
             ((10, 3), "int8", CutlassSm80Int8Lane),
             ((10, 3), "fp8", lanes.CutlassSm100Fp8Lane),
+            # RTX 50: CUTLASS's sm120 builder is fp8 only; mma.sync is its int8 path.
             ((12, 0), "int8", CutlassSm80Int8Lane),
+            ((12, 0), "fp8", lanes.CutlassSm120Fp8Lane),
+            ((12, 1), "fp8", lanes.CutlassSm120Fp8Lane),
+            ((8, 9), "fp8", CutlassSm89Fp8Lane),
         ],
     )
     def test_auto_takes_the_native_lane_where_it_runs(self, monkeypatch, cap, fmt, lane_cls):
@@ -177,8 +181,32 @@ class TestNativeLanes:
         scheme = INT8_W8A8 if fmt == "int8" else FP8_W8A8
         lane, note = lanes.choose_lane(scheme, 768, 256, torch.float16, sm_family(*cap))
         assert type(lane) is lane_cls
-        native = lane_cls.kernel == "native" or sm_family(*cap) == 120
+        native = lane_cls.kernel == "native" or sm_family(*cap) in (89, 120)
         assert note == ("native" if native else f"non-native lane on sm{sm_family(*cap)}")
+
+    def test_a_native_lane_runs_on_its_own_family_only(self, monkeypatch):
+        """An sm120 lane on a Hopper process: refused by family, so mma.sync serves."""
+        monkeypatch.setattr(jsm, "_device_capability", lambda: (12, 0))
+        ok, why = lanes.CutlassSm120Fp8Lane.is_supported(90)
+        assert not ok and "sm120" in why
+        assert lanes.CutlassSm120Fp8Lane.is_supported(120) == (True, "")
+        # Its family, on a device of another: nothing native runs in this process.
+        monkeypatch.setattr(jsm, "_device_capability", lambda: (8, 9))
+        ok, why = lanes.CutlassSm120Fp8Lane.is_supported(120)
+        assert not ok and "no native fp8 kernel runs" in why
+        ok, why = lanes.CutlassSm100Int8Lane.is_supported(100)
+        assert not ok and "sm_100a only" in why
+
+    def test_the_sm120_lane_serves_fp8_alone(self, monkeypatch):
+        monkeypatch.setattr(jsm, "_device_capability", lambda: (12, 0))
+        cls = lanes.CutlassSm120Fp8Lane
+        assert cls.can_implement(FP8_W8A8, 768, 256, torch.bfloat16) == (True, "")
+        ok, why = cls.can_implement(INT8_W8A8, 768, 256, torch.float16)
+        assert not ok and "fp8" in why
+        ok, why = cls.can_implement(FP8_W8A8, 768, 250, torch.float16)
+        assert not ok and "K % 16" in why
+        # A K of part MMA steps is the lane's too: its companion's tiles serve it.
+        assert cls.can_implement(FP8_W8A8, 768, 144, torch.float16) == (True, "")
 
     def test_mma_sync_names_the_2x_lanes(self, monkeypatch):
         """The A/B arm for what a native lane buys: the mma.sync lane on Hopper."""
@@ -190,23 +218,39 @@ class TestNativeLanes:
         assert type(lane) is CutlassSm89Fp8Lane
         # No torch lane, and on sm75 nothing: naming a backend requires it.
         assert lanes.choose_lane(INT8_W8A8, 768, 256, torch.float16, 75)[0] is None
+        # RTX 50: the 2.x lane alone, where the default serves from it and the TMA lane.
+        monkeypatch.setattr(jsm, "_device_capability", lambda: (12, 0))
+        lane, note = lanes.choose_lane(FP8_W8A8, 768, 256, torch.float16, 120)
+        assert type(lane) is CutlassSm89Fp8Lane and note == "native"
 
     def test_cutlass_prefers_native(self, monkeypatch):
         monkeypatch.setattr(lanes, "_backend", lambda: "cutlass")
         monkeypatch.setattr(jsm, "_device_capability", lambda: (9, 0))
         lane, _ = lanes.choose_lane(INT8_W8A8, 768, 256, torch.float16, 90)
         assert type(lane) is lanes.CutlassSm90Int8Lane
+        monkeypatch.setattr(jsm, "_device_capability", lambda: (12, 0))
+        lane, _ = lanes.choose_lane(FP8_W8A8, 768, 256, torch.float16, 120)
+        assert type(lane) is lanes.CutlassSm120Fp8Lane
 
     def test_the_lane_ids_match_the_jit(self):
         """The lane classes spell their ids out (no import per call); pinned here."""
-        for cls in (
-            lanes.CutlassSm90Int8Lane,
-            lanes.CutlassSm90Fp8Lane,
-            lanes.CutlassSm100Int8Lane,
-            lanes.CutlassSm100Fp8Lane,
-        ):
+        native = [
+            cls for cls in lanes._LANES if cls.backend == "cutlass" and cls.kernel == "native"
+        ]
+        for cls in native:
             assert cls.lane == jsm.NATIVE_LANE_ID[(cls.sm, cls.fmt)]
+            assert cls.name == f"cutlass_sm{cls.sm}_{cls.fmt}"
+        # Every native lane the JIT builds has the class that binds a layer to it.
+        assert {(cls.sm, cls.fmt) for cls in native} == set(jsm.NATIVE_LANE_ID)
         assert lanes._MMA_LANE == jsm.LANE_ID
+
+    def test_a_native_lane_precedes_the_lane_it_serves_before(self):
+        """``_LANES`` is a priority list: a 2.x lane listed first would shadow the native one."""
+        order = {cls: i for i, cls in enumerate(lanes._LANES)}
+        for cls in lanes._LANES:
+            if cls.backend == "cutlass" and cls.kernel == "native":
+                mma = CutlassSm80Int8Lane if cls.fmt == "int8" else CutlassSm89Fp8Lane
+                assert order[cls] < order[mma], cls.name
 
 
 def test_mma_sync_is_a_backend_value(monkeypatch):

@@ -8,8 +8,8 @@ object file and gives it the lifecycle of every other module: a precompiled
 provider, the JIT cache, a compile.  What these tests hold:
 
 * **the key**: an object is reused exactly while its sources, its parameters,
-  its target and its compiler are what they were -- and a change to any one of
-  them is a different object, not a stale one;
+  its target, how it is compiled and its compiler are what they were -- and a
+  change to any one of them is a different object, not a stale one;
 * **the lifecycle**: a miss compiles and publishes, a hit compiles nothing, a
   process that may not compile is refused by name, and a provider serves one
   whose cache is empty;
@@ -50,8 +50,8 @@ class _Compiled:
     def __init__(self, log, options):
         self.log, self.options = log, options
 
-    def export_to_c(self, path, function_name=None):
-        self.log.append(("export", function_name))
+    def export_to_c(self, path, function_name=None, **options):
+        self.log.append(("export", function_name, options))
         Path(path).write_bytes(_ELF + function_name.encode())
 
 
@@ -81,6 +81,11 @@ def world(tmp_path, monkeypatch):
     monkeypatch.delenv("OASR_DISABLE_JIT", raising=False)
     monkeypatch.delenv("OASR_CUTE_PERSIST", raising=False)
     monkeypatch.delenv("OASR_AOT_DIR", raising=False)
+    # The DSL's own settings are part of the JIT cache's key: none of this
+    # shell's may reach a test that does not set one.
+    for name in [n for n in os.environ if n.startswith(("CUTE_DSL_", "CUTE_EXPERIMENTAL_DSL_"))]:
+        if name != "CUTE_DSL_ARCH":
+            monkeypatch.delenv(name)
     cute_dsl._sources_digest.cache_clear()
     core.forget_failed_builds()
     artifacts.forget_providers()
@@ -204,9 +209,64 @@ class TestTheKey:
             monkeypatch.setattr(cute_dsl, "_get_cuda_arch", lambda c=capability: c)
             assert cute_dsl.compile_target() == target
 
-    def test_every_compile_names_its_target_and_tvm_ffi(self, world):
-        assert cute_dsl.compile_options() == {"options": "--enable-tvm-ffi --gpu-arch=sm_120a"}
+    def test_every_compile_names_its_target_tvm_ffi_and_the_operator_semantics(self, world):
+        """Each is a setting whose default the DSL has moved: named, it cannot move a kernel."""
+        assert cute_dsl.compile_options() == {
+            "options": "--enable-tvm-ffi --divmod-semantics=legacy --gpu-arch=sm_120a"
+        }
         assert cute_dsl.compile_options(export=True)["no_jit_engine"] is True
+
+    def test_what_every_compile_is_given_is_in_both_keys(self, world, monkeypatch):
+        """The options live in this module, which no kernel's sources include."""
+        before = _keys(world.make())
+        monkeypatch.setattr(
+            cute_dsl, "_COMPILE_FLAGS", "--enable-tvm-ffi --divmod-semantics=python"
+        )
+        after = _keys(world.make())
+        assert after[0] != before[0] and after[1] != before[1]
+
+    def test_so_is_how_the_launcher_is_exported(self, world, monkeypatch):
+        monkeypatch.setattr(cute_dsl.platform, "machine", lambda: "x86_64")
+        before = _keys(world.make())
+        monkeypatch.setattr(cute_dsl, "_EXPORT_HOST_CPU", {})
+        after = _keys(world.make())
+        assert after[0] != before[0] and after[1] != before[1]
+
+    @pytest.mark.parametrize(
+        "name,value",
+        [
+            ("CUTE_DSL_COMPILER_OPT", "opt-level=2"),
+            ("CUTE_DSL_USE_EXTENSION_COMPILER", "0"),
+            ("CUTE_DSL_ENABLE_ASSERTIONS", "1"),
+            ("CUTE_DSL_KEEP", "ptx"),
+        ],
+    )
+    def test_the_dsls_own_environment_changes_only_this_machines_cache(
+        self, world, monkeypatch, name, value
+    ):
+        """The DSL applies its variables on top of the options a compile is
+        given, so a kernel built under one is another kernel -- in the cache
+        this machine writes.  A provider is matched on what OASR declares."""
+        before = _keys(world.make())
+        monkeypatch.setenv(name, value)
+        after = _keys(world.make())
+        assert after[0] == before[0] and after[1] != before[1]
+
+    def test_an_export_names_the_baseline_cpu_of_the_host_architecture(self, monkeypatch):
+        """A launcher compiled for the builder's CPU faults where that CPU's
+        extensions are missing, and a provider is loaded on other machines."""
+        monkeypatch.setattr(cute_dsl.platform, "machine", lambda: "x86_64")
+        assert cute_dsl.export_options() == {"host_cpu": "x86-64"}
+        # An architecture nothing was verified on keeps the DSL's default.
+        monkeypatch.setattr(cute_dsl.platform, "machine", lambda: "riscv64")
+        assert cute_dsl.export_options() == {}
+
+    def test_the_target_is_keyed_once_by_name(self, world, monkeypatch):
+        """``CUTE_DSL_ARCH`` naming the device's own target is the same kernel as not naming it."""
+        named = _keys(world.make())
+        monkeypatch.delenv("CUTE_DSL_ARCH")
+        monkeypatch.setattr(cute_dsl, "_get_cuda_arch", lambda: (12, 0))
+        assert _keys(world.make()) == named
 
 
 class TestTheLifecycle:
@@ -217,9 +277,12 @@ class TestTheLifecycle:
         # Compiled once, for export: the DSL's execution engine is never used.
         (compiled,) = [e for e in world.log if e[0] == "compile"]
         assert compiled[1] == {
-            "options": "--enable-tvm-ffi --gpu-arch=sm_120a",
+            "options": "--enable-tvm-ffi --divmod-semantics=legacy --gpu-arch=sm_120a",
             "no_jit_engine": True,
         }
+        # ... and exported for any CPU of this architecture, not the builder's.
+        (exported,) = [e for e in world.log if e[0] == "export"]
+        assert exported[2] == cute_dsl.export_options()
         assert spec._get_lib_path().is_file()
         left = sorted(p.name for p in spec._get_lib_path().parent.iterdir())
         assert not [n for n in left if n.endswith((".partial", ".failed"))], left

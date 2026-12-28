@@ -4,7 +4,7 @@
 // The TVM-FFI side of the scaled GEMM launchers, shared by both kernel
 // generations' rendered translation units (``scaled_mm_cutlass_template.cu.jinja``
 // for the CUTLASS 2.x ``mma.sync`` lane, ``scaled_mm_cutlass_template_sm90.cu.jinja``
-// for the native sm90 / sm100 lanes): one statement of the operand contract.
+// for the native sm90 / sm100 / sm120 lanes): one statement of the operand contract.
 
 #pragma once
 

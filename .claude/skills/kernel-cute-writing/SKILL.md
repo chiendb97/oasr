@@ -157,7 +157,7 @@ For unary/binary/in-place operations that map inputs to outputs 1:1.
    - P1: `from_dlpack(tensor, assumed_align=16)` for vector loads
    - P2: Derive `vec_size` from `element_type.width`
    - P3: `cute.zipped_divide(mA, tiler)` for coalesced access
-   - P4: `cutlass.dynamic_expr(thread_idx < total)` for bounds
+   - P4: a plain `if thread_idx < total:` for bounds (`cutlass.dynamic_expr` is deprecated)
 4. **Critical rules**: No early return, no `a * 2` (use `a + a`), no `cute.math.sigmoid`
 5. **Pre-compile with `cute.compile()`**: Always pre-compile the kernel once
    using `cute.compile()` so that `kernel_fn` calls the compiled object, not
@@ -237,7 +237,9 @@ skill, § "A kernel written in the CuTe DSL", has the pattern;
 
 ### Workflow 4: Debugging & Profiling
 
-1. **Set environment**: `CUTE_DSL_PRINT_IR=1`, `CUTE_DSL_KEEP_PTX=1`
+1. **Set environment**: `CUTE_DSL_PRINT_IR=1`, `CUTE_DSL_KEEP=ptx` (`ptx,cubin,ir,sass`; with
+   `CUTE_DSL_DUMP_DIR`). In OASR these variables are part of a kernel's JIT-cache key, so setting
+   one compiles the kernel again instead of loading the cached object
 2. **Use `cute.printf()`** for runtime values (not Python `print`)
 3. **Inspect generated code**: `compiled.__ptx__`, `compiled.__mlir__`
 4. **Profile**: Enable `CUTE_DSL_LINEINFO=1`, use Nsight Compute/Systems
@@ -302,9 +304,9 @@ def relu_kernel(gA: cute.Tensor, gC: cute.Tensor):
     idx = bidx * bdim + tidx
     m, n = gA.shape[1]
     total = m * n
-    if cutlass.dynamic_expr(idx < total):
+    if idx < total:
         a = gA[(None, (idx // n, idx % n))].load()
-        gC[(None, (idx // n, idx % n))] = cute.where(a > 0, a, 0)
+        gC[(None, (idx // n, idx % n))] = cute.where(a > 0, a, cute.zeros_like(a))
 
 @cute.jit
 def relu_host(mA: cute.Tensor, mC: cute.Tensor):
@@ -325,7 +327,9 @@ relu_host(from_dlpack(x, assumed_align=16), from_dlpack(out, assumed_align=16))
 | Error | Cause | Fix |
 |-------|-------|-----|
 | `MLIR function requires a Context` | Called @kernel from Python | Launch via @cute.jit host function |
-| `DSLAstPreprocessorError` on return | Early return in @kernel | Use `if cutlass.dynamic_expr(cond):` |
+| `DSLAstPreprocessorError` on return | Early return in @kernel | Guard the body with `if cond:` |
+| `x and y must have the same dtype` in `cute.where` | A Python literal beside a tensor value | `cute.zeros_like(a)` / `cute.full_like(a, v)` |
+| `DSLDeprecationWarning` | A name on the DSL's deprecation list | See "Version and deprecations" below |
 | Type mismatch on store | `a * 2` promotes FP16→FP32 | Use `a + a` or `.to(cutlass.Float16)` |
 | `could not get source code` | Kernel in `exec()` context | Write to file and import |
 | Scalar loads in Nsight | Missing alignment hint | Add `assumed_align=16` to `from_dlpack` |
@@ -337,6 +341,32 @@ See `references/troubleshooting.md` for the full error table and limitations.
 **Debugging rule:** Never delete kernel.py during debugging. Use `backup_file`
 to save a checkpoint, then `edit_file` to iterate. If stuck, `revert_file` to
 restore the backup. A partially-working kernel is always better than no kernel.
+
+## Version and deprecations
+
+OASR's kernels target **CuTe DSL 4.9** (`nvidia-cutlass-dsl>=4.9.0,<5`, the release of the
+`3rdparty/cutlass` headers; floor in `oasr/jit/attention.py::MIN_CUTEDSL_VERSION`). When you
+write or change a kernel:
+
+- **Spell the current names.** The allocators are `cutlass.memory.SmemAllocator` /
+  `get_smem_capacity_in_bytes`, the layout enum is `cutlass.tensor_utils.LayoutEnum`, the
+  cache-mode enum is `cute.nvgpu.LoadCacheMode`, a runtime condition is a plain `if`. The
+  full list of what is deprecated, each with its replacement, is the DSL's own:
+  `3rdparty/cutlass/media/docs/pythonDSL/deprecation.rst`. A deprecated name is removed no
+  earlier than four minor releases after it was deprecated, and its warning gets louder on
+  the way (silent, once, once per call site, every call).
+- **`%` on a signed value is moving to Python's semantics.** Every OASR compile passes
+  `--divmod-semantics=legacy` (`oasr.jit.cute_dsl.compile_options`), so today a negative
+  operand truncates as in C. Keep operands of `%` non-negative and the kernel computes the
+  same under either.
+- **Check with the DSL's strict mode.** `CUTE_DSL_WARNINGS_AS_ERRORS=1` fails a compile on a
+  deprecated name, a register spill or an operator whose semantics are moving.
+  `tests/kernels/test_cute_dsl_strict.py` compiles every OASR family that way, the Hopper
+  kernel included (cross-compiled, so it runs on any GPU): add a new kernel's variants there.
+- **Moving the DSL to a newer release** is a migration, not a pin bump: read the deprecation
+  list for the target version, and follow upstream's migration skill, which ships with the
+  headers at `3rdparty/cutlass/skills/cute-dsl-deprecation-migration/SKILL.md`.
+  `docs/kernels.md` § Upgrading CUTLASS has OASR's checklist.
 
 ## Finding More Information
 

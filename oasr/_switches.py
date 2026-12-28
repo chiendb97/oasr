@@ -287,7 +287,8 @@ SWITCHES: Tuple[Switch, ...] = (
         tested_by="tests/quantization/test_quant_lanes.py",
         purpose=(
             "Quantized-GEMM lane: `auto` (default: the CUTLASS lanes only, native 3.x first on "
-            "sm90/sm100 -- what they cannot serve is a declared gap or a refusal, never the torch "
+            "sm90/sm100 and, for fp8 on sm120, beside the 2.x kernel where it is faster -- what "
+            "they cannot serve is a declared gap or a refusal, never the torch "
             "lane) / `cutlass` (the int8 and fp8 CUTLASS kernels) / `mma_sync` (the CUTLASS 2.x "
             "kernels only: the A/B arm for the native lanes) / `torch` (`torch._int_mm` / "
             "`torch._scaled_mm` + a torch epilogue). Naming one **requires** it; an unknown value is "

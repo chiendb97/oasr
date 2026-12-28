@@ -51,6 +51,16 @@ struct CutlassScaledMmConfig {
 // every tile bit-identical at K = 2048 / 4096 / 18944; 0.1 % (staged) vs 0.3-1 %
 // (fast) of fp16 outputs one ulp off the correctly rounded exact value, mean
 // error identical (the fp8 operands dominate); fast up to 10 % faster at large M.
+//
+// The same order is not yet the same sum.  Each MMA adds 32 K elements, and a K
+// that is not a multiple of 32 leaves a remainder that the tile iterator takes
+// as the *first* K tile, ``K % BK`` elements long -- so the steps after it
+// start at an offset that depends on BK.  Tiles of BK = 64 and BK = 128 then
+// agree when ``K % 64 == K % 128`` and round apart when it is not (K % 128 of
+// 80 or 112: 13-68 of 67 M outputs in the last bit, measured 2026-12-28).  The
+// config space cannot assert that away -- K is a runtime argument -- so the
+// selection does: ``oasr.jit.scaled_mm.serves_shape`` gives such a K to the
+// BK = 128 tiles alone.
 template <int BM, int BN, int BK, int WM, int WN, int WK, int Stages>
 struct CutlassScaledMmFp8Config {
     using ElementAB = cutlass::float_e4m3_t;

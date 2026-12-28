@@ -219,11 +219,17 @@ def require_known_cuda_arch(what: str) -> None:
 #: exists.  It was listed here for a long time and never built.
 #:
 #: **sm_103 (Blackwell Ultra)** is served by the **100** family, not by a tag of
-#: its own.  CUTLASS 4.6.1 has no *dense* FP16/BF16 GEMM collective for
-#: ``arch::Sm103`` -- the SM100 dense builder's ``enable_if`` names ``Sm100``
-#: alone and the only ``sm103_*`` GEMM builder is block-scaled (NVFP4/MXFP8) --
-#: so OASR compiles the Sm100 collectives and reaches B300 through the CUDA
-#: *family* target ``sm_100f`` instead.  See :data:`_GENCODE_TARGET`.
+#: its own.  CUTLASS (through 4.9.0) has no *dense* FP16/BF16 GEMM collective
+#: for ``arch::Sm103`` -- the SM100 dense builder's ``enable_if`` names ``Sm100``
+#: (and, since 4.8, Rubin's ``Sm107``), never ``Sm103``, and the only
+#: ``sm103_*`` GEMM builder is block-scaled (NVFP4/MXFP8) -- so OASR compiles
+#: the Sm100 collectives and reaches B300 through the CUDA *family* target
+#: ``sm_100f`` instead.  See :data:`_GENCODE_TARGET`.
+#:
+#: **sm_107 (Rubin)** is absent on purpose.  CUTLASS 4.8 made the Sm100 dense
+#: builders accept ``arch::Sm107``, but its targets (``sm_107a`` / ``sm_107f``)
+#: need a CUDA 13.4 toolkit and an R615 driver, and nothing here has been built
+#: or run on one: it is refused by name until a family is measured for it.
 _SM_FAMILY = {
     75: 75,
     80: 80,

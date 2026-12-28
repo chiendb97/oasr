@@ -969,6 +969,49 @@ When adding a new kernel, look at these existing families as references:
 | **BMM** | `include/oasr/gemm/bmm.cuh` | `csrc/bmm.cu` | `csrc/bmm_jit_binding.cu` | `jit/gemm.py` | `functionals/gemm.py` |
 | **Group GEMM** (tuned tiles) | `include/oasr/gemm/gemm_cutlass_template.h` | `csrc/templates/group_gemm_cutlass_template.cu.jinja`, rendered once per config | -- | `jit/gemm.py` | `functionals/gemm.py` |
 | **Group GEMM** (dispatching entry, portable) | `include/oasr/gemm/group_gemm.cuh` | `csrc/group_gemm.cu` | `csrc/group_gemm_jit_binding.cu` | `jit/portable.py` | `oasr.jit.portable.load("group_gemm")` |
+| **Scaled GEMM** (8-bit, several lanes) | `include/oasr/scaled_mm/` (`*_cutlass_template.h` for the 2.x lanes, `*_sm90.h` for the native ones) | `csrc/templates/scaled_mm_cutlass_template{,_sm90}.cu.jinja`, rendered once per variant | -- | `jit/scaled_mm.py` | `functionals/scaled_mm.py`, bound per layer by `quantization/kernels/lanes.py` |
+
+## Adding a kernel generation (a lane) to an existing family
+
+A new CUTLASS generation for a GEMM that already exists -- the native wgmma / tcgen05 / TMA lanes
+of the 8-bit `scaled_mm` are the worked example -- is not a new family. The launcher signature,
+the Python API and the layer stay; what is added is a *lane*: a config space, a JIT module and
+tuning entries of its own (`oasr/jit/scaled_mm.py`).
+
+1. **Config header.** A schedule specialization in `include/oasr/scaled_mm/cutlass_scaled_mm_configs_sm90.h`,
+   with a `static_assert` for every constraint CUTLASS's builder has (tile, cluster, element
+   type). One variant that trips an assert fails its whole module.
+2. **The same constraints in Python** (`_native_buildable`): nothing that would not build is ever
+   rendered. Find the constraints by compiling candidates, not by reading: the sm120 mainloop
+   needs two pipeline stages in shared memory, which only a build of 128x256 reveals.
+3. **Lane id, schedules, tiles, module name**: `NATIVE_LANE_ID`, `_NATIVE_SCHEDULES`,
+   `_NATIVE_TILES`, `NATIVE_MODULE_NAME`. One JIT module per lane: CUTLASS's one-time statics are
+   GNU-unique across `.so` files, so two generations never share a library.
+4. **Selection from measurements.** Sweep more candidates than you intend to ship against every
+   variant of the lane being replaced, with `oasr.tune.build_scaled_mm.measure_case`, over the
+   layer shapes of several architectures and M from 1 to 16384. Ship the smallest set within a
+   few percent of the best, and write the rule per SM, not per output count.
+5. **Does it replace the old lane or serve beside it?** Beside it only if the two compute the
+   same bits (`_COMPANION_LANE`) -- then compare them bit for bit over tens of millions of outputs
+   at K of every remainder, and encode what you find (`serves_shape`). Otherwise a mix per shape
+   makes a row depend on its batch.
+6. **The layer's lane class** in `oasr/quantization/kernels/lanes.py`, ahead of the lane it
+   precedes in `_LANES`, and exported from the package.
+7. **Rebuild the shipped tuning file** of the architecture. Its entries were measured before the
+   lane existed and name the old lane's tiles for exactly the regions the new one wins. Keep the
+   census files (`.artifacts/`), or the next rebuild starts by regenerating them.
+8. **AOT and prebuild** follow from `gen_all_modules()` when the family's generator lists the
+   lanes a device serves from (`served_lanes`); check `python -m oasr.aot --list` and
+   `oasr jit status`.
+9. **Tests**: the config space and the rule as pure functions (fake the device with
+   `_device_capability`, so they run on any machine); on the device, every variant against the
+   reference, the lanes against each other bitwise, batch independence *across* the lane
+   boundary, graph replay, and the whole model with the new tile forced onto every GEMM it may
+   serve. Watch the bitwise test fail with the rule switched off.
+10. **Other architectures.** A shared header changed: cross-compile the other lanes'
+    modules (`OASR_CUDA_ARCH_LIST=9.0`, `10.0`) and diff their SASS before and after
+    (`cuobjdump -sass`); compile the new lane for its sibling capability (`12.1`) and count its
+    MMA instructions. And build once with the toolkit CI uses (nvcc 13.0).
 
 ## Summary of Files Created/Modified
 
