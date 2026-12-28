@@ -19,14 +19,14 @@ This script generates:
 
 Usage::
 
-    python scripts/prepare_lang.py --lang-dir data/lang_phone [--sil-token SIL] [--sil-prob 0.5]
+    python scripts/lang/prepare_lang.py --lang-dir data/lang_phone [--sil-token SIL] [--sil-prob 0.5]
 """
 
 import argparse
 import sys
 from pathlib import Path
 
-# Add scripts/ to the path so lang_utils can be imported.
+# Add scripts/lang/ to the path so lang_utils can be imported.
 sys.path.insert(0, str(Path(__file__).parent))
 
 import torch

@@ -59,7 +59,7 @@ def gen_wfst_cpu_reference_module() -> JitSpec:
     behavior the GPU decoder must reproduce) behind a self-contained TVM-FFI launcher that
     loads its own graph image from a path.  Kept in a *separate* module from
     :func:`gen_wfst_decoder_module` so the production WFST decoder ``.so`` carries no
-    reference-decoder code — this module is built only by ``tests/test_wfst_decoder.py`` to
+    reference-decoder code — this module is built only by ``tests/decoders/test_wfst.py`` to
     pin GPU-decoder parity.  All sources are host-only (no device kernels).
     """
     sources = [

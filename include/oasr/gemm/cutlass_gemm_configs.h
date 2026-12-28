@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Cutlass GEMM configuration templates
-// Cutlass 2.x SM75/SM80/SM86/SM89 dispatch.
-// Cutlass 3.x SM90+/SM100+/SM120+ dispatch.
+// CutlassGemmConfig:     Cutlass 2.x, SM75/SM80/SM86/SM89/SM120 -- and SM90/SM100
+//                        beside the 3.x configs, under the SM80 tag
+//                        (_MIXED_LANE_SMS in oasr/jit/gemm.py).
+// CutlassGemmConfigSm90: Cutlass 3.x, SM90/SM100.
 //
-// SM90/SM120 scheduling follows Quack's GemmConfig convention:
+// SM90 scheduling follows Quack's GemmConfig convention:
 //   kPingpong=true  → KernelTmaWarpSpecializedPingpong
 //   kPingpong=false → KernelTmaWarpSpecializedCooperative
 //
@@ -97,7 +99,7 @@ struct CutlassGemmConfig {
 };
 
 //==============================================================================
-// SM90 / SM120 schedule adapter — Quack-style pingpong / cooperative
+// SM90 schedule adapter — Quack-style pingpong / cooperative
 //==============================================================================
 
 /// Select cooperative or ping-pong mainloop and epilogue schedules.
@@ -167,11 +169,11 @@ struct GroupSMTypeAdapter<2> {
 
 template <int kSmVersion, int kSMs, bool kPingpong>
 struct GemmScheduleSelector {
-    // Default: SM90 and SM120 — pingpong or cooperative
+    // Default: SM90 — pingpong or cooperative
     using EpilogueSchedule = typename Sm90ScheduleAdapter<kPingpong>::EpilogueSchedule;
     using MainloopSchedule = typename Sm90ScheduleAdapter<kPingpong>::MainloopSchedule;
 
-    // SM90 / SM120 grouped GEMM: one cooperative ptr-array schedule, no 1-/2-SM
+    // SM90 grouped GEMM: one cooperative ptr-array schedule, no 1-/2-SM
     // split to make.  Ping-pong has no ptr-array form, so a pingpong config
     // still groups cooperatively.
     using GroupEpilogueSchedule = cutlass::epilogue::PtrArrayTmaWarpSpecializedCooperative;
@@ -189,15 +191,15 @@ struct GemmScheduleSelector<100, kSMs, kPingpong> {
 };
 
 //==============================================================================
-// CutlassGemmConfigSm90 — CUTLASS 3.x GEMM configuration for SM90+
+// CutlassGemmConfigSm90 — CUTLASS 3.x GEMM configuration for SM90 and SM100
 //
 // Template parameters (Quack-aligned):
 //   BM, BN, BK         — tile dimensions
 //   CM, CN             — cluster dimensions (CK is always 1)
 //   kSMs               — number of co-operative SMs (1 or 2, SM100 only)
 //   kStages            — pipeline stages
-//   kSmVersion         — SM version: 90, 100, or 120
-//   kPingpong          — True → Pingpong schedule (SM90/SM120 only)
+//   kSmVersion         — SM version: 90 or 100
+//   kPingpong          — True → Pingpong schedule (SM90 only)
 //==============================================================================
 
 template <int BM, int BN, int BK, int CM, int CN, int kSMs, int kStages, int kSmVersion,
@@ -221,8 +223,8 @@ struct CutlassGemmConfigSm90 {
     // selects `KernelTmaWarpSpecialized{1,2}SmSm100` through `SMTypeAdapter`.
     // It selects the *schedule*; it does not scale the *tile*.
     //
-    // SM90 and SM120 always pass kSMs=1, so this is an SM100-only correction and
-    // their generated kernels are byte-identical either way.
+    // SM90 always passes kSMs=1, so this is an SM100-only correction and its
+    // generated kernels are byte-identical either way.
     using TileShape = cute::Shape<cute::Int<BM>, cute::Int<BN>, cute::Int<BK>>;
     using ClusterShape = cute::Shape<cute::Int<CM>, cute::Int<CN>, cute::Int<1>>;
     using SmArch = typename CutlassArch<kSmVersion>::Type;

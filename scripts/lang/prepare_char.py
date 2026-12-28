@@ -20,7 +20,7 @@ This script generates:
 
 Usage::
 
-    python scripts/prepare_char.py --lang-dir data/lang_char
+    python scripts/lang/prepare_char.py --lang-dir data/lang_char
 """
 
 import argparse
@@ -29,7 +29,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List
 
-# Add scripts/ to the path so lang_utils can be imported.
+# Add scripts/lang/ to the path so lang_utils can be imported.
 sys.path.insert(0, str(Path(__file__).parent))
 
 import k2

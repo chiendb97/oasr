@@ -557,7 +557,7 @@ class LSTM(_RecurrentBase):
         to 3.0x the fused call across the shapes measured, and the gap widens
         with sequence length because the loop is the only part that grows.  The
         formula it replaced has not been deleted: it lives in
-        ``tests/test_recurrent.py`` as an independent oracle this path is
+        ``tests/kernels/test_recurrent.py`` as an independent oracle this path is
         checked against, which is strictly more coverage than an implementation
         checking itself.
 

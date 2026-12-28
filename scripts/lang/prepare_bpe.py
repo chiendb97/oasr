@@ -18,7 +18,7 @@ The ``--lang-dir`` must already contain a ``words.txt`` word symbol table.
 
 Usage::
 
-    python scripts/prepare_bpe.py \\
+    python scripts/lang/prepare_bpe.py \\
         --lang-dir data/lang_bpe \\
         --bpe-model /path/to/train_960_unigram5000.model \\
         --units-file /path/to/units.txt
@@ -32,7 +32,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List
 
-# Add scripts/ to the path so lang_utils can be imported.
+# Add scripts/lang/ to the path so lang_utils can be imported.
 sys.path.insert(0, str(Path(__file__).parent))
 
 import k2

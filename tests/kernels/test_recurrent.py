@@ -200,7 +200,7 @@ def _lstm_layer_formula(sequence, hidden, cell, weight_ih, weight_hh, bias_ih, b
     """The LSTM recurrence, written out, one timestep at a time.
 
     An independent statement of the rule ``LSTM._torch_layer`` implements, kept
-    here rather than in the layer for the same reason ``tests/test_alignment_cpp.py``
+    here rather than in the layer for the same reason ``tests/decoders/test_alignment.py``
     restates the alignment rule: the fast path calls ``torch.lstm``, so without a
     second, separately written source of truth the layer would only ever be
     checked against itself.  ``sequence`` is time-major ``(T, B, input)``.

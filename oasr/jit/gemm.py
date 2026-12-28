@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """JIT generator for GEMM kernels (FlashInfer-style).
 
-Tile configurations are defined here in the JIT layer, and ALL variants are
-compiled into a single shared library per kernel family.  The autotuner
-selects which pre-compiled variant to call — no JIT during tuning.
+Tile configurations are defined here in the JIT layer, and a kernel family is a
+single shared library of many variants: the production module compiles the
+subset :func:`get_production_configs` returns, the tuning module ALL of them.
+The autotuner selects which pre-compiled variant to call — no JIT during tuning.
 """
 
 import contextlib
@@ -934,7 +935,7 @@ def get_unique_compile_configs(
 #:
 #: ``tuned`` (default): the configs the tuning DB references for this arch
 #: (shipped and user tiers), the untuned default, and the coverage basis --
-#: typically well under half the space (the SM120 table references 17 of 35).
+#: under half the space on every architecture with the shipped tables.
 #: ``all``: the whole tuning space, the historical behaviour.  The tuning
 #: modules (``gemm_tune`` ...) always compile the whole space, and are only built
 #: by a process that tunes or sweeps.

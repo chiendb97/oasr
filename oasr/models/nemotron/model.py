@@ -99,7 +99,7 @@ class NemotronModel(BaseAsrModel):
 
     @property
     def capabilities(self) -> frozenset:
-        """Declared rather than derived, so ``tests/test_model_contract.py`` can
+        """Declared rather than derived, so ``tests/models/test_contract.py`` can
         check it against ``oasr.models.interfaces.CAPABILITIES`` without building
         the model."""
         return frozenset({"transducer"})

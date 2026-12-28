@@ -3,7 +3,7 @@
 // Shared device-side infrastructure for the WFST decoder kernels: score-ordering helpers,
 // the device graph view + arc-range accessors, per-lane counters, and the Workspace/Sizes
 // PODs passed by value into every kernel. Framework-agnostic (no Torch); #included into
-// the single decoder translation unit (csrc/decoder.cu) together with the per-family
+// the single decoder translation unit (csrc/decoder/wfst/decoder.cu) with the per-family
 // kernel headers. See .claude/skills/add-cuda-kernel/SKILL.md.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

@@ -223,7 +223,7 @@ class RMSNorm(nn.Module):
     ``weight``, so under bf16 the two differ by one rounding step (OASR's order
     is the more accurate one, and the one vLLM uses).  The torch path below
     mirrors the kernel, not HF, so switching backends never changes the answer;
-    ``tests/test_speech_llm.py`` is the gate that the difference does not move
+    ``tests/models/arch/test_speech_llm.py`` is the gate that the difference does not move
     a real checkpoint's tokens.
     """
 

@@ -321,7 +321,7 @@ def kaldi_fbank(
     Args:
         waveforms: ``(B, T)`` float32 waveforms, ``audio_scale`` already applied.
         lengths: ``(B,)`` valid sample counts.
-        cfg: A config satisfying :func:`oasr.features.supports_batched_fbank`.
+        cfg: A config satisfying :func:`oasr.features.batched.supports_batched_fbank`.
 
     Returns:
         ``(features, feat_lengths)`` — ``(B, N, num_mel_bins)`` float32 and

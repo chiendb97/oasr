@@ -4,12 +4,13 @@
 // The FMHA epilogue: fp32 accumulator -> served dtype -> global memory.
 //
 // Structurally modelled on FlashAttention's `hopper/epilogue_fwd.hpp`, minus
-// its split-KV, PackGQA and FP8 paths, and with **one correction that the
-// original would get wrong on consumer Blackwell**: FA selects its TMA store
-// and its smem layout with `ArchTag::kMinComputeCapability >= 90`
+// its PackGQA and FP8 paths, and with **one correction that the original would
+// get wrong on consumer Blackwell**: FA selects its TMA store and its smem
+// layout with `ArchTag::kMinComputeCapability >= 90`
 // (`epilogue_fwd.hpp:37,80`).  `cutlass::arch::Sm120::kMinComputeCapability` is
-// 120, so that test is *true* on a part with no TMA at all.  This epilogue asks
-// `FmhaArch<SM>::kHasTma` instead, which says what it means.
+// 120, so that test is *true* on a part that runs this Ampere-class kernel.
+// This epilogue has no TMA store to select; the one that does is Hopper's own,
+// `fmha_epilogue_sm90.h`.
 //
 // The accumulator goes out through shared memory rather than straight to gmem.
 // The MMA-C partition scatters a thread's values across the row in a pattern

@@ -28,7 +28,7 @@ Beyond that, **each decode family reaches for its own surface** — ``model.deco
 That per-family requirement is not prose here: it is the declarative table in
 :mod:`oasr.models.interfaces` (``CAPABILITIES``), which
 ``build_decode_strategy`` validates every model against once, and which
-``tests/test_model_contract.py`` checks against every registered architecture.  Read
+``tests/models/test_contract.py`` checks against every registered architecture.  Read
 that table for the authoritative list; keep it in sync when a family's needs change.
 """
 
@@ -281,7 +281,7 @@ def coerce_config(cls: type, d: Mapping[str, Any]) -> Any:
     breaks anything that indexes it as a tuple; add a property whose name collides with
     a checkpoint key and ``hasattr`` lets it through into the constructor.  One reader
     driven by the declared types removes the class of bug instead of the instances, and
-    ``tests/test_config_round_trip.py`` now pins it for every registered architecture.
+    ``tests/models/test_contract.py`` now pins it for every registered architecture.
 
     Coercions, all derived from the annotation rather than from the value:
 

@@ -1,7 +1,7 @@
 // Copyright 2024 OASR Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// The Hopper lane's kernel shell: one producer warpgroup, one or two consumer
+// The Hopper lane's kernel shell: one producer warpgroup, one to three consumer
 // warpgroups, a persistent tile loop, and the barriers between them.
 //
 // Structurally FlashAttention-3's `hopper/flash_fwd_kernel_sm90.h`:
@@ -11,9 +11,10 @@
 //    warp stays: it issues every TMA, so the consumers never wait on an
 //    address computation and get `setmaxnreg.inc` to 240.
 //  * The tile loop is **persistent** (`FmhaStaticPersistentScheduler`): one CTA
-//    per SM walks the tile list, and the producer -- which keeps no per-tile
-//    state the consumers need -- runs ahead into the next tile's Q, K and V
-//    while the consumers are still in this tile's last gemms and epilogue.
+//    per SM (two for a 64-row tile at head dim 64) walks the tile list, and the
+//    producer -- which keeps no per-tile state the consumers need -- runs ahead
+//    into the next tile's Q, K and V while the consumers are still in this
+//    tile's last gemms and epilogue.
 //    That matters more for OASR than for FA3's benchmarks: a Conformer
 //    utterance is ~250 frames, two K tiles, so a non-persistent CTA would spend
 //    a large share of its life in its prologue with nothing to overlap it.
@@ -39,7 +40,7 @@ namespace attention {
 
 using namespace cute;
 
-/*! \brief A grid of at most one CTA per SM, striding through the tile list.
+/*! \brief A grid of the CTAs the device holds at once, striding through the tile list.
  *
  * Tile order is `m_block` fastest, then head, then `(batch, split)`: the CTAs
  * running at any moment hold neighbouring Q tiles of the same head, so their

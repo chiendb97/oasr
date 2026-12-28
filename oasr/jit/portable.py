@@ -16,16 +16,19 @@ A kernel module is built in one of two modes.
 
 Only the launchers written for it are portable, and this module is their list:
 the dispatching entry points of the GEMM family, the dense and grouped Conv2D,
-and the fused recurrent layers.  Each exports **fixed** symbols (``gemm``, not
-``gemm_<tile>``) and runs the tile its header names for the architecture; the
-per-tile variants the shape heuristic and the autotuner choose between are
-rendered per architecture, so they are pinned by construction.
+the fused recurrent layers, and the WFST decoder (whose kernels name no
+architecture).  Each exports **fixed** symbols (``gemm``, not ``gemm_<tile>``)
+and runs the tile its header names for the architecture; the per-tile variants
+the shape heuristic and the autotuner choose between are rendered per
+architecture, so they are pinned by construction.
 
 That makes a portable module a baseline, not a replacement: the engine's
-layers call the pinned modules, and nothing falls back to a portable one on its
-own -- a missing pinned module is reported, never routed around.  The portable
-build is for a caller that wants one binary for several GPU generations and is
-content with the default tile: :func:`load` hands it the module.
+layers call the pinned modules.  A portable one stands in only where the pinned
+one cannot be had -- nothing precompiled or cached matches and
+``OASR_DISABLE_JIT`` forbids compiling -- and every such step is logged and
+counted (:mod:`oasr.jit.fallback`).  A caller that wants one binary for several
+GPU generations, and is content with the default tile, asks for it by name:
+:func:`load` hands it the module.
 
 A binary runs only on the architectures it lists.  ``a``-suffixed targets
 (``sm_90a``, ``sm_120a``) are not forward compatible, and a newer generation

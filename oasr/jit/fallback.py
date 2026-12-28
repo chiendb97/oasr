@@ -11,6 +11,7 @@ group_gemm             the pinned module -> the portable module
 gemm_log_softmax       the pinned module -> the portable module
 conv2d (dense, group)  the pinned module -> the portable module
 recurrent              the pinned module -> the portable module
+wfst_decoder           the pinned module -> the portable module
 attention (``auto``)   the tuned or preferred lane -> the other fused lane -> SDPA
 gated MLP (``auto``)   the preferred fused lane -> the other -> two GEMMs
 recurrent step         the preferred fused lane -> the other -> the layer launcher

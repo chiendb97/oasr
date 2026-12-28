@@ -1,7 +1,7 @@
 // Copyright 2024 OASR Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// CUTLASS Conv2D forward propagation template -- parameterized by Conv2dConfig + SmConv2dTraits.
+// CUTLASS 2.x Conv2D forward propagation template -- parameterized by a CutlassConv2dConfig.
 
 #pragma once
 
@@ -36,7 +36,7 @@ namespace oasr {
 namespace conv {
 
 //==============================================================================
-// CutlassConv2dFpropKernel -- parameterized by Config + MMATraits
+// CutlassConv2dFpropKernel -- parameterized by a CutlassConv2dConfig, element types and activation
 //==============================================================================
 
 template <typename CutlassConv2dConfig, typename ElementA, typename ElementB, typename ElementCD,

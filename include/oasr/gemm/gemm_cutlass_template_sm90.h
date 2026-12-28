@@ -215,7 +215,7 @@ struct CutlassBmmKernelSm90 {
                                                                   ElementCD, ElementCompute>;
 
     // ElementC is `void`: D = alpha * (A @ B^T) with no source matrix.  Both
-    // call sites pass beta = 0 and the Python API (`oasr.functionals.bmm`) has
+    // call sites pass beta = 0 and the Python API (`oasr.bmm`) has
     // no C operand to pass, so the source was only ever D aliased to itself and
     // scaled by zero -- but a non-void ElementC makes the epilogue reserve smem
     // for a C tile *unconditionally*, at compile time, whatever beta turns out

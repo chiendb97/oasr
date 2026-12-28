@@ -932,10 +932,10 @@ def fmha(
 
     # ---- Backend dispatch ---------------------------------------------------
     # An explicit `backend=` overrides the process-wide selection *without*
-    # touching it.  `set_backend_mode` clears the CuTeDSL compile cache, so an
-    # in-process A/B driven through the global re-compiles that kernel on every
-    # flip; this argument is what makes a parametrised test fixture or an
-    # interleaved benchmark arm affordable.
+    # touching it.  `set_backend_mode` drops the loaded kernels, so an
+    # in-process A/B driven through the global loads them again on every flip;
+    # this argument is what makes a parametrised test fixture or an interleaved
+    # benchmark arm affordable.
     windowed = window_left >= 0 or window_right >= 0
     half = q.dtype in (torch.float16, torch.bfloat16)
     # Nobody named a lane, here or for the process: the only case in which a

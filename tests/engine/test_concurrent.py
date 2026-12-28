@@ -8,7 +8,7 @@ prevents scheduler/queue corruption.
 
 Run with::
 
-    pytest tests/test_engine_concurrent.py -m concurrent -v
+    pytest tests/engine/test_concurrent.py -m concurrent -v
 
 The full-engine tests require a real WeNet checkpoint (``CKPT_DIR`` /
 ``--ckpt-dir``); the lock-correctness tests run without a checkpoint by

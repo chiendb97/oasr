@@ -20,7 +20,7 @@ Projections, norms, the embedding and the FFN go through ``oasr.layers`` (the
 waist); attention runs on :class:`oasr.layers.Attention`, which picks the fused
 kernel or SDPA per mask shape.  The math matches WeNet's explicit
 softmax/masked_fill within fp tolerance (verified by
-``tests/test_transformer_decoder.py`` against the upstream reference).
+``tests/models/test_transformer_decoder.py`` against the upstream reference).
 """
 
 from __future__ import annotations

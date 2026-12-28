@@ -1,10 +1,10 @@
 // Batched GPU WFST beam-search decoder: host orchestration only -- workspace allocation,
 // per-frame kernel launches, whole-batch CUDA-graph capture/replay, streaming, and host
 // backtrack. The device kernels live in framework-agnostic headers under
-// include/wfst/kernels/ and are #included below into this single translation unit
+// include/oasr/wfst/ and are #included below into this single translation unit
 // (CUDA_SEPARABLE_COMPILATION stays OFF), so device codegen is identical to the pre-split
-// monolith. Semantics contract: identical to csrc/cpu_reference.cc (k2
-// intersect_dense_pruned forward pass); see docs/DESIGN.md and the add-cuda-kernel skill.
+// monolith. Semantics contract: identical to csrc/tests/wfst/cpu_reference.cc (k2
+// intersect_dense_pruned forward pass); see docs/wfst_decoder_gpu.md and the add-cuda-kernel skill.
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

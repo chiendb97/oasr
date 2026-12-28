@@ -164,7 +164,7 @@ def test_conformer_encoder_matches_wenet(output_size: int, num_blocks: int, dtyp
 
 
 # NB: dense ``forward_chunk`` tests have been removed; streaming is now
-# paged-only and is covered by tests/test_pipeline.py and tests/test_engine.py.
+# paged-only and is covered by tests/engine/ (test_streaming_backend.py, test_engine.py).
 
 
 def load_wenet_model_from_ckpt_dir(ckpt_dir: Path, device: str):

@@ -12,7 +12,7 @@ for a first caller.
 The bounds are checked against the tile arithmetic the module's own docstring
 promises, so it stays a usable reference instead of merely compiling.
 
-Lives in its own file rather than in ``tests/test_fmha.py`` because that module
+Lives in its own file rather than in ``tests/kernels/test_fmha.py`` because that module
 enables ``from __future__ import annotations``: under PEP 563 the CuTeDSL
 decorators resolve a ``@cute.jit`` signature from *strings* in the defining
 module's namespace, and ``cute`` is imported lazily there, so every annotation

@@ -19,10 +19,10 @@ single ``.so`` cannot span.  Inside a cell the **variants** are
     3 (none / causal / local) x 2 (bias) x 2 (dense / paged) = 12
 
 and all of them go into that one module, because nvcc parallelises across
-translation units but not within one (the reasoning is written out at
-``oasr/jit/gemm.py:1000``).  Measured on this box: one variant compiles in
-31-34 s, and 12 of them are a single ninja wave on 64 cores.  So a cell costs
-about one variant's wall time, once, and then covers every shape that cell will
+translation units but not within one (the reasoning is at
+``oasr.jit.gemm._BMM_GENERAL_CELLS``).  Measured on this box: one variant
+compiles in 31-34 s, and 12 of them are a single ninja wave on 64 cores.  So a
+cell costs about one variant's wall time, once, and then covers every shape that cell will
 ever be asked for.  Beside them: four split-KV variants (``mask="none"``), and on
 the architectures in :data:`DECODE_KERNEL_SM` the two (dense / paged) of the
 CUDA-core single-query decode kernel (``include/oasr/attention/fmha_decode.h``),

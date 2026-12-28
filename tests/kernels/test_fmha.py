@@ -4,12 +4,12 @@ These tests run against whichever backend ``OASR_ATTN_BACKEND`` selects:
 * ``sdpa`` -- exercises the fallback path; verifies the public functional
   API + wrapper integration produce numerically identical results to the
   legacy SDPA call.
-* ``cute`` -- exercises the SM120 CuteDSL kernel.
+* ``cute`` / ``cxx`` -- exercises the CuteDSL / the C++ kernel.
 
 Run with::
 
-    pytest tests/test_fmha.py -v                          # default backend
-    OASR_ATTN_BACKEND=cute pytest tests/test_fmha.py -v  # force cute backend
+    pytest tests/kernels/test_fmha.py -v                         # default backend
+    OASR_ATTN_BACKEND=cute pytest tests/kernels/test_fmha.py -v  # force cute backend
 """
 
 from __future__ import annotations
@@ -101,7 +101,7 @@ def cuda():
 
 @pytest.fixture(scope="module")
 def fmha():
-    """Import oasr.fmha_forward and force a fresh backend probe."""
+    """Import oasr.fmha and force a fresh backend probe."""
     # Force a re-read of the env var since other tests may have set/unset it.
     from oasr.jit.attention import set_backend_mode
 

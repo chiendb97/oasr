@@ -225,7 +225,7 @@ _ASSET_LIST: List[Asset] = [
         what="tiny random Qwen2-Audio fixture (fp32 parity oracle)",
         relpath="qwen2_audio_tiny",
         marker="model.safetensors",
-        how="generated fixture — see tests/test_speech_llm.py",
+        how="generated fixture — see tests/models/arch/test_speech_llm.py",
     ),
     Asset(
         env="SPEECH_LLM_CKPT",
@@ -319,7 +319,7 @@ _ASSET_LIST: List[Asset] = [
         relpath="wenet_ref",
         default="/tmp/wenet_ref",
         marker="transformer/decoder.py",
-        how="see the docstring at the top of tests/test_transformer_decoder.py",
+        how="see the docstring at the top of tests/models/test_transformer_decoder.py",
     ),
     Asset(
         env="ICEFALL_ZIPFORMER_DIR",

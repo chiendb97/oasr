@@ -103,10 +103,12 @@ def get_gated_mlp_backend() -> str:
 def set_gated_mlp_backend(backend: str) -> None:
     """Override the lane preference for the rest of the process.  Tests and A/Bs.
 
-    Note this clears both compile caches, so flipping in a loop recompiles.
-    For an in-process A/B -- a parametrised fixture, a differential test, an
-    interleaved benchmark arm -- ask :func:`routed_gated_mlp` for the lane you
-    want by name and leave the global alone.
+    Note this drops both lanes' loaded kernels, so flipping in a loop loads them
+    again every time (and under ``OASR_CUTE_PERSIST=0`` compiles the CuTeDSL
+    one again).  For an in-process A/B -- a parametrised fixture, a
+    differential test, an interleaved benchmark arm -- ask
+    :func:`routed_gated_mlp` for the lane you want by name and leave the global
+    alone.
     """
     global _GATED_MLP_BACKEND
     backend = _BACKEND_ALIASES.get(backend, backend)

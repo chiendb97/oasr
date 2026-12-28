@@ -1296,7 +1296,7 @@ class TestStreamingFeatureAppend:
     Compaction *triggers* only when the append would otherwise not fit.  The
     eager rule it replaced (``cursor >= have // 2``) was true on ~91 % of appends
     at steady state, because a stream consumes about as many frames per tick as
-    it gains -- see ``tests/test_feature_buffer_growth.py``.  So a test of
+    it gains -- see :class:`TestSteadyStateDoesNotThrash`.  So a test of
     compaction has to fill the buffer first; moving the cursor is no longer
     enough on its own, which is what the two tests below assert around.
     """

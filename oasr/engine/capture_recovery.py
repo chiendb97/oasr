@@ -22,7 +22,7 @@ capture for the whole process while the feature still reports itself on.
 That is not hypothetical.  Nemotron's FastConformer offline forward reads a
 device value host-side, so its capture aborts; the engine then allocated its KV
 pool and decode buffers into the stuck pool and stranded 2.7--3.2 GiB per engine.
-Six engines into ``tests/test_accuracy.py`` the 7B speech-LLM could no longer
+Six engines into ``tests/accuracy/test_accuracy.py`` the 7B speech-LLM could no longer
 size its decoder KV pool, rejected most batches, and returned empty transcripts
 -- a 42% WER for a checkpoint that scores 5.6% run on its own.
 

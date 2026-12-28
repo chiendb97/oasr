@@ -1496,7 +1496,7 @@ class TestSm100BatchedAndGroupedGemm:
     variant fails the whole JIT module either way:
 
     * **BMM** declared a source operand (``ElementC = ElementCD``) it never
-      used. Both call sites hardcode ``beta = 0`` and ``oasr.functionals.bmm``
+      used. Both call sites hardcode ``beta = 0`` and ``oasr.bmm``
       has no C parameter, but a non-void ElementC reserves C-tile smem
       unconditionally at compile time. Measured carveout on SM100 at
       ``128xNx128`` fp16 -- 25600 / 33792 / 82944 / 51200 / 115712 / 67584

@@ -1,6 +1,6 @@
 """Assemble k2 Fsa lattices from the decoder's flat lattice records.
 
-Record layout (int32 x 8, see include/wfst/decoder.h):
+Record layout (int32 x 8, see csrc/decoder/wfst/decoder.h):
   {src_tok, dst_tok, label, arc_map (graph arc id), score_bits (f32), seg, lane, eps}
 
 Segments: frame t persists as segment t+1; segment 0 holds the initial epsilon closure.

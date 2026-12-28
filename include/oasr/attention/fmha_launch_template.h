@@ -1,19 +1,21 @@
 // Copyright 2024 OASR Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// The one place in this family that names an architecture.
+// The one place that names an architecture for the Ampere-class kernel.
 //
 // `run_fmha<Arch, ...>` resolves the tile from `fmhaResolveTile`, assembles
-// a (mainloop, epilogue, scheduler) triple, and launches it.  Adding a Hopper
-// or Blackwell lane later is a second `FmhaArch<SM>` specialization, a second
-// collective, and one more arm in the `conditional_t` below -- the kernel
-// shell, the arguments, the FFI signature and the whole Python side are
-// arch-free and do not move.
+// a (mainloop, epilogue, scheduler) triple, and launches it.  Serving another
+// architecture with this kernel is one more `FmhaArch<SM>` specialization --
+// the kernel shell, the arguments and the FFI signature are arch-free and do
+// not move.  A warp-specialized kernel is not an arm in here: it needs another
+// shell (a producer warpgroup, a persistent scheduler), so Hopper's has its own
+// entry point, `run_fmha_sm90` in `fmha_launch_template_sm90.h`, and on sm_90
+// this one serves the calls that one does not take.
 //
 // This mirrors FlashAttention's `hopper/flash_fwd_launch_template.h:36-55`,
 // which selects `ArchTag` and the collective the same way.  One deliberate
 // difference: FA dispatches on `Arch >= 90`, which would be *true* for sm_120.
-// Here the dispatch is on `FmhaArch<SM>::kIsWarpSpecialized`, a bool that says
+// Here the check is on `FmhaArch<SM>::kIsWarpSpecialized`, a bool that says
 // what it means, so consumer Blackwell cannot fall into a Hopper path.
 
 #pragma once
@@ -66,21 +68,12 @@ cudaError_t run_fmha(FmhaParams<Element> const& params, cudaStream_t stream) {
     using TileShape_MNK =
         cute::Shape<cute::Int<kTile.block_m>, cute::Int<kTile.block_n>, cute::Int<kHeadDim>>;
 
-    // The extensibility seam.  Today every `FmhaArch` specialization is
-    // Ampere-class, so this resolves unconditionally; a Hopper or Blackwell
-    // lane becomes
-    //
-    //     using CollectiveMainloop = std::conditional_t<
-    //         ArchTraits::kIsWarpSpecialized,
-    //         CollectiveFmhaMainloopSm90<...>,
-    //         CollectiveFmhaMainloopSm80<...>>;
-    //
-    // and nothing below this line changes.  Asserting it here rather than
-    // writing a `conditional_t` whose two arms are identical keeps the
-    // invariant checkable instead of decorative.
+    // Every `FmhaArch` specialization is Ampere-class, sm_90's included, so there
+    // is no collective to select.  Asserting it keeps the invariant checkable:
+    // a warp-specialized collective does not fit this shell.
     static_assert(!ArchTraits::kIsWarpSpecialized,
-                  "a warp-specialized arch needs its own collective; add the conditional_t "
-                  "arm described above");
+                  "a warp-specialized arch needs its own shell and entry point, as "
+                  "fmha_launch_template_sm90.h is for sm_90");
     using CollectiveMainloop =
         CollectiveFmhaMainloopSm80<kTile.num_warps, kTile.num_stages, kTile.q_in_regs,
                                    TileShape_MNK, kHeadDimV, Element, float, Arch, Is_causal,

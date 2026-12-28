@@ -3,22 +3,28 @@
 """JIT dispatch + compile cache for the OASR fused-attention kernels.
 
 This module is the bridge between the public functional API (``oasr.fmha``)
-and the per-arch CuteDSL backends under ``oasr.kernels.attention.cute``.
+and the two fused lanes: the per-arch CuteDSL kernels under
+``oasr.kernels.cute.attention``, which it compiles, and the C++ CUTLASS/CuTe
+kernels, which :mod:`oasr.jit.fmha` builds.
 
-It does **not** use the Ninja-based C++ JIT pipeline (``oasr/jit/core.py``):
-CuteDSL kernels are pure Python and are compiled via ``cutlass.cute.compile()``
-which returns a callable closure. We cache one compiled callable per unique
-configuration tuple and reuse it across invocations.
+A CuteDSL kernel does **not** use the Ninja-based C++ pipeline: it is pure
+Python, compiled via ``cutlass.cute.compile()`` and kept as an object in the JIT
+cache for later processes (:mod:`oasr.jit.cute_dsl`).  We hold one loaded
+callable per unique configuration tuple and reuse it across invocations.
 
 Backend selection is gated by ``OASR_ATTN_BACKEND``:
 
-* ``sdpa`` -- always-on fallback; never calls into CuteDSL (use this when
-  CuteDSL is unavailable or you want to bypass the cute path for debugging).
-* ``cute`` -- require the CuteDSL kernel; raise on non-SM120 GPUs or compile
-  failure.
-* ``auto`` (default) -- use the CuteDSL kernel on SM120; on any other
-  arch (or when the CuteDSL import fails) log a warning and fall back to
-  PyTorch SDPA.
+* ``sdpa`` -- always-on fallback; never calls into a fused kernel (use this when
+  CuteDSL is unavailable or you want to bypass the fused lanes for debugging).
+* ``cute`` / ``cxx`` -- require the CuteDSL / the C++ kernel; raise on a GPU or
+  a shape it does not serve.
+* ``auto`` (default) -- the lane a measured ``fmha`` tuning entry names for the
+  shape (:mod:`oasr.jit.attention_select`).  A shape no entry covers takes the
+  C++ lane on sm_90 and the CuteDSL one on sm_80 / 86 / 89 / 120; a call that
+  lane cannot serve degrades to another (:func:`fmha_backend_for`), and a
+  single-query decode step on sm_120 goes to the C++ lane
+  (:func:`fmha_decode_backend`).  Any other arch, or a CuteDSL import that fails
+  (with a warning), runs PyTorch SDPA.
 """
 
 from __future__ import annotations
@@ -73,10 +79,11 @@ def get_backend_mode() -> str:
 def set_backend_mode(mode: str) -> None:
     """Override the backend mode for the rest of the process. Mostly useful in tests.
 
-    Note this clears the CuTeDSL compile cache, so flipping modes in a loop
-    re-compiles that kernel every time.  For an in-process A/B -- a parametrised
-    fixture, a differential test, an interleaved benchmark arm -- pass
-    ``backend=`` to :func:`oasr.fmha` instead and leave the global alone.
+    Note this drops the loaded kernels, so flipping modes in a loop loads them
+    again every time (and under ``OASR_CUTE_PERSIST=0`` compiles the CuTeDSL
+    ones again).  For an in-process A/B -- a parametrised fixture, a
+    differential test, an interleaved benchmark arm -- pass ``backend=`` to
+    :func:`oasr.fmha` instead and leave the global alone.
     """
     global _BACKEND_MODE, _RESOLVED_BACKEND
     mode = _BACKEND_ALIASES.get(mode, mode)
@@ -278,7 +285,7 @@ def _capability_probe() -> Tuple[Optional[Tuple[int, int]], Optional[str]]:
 
 
 def select_backend() -> str:
-    """Return ``"cute"`` or ``"sdpa"`` based on the active mode + GPU.
+    """Return ``"cute"``, ``"cxx"`` or ``"sdpa"`` based on the active mode + GPU.
 
     Cached at module scope after the first call so the hot path is a bare
     global read instead of a ``functools.cache`` dict lookup. Cleared by

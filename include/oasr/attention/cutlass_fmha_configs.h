@@ -82,7 +82,7 @@ constexpr int fmhaPaddedHeadDim(int head_dim) { return (head_dim + 31) / 32 * 32
  * gemm through `SmemCopyAtomTransposed` (`ldmatrix.trans`).
  *
  * \warning Never branch on `Tag::kMinComputeCapability >= 90`; see
- *   `cute_sm80::ArchAmpere`.  The launch template dispatches on
+ *   `cute_sm80::ArchAmpere`.  The launch template checks
  *   `kIsWarpSpecialized` instead.
  */
 template <int SmVersion>
@@ -112,9 +112,10 @@ struct FmhaArch<120> : detail::FmhaArchAmpere<120> {};
 // available there, and the traits budget sm_90's own 227 KB of shared memory
 // and 2048 threads per SM.  It is served because it was measured against SDPA
 // on an H100 (`oasr/jit/attention.py::CXX_PREFERRED_SM`), not merely because
-// it runs.  A wgmma/TMA mainloop would be the faster kernel; adding one is a
-// `kIsWarpSpecialized` trait here plus the `conditional_t` arm described in
-// `fmha_launch_template.h`.
+// it runs.  The faster kernel there is the wgmma/TMA one, a separate entry
+// point (`fmha_launch_template_sm90.h`); this collective serves the calls that
+// one does not take: packed varlen, an fp8 KV cache, padded head dims other
+// than 64 and 128, operands TMA cannot address.
 template <>
 struct FmhaArch<90> : detail::FmhaArchAmpere<90> {};
 

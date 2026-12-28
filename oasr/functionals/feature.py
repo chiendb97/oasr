@@ -19,7 +19,7 @@ Feature building blocks, several of which chain through :func:`oasr.rfft_power`:
 * :func:`lfr_gather` -- varlen low-frame-rate stacking with replicated edges.
 
 :class:`oasr.layers.Fbank` / :class:`oasr.layers.Mfcc` wrap the pre-framed chain;
-:func:`oasr.features.batched_nemotron_logmel` wraps the :func:`stft_frame` one.
+:func:`oasr.features.nemotron.batched_nemotron_logmel` wraps the :func:`stft_frame` one.
 """
 
 from __future__ import annotations
