@@ -19,6 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from oasr.functionals.activation import _ACTIVATION_NAME_TO_ID
+from oasr.jit.core import sm_family
 
 __all__ = [
     "ACTIVATIONS",
@@ -26,6 +27,7 @@ __all__ = [
     "assert_dest_passing",
     "assert_graph_replay",
     "capture_graph",
+    "device_family",
     "device_sm",
     "occupy_free_memory",
     "requires_cute",
@@ -42,10 +44,15 @@ def device_sm() -> int:
     return major * 10 + minor
 
 
+def device_family() -> int:
+    """The kernel family the running device is built for, e.g. 100 on sm_103."""
+    return sm_family(*divmod(device_sm(), 10))
+
+
 def requires_sm(*sms: int, what: str = "kernel"):
-    """Skip unless the running device is one of ``sms``."""
+    """Skip unless the running device's kernel family is one of ``sms``."""
     return pytest.mark.skipif(
-        device_sm() not in sms,
+        device_family() not in sms,
         reason=f"the {what} is built for SM{'/'.join(str(s) for s in sms)} only",
     )
 
