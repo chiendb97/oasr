@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // CUTLASS Conv2D configuration structs.
-//   SM75–89: CutlassConv2dConfig  (CUTLASS 2.x, DefaultConv2dFprop)
-//   SM90+:   CutlassConv2dConfigSm90  (CUTLASS 3.x, CollectiveBuilder — defined in
-//             conv2d_cutlass_template_sm90.h)
+//   SM75–89, SM120: CutlassConv2dConfig  (CUTLASS 2.x, DefaultConv2dFprop — the
+//                   kernel is in conv2d_cutlass_template.h)
+//   SM90, SM100:    CutlassConv2dConfigSm90  (CUTLASS 3.x, CollectiveBuilder — the
+//                   kernel is in conv2d_cutlass_template_sm90.h)
 //
-// Member naming follows what conv2d_cutlass_template.h expects:
+// CutlassConv2dConfig's member naming follows what conv2d_cutlass_template.h expects:
 //   ThreadBlock, Warps, MMAShape, NumStages, SmArch
 
 #pragma once
@@ -29,12 +30,12 @@ namespace oasr {
 namespace conv {
 
 //==============================================================================
-// CutlassConv2dConfig -- CUTLASS 2.x Conv2D configuration for SM75–89
+// CutlassConv2dConfig -- CUTLASS 2.x Conv2D configuration for SM75–89 and SM120
 //
 // BM/BN/BK: threadblock tile shape (M = N*P*Q, N = K, K = R*S*IC in GEMM view)
 // WM/WN/WK: warp tile shape
 // kStages:  pipeline depth (typically 3–4)
-// kSmVersion: 75 | 80 | 86 | 89
+// kSmVersion: 75 | 80 | 86 | 89 | 120
 //==============================================================================
 
 template <int BM, int BN, int BK, int WM, int WN, int WK, int kStages, int kSmVersion>
@@ -48,7 +49,7 @@ struct CutlassConv2dConfig {
 };
 
 //==============================================================================
-// CutlassConv2dConfigSm90 -- CUTLASS 3.x implicit-GEMM Conv2D config for SM90+
+// CutlassConv2dConfigSm90 -- CUTLASS 3.x implicit-GEMM Conv2D config for SM90 and SM100
 //
 // Deliberately *not* a mirror of CutlassGemmConfigSm90.  Three differences, each
 // of which was a compile failure on sm_90 and sm_100 while this struct borrowed
@@ -67,11 +68,11 @@ struct CutlassConv2dConfig {
 //      not support for conv yet"), and CUTLASS's own auto-selector has the
 //      cooperative branch commented out.  The schedules are named in
 //      `conv2d_cutlass_template_sm90.h`, where the builder headers are included.
-//   3. `BM` is the MMA tile M, never scaled.  GEMM doubles it for a 2-SM SM100
-//      atom; conv does not -- CUTLASS's 2-SM conv tests pass `_256` directly
+//   3. There is no kSMs.  GEMM names its 1-SM or 2-SM SM100 atom with one; here
+//      the atom is selected from the *cluster*, so it would carry no
+//      information the cluster does not.  `BM` is the MMA tile M, never scaled
+//      (nor does GEMM scale it): CUTLASS's 2-SM conv tests pass `_256` directly
 //      alongside cluster (2,1,1), and `BM * 2` trips "Invalid TileShape_M."
-//      The 2-SM atom is selected from the *cluster*, which is why kSMs is gone
-//      as a parameter: it carried no information the cluster did not.
 //
 // `oasr/jit/conv.py` owns the buildable tile space and the reasoning behind it.
 //==============================================================================

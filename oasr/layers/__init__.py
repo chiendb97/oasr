@@ -5,7 +5,7 @@ capture and (later) quantization automatically, and still loads its upstream
 checkpoint 1:1 — the layers are ``nn.Module``-compatible in parameter layout
 and fall back to torch wherever a kernel cannot run.  See
 ``docs/architecture.md`` and :mod:`oasr.layers._backend`;
-``tests/test_layer_waist.py`` is what keeps architectures inside it.
+``tests/models/test_layer_waist.py`` is what keeps architectures inside it.
 """
 
 from ._backend import (

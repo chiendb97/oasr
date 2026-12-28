@@ -66,8 +66,8 @@ def fmha_cxx():
     """``oasr.fmha`` bound to the C++ backend.
 
     A *bound callable* rather than a global mode flip: ``set_backend_mode``
-    clears three compile caches, so driving an A/B through the environment
-    variable re-invokes ``cutlass.cute.compile()`` on every flip.
+    drops the loaded kernels, so driving an A/B through the environment
+    variable loads them again on every flip.
     """
     _requires_cxx()
     from oasr.functionals.attention import fmha

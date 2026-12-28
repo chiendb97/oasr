@@ -119,7 +119,7 @@ __all__ = [
 #: bit-identical.  The floor was introduced to dodge a fused-attention accuracy
 #: defect that ``-inf`` triggered next to this architecture's large
 #: Transformer-XL bias; that defect is fixed (``oasr/kernels/cute/softmax.py``,
-#: pinned by ``tests/test_fmha.py::TestInfiniteMaskFloorWithALargeBias``), so the
+#: pinned by ``tests/kernels/test_fmha.py::TestInfiniteMaskFloorWithALargeBias``), so the
 #: floor is now a choice rather than a workaround.  It stays because the WER this
 #: architecture is gated on was measured with it, and because it keeps a fully
 #: masked query row a finite average instead of leaving the row's value to the
@@ -251,7 +251,7 @@ def rel_shift(scores: torch.Tensor) -> torch.Tensor:
     ``(L - 1) + j - i``, and since source column ``p`` carries relative distance
     ``(L - 1) - p``, key ``j`` is scored against the embedding of distance
     ``i - j`` — Transformer-XL's ``R_{i-j}``, positive into the past.  Pinned as
-    an identity in ``tests/test_nemotron.py``.
+    an identity in ``tests/models/arch/test_nemotron.py``.
     """
     b, h, t_q, p = scores.shape
     padded = F.pad(scores, (1, 0))

@@ -8,7 +8,7 @@ because the waist is a *structural* commitment, not only a performance one —
 the vocabulary axis is where tensor parallelism (``VocabParallelEmbedding``)
 and weight quantization attach, and a model that reaches for ``nn.Embedding``
 directly has to be rewritten when either lands.  Keeping it here means the
-conformance test in ``tests/test_layer_waist.py`` can hold the line.
+conformance test in ``tests/models/test_layer_waist.py`` can hold the line.
 
 Parameter layout is ``nn.Embedding``'s (``weight (num_embeddings, dim)``), so
 a checkpoint loads 1:1 and tied LM heads (``x @ embed.weight.t()``) still work.

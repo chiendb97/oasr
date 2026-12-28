@@ -20,7 +20,7 @@ from .base import (
 
 # Importing the architecture packages triggers their register_model() calls.
 # Every built-in package is imported here, and the same list drives
-# ``registry._BUILTIN_PACKAGES``; ``tests/test_model_registry.py`` asserts the
+# ``registry._BUILTIN_PACKAGES``; ``tests/models/test_checkpoints.py`` asserts the
 # two agree, since they drifted apart once already (this file exported only
 # conformer / transducer / zipformer while the registry knew all six).
 from .conformer import (

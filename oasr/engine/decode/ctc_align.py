@@ -18,7 +18,7 @@ stream at all because the log-probs are gone by the time the transcript is
 final.  It stays because it is an independent implementation of the same
 question, checkable bit-for-bit against
 ``torchaudio.functional.forced_align`` — which makes it the oracle the kernel's
-frames are validated against (``tests/test_word_timings.py``).
+frames are validated against (``tests/decoders/test_alignment.py``).
 """
 
 from __future__ import annotations

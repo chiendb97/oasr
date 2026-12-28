@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Grouped GEMM kernel -- pure CUDA + CUTLASS.
-// Uses GemmConfig + SmMMATraits dispatch (FlashInfer-style).
+// Every shape runs the architecture's default config (DefaultGemmConfig<SM>):
+// the CUTLASS 2.x grouped kernel, or on SM90 / SM100 the 3.x ptr-array one.
 //
 // Two build modes, like gemm.cuh:
 //   - pinned:   OASR_TARGET_SM defined, the one architecture instantiated;
@@ -113,7 +114,6 @@ static GemmStatus dispatchGroupGemmWithSmVersion(int problem_count, int K, int N
  * @brief Execute grouped GEMM with variable problem sizes.
  *
  * Computes: D_i = A_i @ B_i for each problem i in [0, problem_count).
- * Requires SM >= 80 (Ampere or newer).
  */
 template <typename ElementA, typename ElementB, typename ElementCD>
 cudaError_t GroupGemm(const ElementA* A, const ElementB* B, ElementCD* D, int problem_count, int K,

@@ -378,7 +378,7 @@ extension cookbook for each axis.
 |---|---|---|
 | Registry per extension axis | `oasr/models`, `oasr/engine/{decode,streaming_backend,batching}`, `oasr/tokenizers`, `oasr/features` | Subclass + register; selection is by configuration |
 | Narrow waist | `oasr/layers` | Every architecture composes the same layers; each layer owns a kernel path **and** a torch path |
-| Config / template / dispatch split | `include/oasr/<family>/` | `cutlass_*_configs.h`, `*_cutlass_template.h`, `*_cutlass.h`; the CuTe families split the template into mainloop + epilogue collectives and dispatch from `*_launch_template.h` — one file layout for all three (`docs/kernels.md` § The C++ CuTe families) |
+| Config / template / dispatch split | `include/oasr/<family>/` | `cutlass_*_configs.h`, `*_cutlass_template.h`, and the dispatch in the family's `.cuh` (`gemm.cuh`, `conv2d.cuh`), or in `*_cutlass.h` for the 8-bit families; the CuTe families split the template into mainloop + epilogue collectives and dispatch from `*_launch_template.h` — one file layout for all three (`docs/kernels.md` § The C++ CuTe families) |
 | JIT on first call | `oasr/jit/` | Cache key covers sources, `include/`, nvcc flags and the CUTLASS version stamp |
 | One spec, two build times | `oasr/aot.py`, `oasr/jit/artifacts.py` | An ahead-of-time build runs the JIT's own specs; its output is loaded first, and only when its source key and architectures match |
 | Pinned and portable | `OASR_TARGET_SM`, `OASR_DISPATCH_SM`, `oasr/jit/portable.py` | Every module can be pinned to one architecture; the dispatching launchers also build portable, choosing the architecture at run time |
@@ -1069,5 +1069,5 @@ stays. Set a variable before process start; most are read once, at import.
 
 | Skill | Use for |
 |---|---|
-| `/add-cuda-kernel` | The authoritative walkthrough for a new kernel family — CUDA header → csrc launcher → JIT binding → JIT generator → Python API → layer wrapper → tests → AOT registration |
+| `/add-cuda-kernel` | The authoritative walkthrough for a new kernel family — CUDA header → csrc launcher → JIT binding → JIT generator → Python API → tests → AOT registration |
 | `/benchmark-kernel` | Benchmarking and profiling with `benchmarks/run.py`, testlists, CSV output, Nsight Compute |

@@ -432,7 +432,7 @@ class TestWhereTheWaveformDetectorRuns:
 class TestNbestRefusal:
     """The refusal itself, without a checkpoint.
 
-    Copied members rather than a stub, the way ``tests/test_word_timings.py``
+    Copied members rather than a stub, the way ``tests/decoders/test_alignment.py``
     does it: the thing under test *is* the base implementation.
     """
 

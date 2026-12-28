@@ -169,7 +169,7 @@ class SanmSelfAttention(nn.Module):
         all ``-inf``.
 
         Not bit-exact vs the explicit form — different reduction order — so the
-        FunASR oracle in ``tests/test_paraformer.py`` is the gate (encoder ≤2e-5,
+        FunASR oracle in ``tests/models/arch/test_paraformer.py`` is the gate (encoder ≤2e-5,
         CIF fires bit-exact, transcript exact).
         """
         b, t, _ = x.shape
@@ -218,7 +218,7 @@ class SanmCrossAttention(nn.Module):
         batch.  Passing the lengths and letting the attention core build the
         mask fixes it and reaches the fused kernel; FunASR masks with ``-inf``,
         which is what this now matches.  Gated by
-        ``tests/test_paraformer.py::TestCrossAttentionPadding``.
+        ``tests/models/arch/test_paraformer.py::TestCrossAttentionPadding``.
         """
         q_h = self.attn.split_heads(self.linear_q(x))
         k, v = torch.split(self.linear_k_v(memory), self.h * self.d_k, dim=-1)

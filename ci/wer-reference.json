@@ -1,6 +1,6 @@
 {
   "_comment": [
-    "Recorded end-to-end accuracy per architecture. tests/test_accuracy.py fails",
+    "Recorded end-to-end accuracy per architecture. tests/accuracy/test_accuracy.py fails",
     "when a measured rate exceeds `error_rate_pct + tolerance_pct`, which is what",
     "makes kernel and frontend work safe to merge: a parity suite cannot catch a",
     "feature-convention bug, because it feeds identical features to both sides and",

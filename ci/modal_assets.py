@@ -245,7 +245,7 @@ _SOURCE_LIST: List[Source] = [
             )
         ),
         approx_mib=1,
-        note="the file list is the one in tests/test_transformer_decoder.py",
+        note="the file list is the one in tests/models/test_transformer_decoder.py",
     ),
     Source(
         env="ICEFALL_ZIPFORMER_DIR",

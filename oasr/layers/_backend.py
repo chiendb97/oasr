@@ -19,7 +19,7 @@ error, and not a gap: there is nothing to close.
 That is a **kernel gap**.  It must be declared in :data:`KERNEL_GAPS`, naming
 what is missing and which layer has to fix it, or the module *raises* rather
 than degrading.  Declared gaps are counted and printable
-(:func:`format_gap_report`), and ``tests/test_layer_waist.py`` asserts the
+(:func:`format_gap_report`), and ``tests/models/test_layer_waist.py`` asserts the
 declared set only shrinks.
 
 Separately from both, a few calls go to torch because the kernel is measurably

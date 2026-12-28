@@ -92,7 +92,7 @@ def gen_all_modules() -> List:
     # Fused attention, the fused gated MLP and the fused recurrent step are the
     # three families whose module count depends on what shipped models *use*,
     # not on the kernel: one `.so` per (dtype, head_dim) attention cell holding
-    # all 12 feature variants, one per (dtype, activation) MLP cell holding all
+    # every feature variant, one per (dtype, activation) MLP cell holding all
     # six tiles in both bias modes, and one per (dtype, kind) recurrent cell
     # holding all eight tiles.  All three return an empty list on an
     # architecture their C++ lane is not compiled for, which is why they extend

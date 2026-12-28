@@ -1,11 +1,11 @@
 // Copyright 2024 OASR Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// CUTLASS GEMM kernel template — parameterized by GemmConfig + SmMMATraits.
+// CUTLASS GEMM kernel template — parameterized by a CutlassGemmConfig.
 //
-// This is the core CUTLASS 2.x GEMM implementation. Config provides tile
-// dimensions and pipeline stages; MMATraits provides hardware-specific MMA
-// shape, op class, and SM architecture tag.
+// This is the core CUTLASS 2.x GEMM implementation. The config provides tile
+// dimensions and pipeline stages and, through CutlassArch<SM>, the MMA
+// instruction shape and the SM architecture tag.
 
 #pragma once
 

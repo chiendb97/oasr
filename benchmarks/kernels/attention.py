@@ -292,9 +292,9 @@ def _fused_arms(call, *, subroutine: str = "") -> Dict[str, Callable[[], Any]]:
     """``cxx`` and ``cute`` off one call, bound per backend.
 
     Bound with ``functools.partial`` rather than by flipping
-    ``OASR_ATTN_BACKEND``: ``set_backend_mode`` clears three compile caches, so
-    an interleaved A/B driven through the global would re-invoke
-    ``cutlass.cute.compile()`` on every round.
+    ``OASR_ATTN_BACKEND``: ``set_backend_mode`` drops the loaded kernels, so an
+    interleaved A/B driven through the global would load them again on every
+    round.
     """
     arms: Dict[str, Callable[[], Any]] = {"cxx": functools.partial(call, backend="cxx")}
     if subroutine not in _NO_CUTE_ARM:

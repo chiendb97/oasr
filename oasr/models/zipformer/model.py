@@ -332,7 +332,7 @@ class ZipformerModel(BaseAsrModel):
     @property
     def capabilities(self) -> frozenset:
         """Declared, not derived: the conformance test in
-        ``tests/test_model_contract.py`` checks every registered architecture's
+        ``tests/models/test_contract.py`` checks every registered architecture's
         advertised capabilities against ``oasr.models.interfaces.CAPABILITIES``,
         and can only do that without building the model when it is a constant."""
         return frozenset({"ctc"})

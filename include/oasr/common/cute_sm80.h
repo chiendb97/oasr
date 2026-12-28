@@ -94,10 +94,10 @@ using namespace cute;
  * (`hopper/flash_fwd_launch_template.h:36`).
  *
  * \warning Never branch on `Tag::kMinComputeCapability >= 90`.  `Sm120`'s is
- *   120, so that test is *true* on consumer Blackwell, which has neither TMA
- *   nor warp specialization -- FlashAttention's epilogue selects its TMA store
- *   exactly that way (`hopper/epilogue_fwd.hpp:37`).  Branch on `kHasTma` /
- *   `kIsWarpSpecialized`, which say what they mean.
+ *   120, so that test is *true* on consumer Blackwell, whose kernel here uses
+ *   neither TMA nor warp specialization -- FlashAttention's epilogue selects
+ *   its TMA store exactly that way (`hopper/epilogue_fwd.hpp:37`).  Branch on
+ *   `kHasTma` / `kIsWarpSpecialized`, which say what they mean.
  */
 template <int SmVersion>
 struct ArchAmpere {
@@ -148,8 +148,8 @@ struct ArchAmpere {
 };
 
 static_assert(!ArchAmpere<120>::kHasTma && !ArchAmpere<120>::kIsWarpSpecialized,
-              "consumer Blackwell has neither; a kMinComputeCapability >= 90 test would "
-              "claim both");
+              "consumer Blackwell's kernel here uses neither; a kMinComputeCapability >= 90 "
+              "test would claim both");
 
 // ---------------------------------------------------------------------------
 // Shared-memory layout atom

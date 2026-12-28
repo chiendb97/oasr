@@ -12,7 +12,7 @@
 // marshalling, with no Python twin to fall back to — a fallback costing more
 // than the decode is one a deployment lands on silently.
 // The contract is exact equivalence with a Python statement of the same rule
-// kept in ``tests/test_alignment_cpp.py`` — an oracle, not a code path, so a
+// kept in ``tests/decoders/test_alignment.py`` — an oracle, not a code path, so a
 // change here lands in that file in the same commit.  Two places make the
 // equivalence non-trivial and are pinned here rather than approximated:
 //

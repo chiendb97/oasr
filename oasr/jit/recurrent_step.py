@@ -16,12 +16,12 @@ Cells and variants
 A **cell** is ``(target_sm, dtype, kind)``, and inside a cell the **variants**
 are the eight CTA tiles of ``kRecurrentStepTiles``.  All eight go into that one
 module, because nvcc parallelises across translation units but not within one
-(the reasoning is written out at ``oasr/jit/gemm.py:1000``) -- and then the
+(the reasoning is at ``oasr.jit.gemm._BMM_GENERAL_CELLS``) -- and then the
 cell covers every shape it will ever be asked for.
 
-The CuTeDSL lane recompiles per *tile*, so a predictor whose cohort grows
-across the ladder pays a fresh ``cutlass.cute.compile()`` at each rung; here it
-pays one ninja wave and never again.
+The CuTeDSL lane compiles per *tile*, so a predictor whose cohort grows
+across the ladder pays a ``cutlass.cute.compile()`` at each rung the first time
+it is met; here it pays one ninja wave for all of them.
 
 The **kind** stays a cell because it is the axis that changes the arithmetic,
 and a layer means exactly one of them.  Everything else is deliberately

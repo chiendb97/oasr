@@ -5,7 +5,7 @@
 //
 // Framework-agnostic by construction: raw pointers, runtime shapes, runtime
 // strides.  Nothing here knows about DLPack, torch or TVM-FFI -- that lives in
-// `csrc/fmha.cu`, one layer up.
+// `csrc/fmha_launcher.h`, one layer up.
 //
 // ---------------------------------------------------------------------------
 // Why one stride type covers every layout OASR passes
@@ -28,8 +28,8 @@
 //
 // \warning The `_1` is a **compile-time** 1.  A tensor whose last stride is not
 //   1 will be read at wrong addresses, silently and without a fault.
-//   `csrc/fmha.cu` must therefore check `stride(-1) == 1` on q/k/v/o (and on
-//   the bias) -- that check is not optional, and it is the price of the
+//   `csrc/fmha_launcher.h` must therefore check `stride(-1) == 1` on q/k/v/o (and
+//   on the bias) -- that check is not optional, and it is the price of the
 //   flexibility above.  A capacity *slice* such as `k_buf[:, :, :t]` has a
 //   stride gap rather than a wrong last stride; it is rejected by
 //   `oasr::IsRowDense`, not by this one.

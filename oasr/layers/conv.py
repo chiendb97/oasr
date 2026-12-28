@@ -306,7 +306,7 @@ class DepthwiseConv1d(nn.Module):
             # ``register_parameter``, not a plain ``None`` attribute:
             # ``load_state_dict`` reports an unexpected key either way, but only
             # the registered form keeps ``named_parameters()`` honest (pinned by
-            # ``tests/test_layer_waist.py::test_bias_free_layers_register_bias_as_none``).
+            # ``tests/models/test_layer_waist.py::test_bias_free_layers_register_bias_as_none``).
             self.register_parameter("bias", None)
 
     def forward(

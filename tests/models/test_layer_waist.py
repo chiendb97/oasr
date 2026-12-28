@@ -202,7 +202,7 @@ def test_every_architecture_has_a_tiny_config():
     """
     missing = sorted(set(list_models()) - set(_tiny_configs()))
     assert not missing, (
-        f"architectures with no tiny config in tests/test_layer_waist.py: {missing}; "
+        f"architectures with no tiny config in tests/models/test_layer_waist.py: {missing}; "
         "add one so the waist conformance check actually covers them"
     )
 

@@ -12,7 +12,7 @@ import logging
 import sys
 from pathlib import Path
 
-# Add scripts/ to path so lang_utils can be imported.
+# Add scripts/lang/ to path so lang_utils can be imported.
 sys.path.insert(0, str(Path(__file__).parent))
 
 import k2

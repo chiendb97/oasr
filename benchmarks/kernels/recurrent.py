@@ -164,9 +164,9 @@ def _setup(
         #
         # Both lanes are asked for **by name** rather than through
         # ``routed_step``, so an interleaved A/B does not have to flip a global
-        # and recompile between arms.  They run the same tile on every shape
-        # (``kRecurrentStepRoutes`` reproduces ``_TILES``), so what this
-        # compares is the kernels.
+        # and load the kernels again between arms.  They run the same tile on
+        # every shape (``kRecurrentStepRoutes`` reproduces ``_TILES``), so what
+        # this compares is the kernels.
         from oasr.jit import recurrent_cute, recurrent_step as recurrent_cxx
 
         n = 4 * hidden_size

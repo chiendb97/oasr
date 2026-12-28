@@ -10,7 +10,6 @@
 #include <cuda_runtime.h>
 
 #include <oasr/common/math.h>
-#include <oasr/common/types.h>
 #include <oasr/common/utils.h>
 #include <oasr/common/vec_dtypes.h>
 
@@ -574,50 +573,6 @@ cudaError_t DepthwiseConv1DSilu(const T* input, const T* weight, const T* bias, 
 
     return cudaGetLastError();
 }
-
-/**
- * @brief Pointwise (1x1) convolution
- *
- * Essentially a GEMM: output = input * weight^T + bias.
- * Input is reshaped to [batch*seq_len, in_channels] and multiplied by weight [out_channels,
- * in_channels].
- *
- * @param input        Input [batch * seq_len, in_channels] (pre-reshaped)
- * @param weight       Weight [out_channels, in_channels]
- * @param bias         Optional bias [out_channels], nullptr to skip
- * @param output       Output [batch * seq_len, out_channels]
- * @param batch_size   Batch dimension
- * @param seq_len      Sequence length
- * @param in_channels  Number of input channels
- * @param out_channels Number of output channels
- * @param stream       CUDA stream
- */
-template <typename T>
-cudaError_t PointwiseConv1D(const T* input, const T* weight, const T* bias, T* output,
-                            int batch_size, int seq_len, int in_channels, int out_channels,
-                            cudaStream_t stream);
-
-/**
- * @brief Pointwise (1x1) convolution with fused activation
- *
- * Essentially a GEMM with fused activation: output = activation(input * weight^T + bias).
- *
- * @param input        Input [batch * seq_len, in_channels] (pre-reshaped)
- * @param weight       Weight [out_channels, in_channels]
- * @param bias         Optional bias [out_channels], nullptr to skip
- * @param output       Output [batch * seq_len, out_channels]
- * @param batch_size   Batch dimension
- * @param seq_len      Sequence length
- * @param in_channels  Number of input channels
- * @param out_channels Number of output channels
- * @param activation   Activation type (RELU, GELU, or SWISH)
- * @param stream       CUDA stream
- */
-template <typename T>
-cudaError_t PointwiseConv1DActivation(const T* input, const T* weight, const T* bias, T* output,
-                                      int batch_size, int seq_len, int in_channels,
-                                      int out_channels, ActivationType activation,
-                                      cudaStream_t stream);
 
 /**
  * @brief Causal convolution with state management (streaming)

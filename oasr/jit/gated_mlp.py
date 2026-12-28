@@ -19,12 +19,12 @@ A **cell** is ``(target_sm, dtype, activation)``.  Inside a cell the
     6 CTA tiles from ``kGatedMlpTiles``  x  2 (bias / no bias)  =  12
 
 and all of them go into that one module, because nvcc parallelises across
-translation units but not within one (the reasoning is written out at
-``oasr/jit/gemm.py:1000``).  Measured on this box, twelve of these compile in
-a single ninja wave on 64 cores -- 28.2 s cold, the same as six -- so a cell
-costs about one variant's wall time
+translation units but not within one (the reasoning is at
+``oasr.jit.gemm._BMM_GENERAL_CELLS``).  Measured on this box, twelve of these
+compile in a single ninja wave on 64 cores -- 28.2 s cold, the same as six --
+so a cell costs about one variant's wall time
 -- and then covers every shape, every tile and both bias modes it will ever be
-asked for.  The CuTeDSL lane recompiles per *tile*, which is why a decoder that
+asked for.  The CuTeDSL lane compiles per *tile*, which is why a decoder that
 walks its batch across the tile table pays there and not here.
 
 The **activation** is the one axis that stays a cell, because it is the one
