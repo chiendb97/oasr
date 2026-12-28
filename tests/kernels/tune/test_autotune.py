@@ -8,12 +8,15 @@ what is re-exported from ``oasr.tune.__init__``.
 """
 
 import json
+import re
 import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from helpers import REPO_ROOT
 
+from oasr.jit.core import _SM_FAMILY
 from oasr.tune import (
     AutoTuner,
     AutoTunerStatistics,
@@ -734,6 +737,36 @@ class TestBackendRegistration:
         fb = _global_registry.get_fallback(OpKey(family, op))
         assert fb is not None
         assert fb.tactic.backend == "cutlass"
+
+    @pytest.mark.parametrize("capability", sorted(_SM_FAMILY))
+    def test_tma_tactics_are_offered_where_the_launcher_builds_them(self, capability, monkeypatch):
+        """``csrc/recurrent.cu`` compiles them by kernel *family*, so that is the key.
+
+        An sm_103 device runs the sm_100 module, which holds both.  Asking for the
+        raw capability left them out of its candidates.
+        """
+        from oasr.tune.backends import recurrent
+
+        guard = re.search(
+            r"^#if (.*)\n\s*#define OASR_RECURRENT_HAS_TMA 1$",
+            (REPO_ROOT / "csrc" / "recurrent.cu").read_text(),
+            re.MULTILINE,
+        )
+        assert guard is not None
+        built_for = {int(sm) for sm in re.findall(r"OASR_TARGET_SM == (\d+)", guard[1])}
+        assert built_for
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: divmod(capability, 10))
+        recurrent._has_tma_tactics.cache_clear()
+        try:
+            candidates = _global_registry.get_candidates(OpKey("recurrent", "lstm"))
+        finally:
+            recurrent._has_tma_tactics.cache_clear()
+        names = {dict(c.tactic.config)["name"] for c in candidates}
+        offered = names & {"tma_64", "tma_128"}
+        expected = _SM_FAMILY[capability] in built_for
+        assert offered == ({"tma_64", "tma_128"} if expected else set())
 
     def test_gemm_tactics_are_unique(self):
         from oasr.tune.backends import gemm as _  # noqa: F401

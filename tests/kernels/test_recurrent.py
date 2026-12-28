@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from helpers import device_sm, requires_cute, requires_sm, tol
+from helpers import device_family, requires_cute, requires_sm, tol
 from torch import nn
 
 import oasr
@@ -17,8 +17,9 @@ def _copy_to_reference(ours: nn.Module, reference: nn.Module) -> None:
 
 
 #: The CUTLASS 3.x recurrent arms are compiled only for these two targets.
+_TMA_TARGETS = (90, 100)
 _TMA_TACTICS = [(6, 1), (7, 1)]
-_requires_tma = requires_sm(90, 100, what="TMA warp-specialized recurrent tactic")
+_requires_tma = requires_sm(*_TMA_TARGETS, what="TMA warp-specialized recurrent tactic")
 
 
 class TestRecurrentCpu:
@@ -768,7 +769,7 @@ class TestRecurrentCuda:
         torch.testing.assert_close(got[1], expected[1][0], rtol=3e-2, atol=3e-2)
 
     @pytest.mark.skipif(
-        not torch.cuda.is_available() or device_sm() in (90, 100),
+        not torch.cuda.is_available() or device_family() in _TMA_TARGETS,
         reason="covers the refusal on targets that do not build the TMA arms",
     )
     @pytest.mark.parametrize("tactic", _TMA_TACTICS)

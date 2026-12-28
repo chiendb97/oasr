@@ -9,6 +9,7 @@ select an M tile and reduction strategy, so profiling never recompiles code.
 import functools
 from typing import Callable, List, Tuple
 
+from oasr.jit.core import sm_family
 from oasr.tune.autotuner import BackendEntry, OpKey, Tactic, _global_registry
 
 
@@ -38,13 +39,13 @@ def _has_tma_tactics() -> bool:
     The launcher only builds them for SM90 and SM100 — the two targets whose 3.x
     OpClassTensorOp builders accept FP16/BF16 — and refuses the tactic ids
     everywhere else. Gate here so other GPUs never profile a tactic that raises.
+    The target is the device's kernel family: an sm_103 device runs the SM100 build.
     """
     import torch
 
     if not torch.cuda.is_available():
         return False
-    major, minor = torch.cuda.get_device_capability()
-    return major * 10 + minor in (90, 100)
+    return sm_family(*torch.cuda.get_device_capability()) in (90, 100)
 
 
 def _always_available() -> bool:
