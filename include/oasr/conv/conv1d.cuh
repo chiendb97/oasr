@@ -399,7 +399,8 @@ __global__ void updateConvStateKernel(const T* __restrict__ input,  // [batch, c
  *
  * Efficient implementation for Conformer-style depthwise convolutions.
  * Each input channel is convolved with its own filter.
- * Automatically selects vectorized kernel path when channels are aligned.
+ * Takes the vectorized kernel when the channel count is a whole number of
+ * vectors and every operand sits on a vector boundary, else the scalar one.
  *
  * @param input   Input [batch, seq_len, channels]
  * @param weight  Weight [kernel_size, channels]
@@ -424,10 +425,16 @@ cudaError_t DepthwiseConv1D(const T* input, const T* weight, const T* bias, cons
     dim3 grid_size(out_len, batch_size);
 
     constexpr int kVecSize = VecTypeTrait<T>::VecSize;
+    // Every operand but the mask, which is read one position at a time, is
+    // accessed in vectors, so every base must sit on one.
+    const bool aligned =
+        oasr::isAligned<T, kVecSize>(input) && oasr::isAligned<T, kVecSize>(weight) &&
+        oasr::isAligned<T, kVecSize>(output) &&
+        (bias == nullptr || oasr::isAligned<T, kVecSize>(bias));
 
-    // Use vectorized kernels when channels are 128-bit aligned.  Mask and
-    // residual modes are compile-time specializations so existing Conformer /
-    // Zipformer calls do not pay for Paraformer's fused FSMN contract.
+    // Mask and residual modes are compile-time specializations so existing
+    // Conformer / Zipformer calls do not pay for Paraformer's fused FSMN
+    // contract.
 #define OASR_LAUNCH_DEPTHWISE(vec_size)                                                            \
     do {                                                                                           \
         dim3 block_size(channels / (vec_size));                                                    \
@@ -456,7 +463,7 @@ cudaError_t DepthwiseConv1D(const T* input, const T* weight, const T* bias, cons
         }                                                                                          \
     } while (0)
 
-    if (channels % kVecSize == 0 && (channels / kVecSize) <= 1024) {
+    if (aligned && channels % kVecSize == 0 && (channels / kVecSize) <= 1024) {
         OASR_LAUNCH_DEPTHWISE(kVecSize);
     } else {
         OASR_LAUNCH_DEPTHWISE(1);
@@ -525,7 +532,8 @@ cudaError_t DepthwiseConv1DVarlen(const T* input, const T* weight, const T* bias
 /**
  * @brief Fused Depthwise 1D convolution + SiLU activation
  *
- * Automatically selects vectorized kernel path when channels are aligned.
+ * Takes the vectorized kernel when the channel count is a whole number of
+ * vectors and every operand sits on a vector boundary, else the scalar one.
  *
  * @param input   Input [batch, seq_len, channels]
  * @param weight  Weight [kernel_size, channels]
@@ -547,9 +555,14 @@ cudaError_t DepthwiseConv1DSilu(const T* input, const T* weight, const T* bias, 
     dim3 grid_size(out_len, batch_size);
 
     constexpr int kVecSize = VecTypeTrait<T>::VecSize;
+    // Every operand is accessed in vectors, so every base must sit on one.
+    const bool aligned =
+        oasr::isAligned<T, kVecSize>(input) && oasr::isAligned<T, kVecSize>(weight) &&
+        oasr::isAligned<T, kVecSize>(output) &&
+        (bias == nullptr || oasr::isAligned<T, kVecSize>(bias));
 
-    // Vectorization requires aligned channels and at most one hardware thread per vector.
-    if (channels % kVecSize == 0 && (channels / kVecSize) <= 1024) {
+    // A thread owns one vector, and a block has at most 1024 of them.
+    if (aligned && channels % kVecSize == 0 && (channels / kVecSize) <= 1024) {
         dim3 block_size(channels / kVecSize);
         depthwiseConv1DSiluKernel<T, kVecSize><<<grid_size, block_size, 0, stream>>>(
             input, weight, bias, output, batch_size, seq_len, channels, kernel_size, padding_left);

@@ -11,6 +11,8 @@ each format -- so it stays at the served fp16 plus fp32 as the reference.
 
 from __future__ import annotations
 
+import functools
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -108,6 +110,44 @@ class TestAvgPool1d:
             mutate=x.normal_,
             expected=lambda: _reference(x, 2, 2, 0, False, True),
         )
+
+
+@pytest.mark.cuda
+class TestUnalignedOperands:
+    """The vector kernels load and store 128-bit vectors.
+
+    Both launchers chose them on the channel count alone, so an input or output
+    that is an odd-offset view of a larger buffer faulted with ``misaligned
+    address`` -- which also poisons the CUDA context for the rest of the process.
+    Such a call now takes the scalar kernel, and which kernel ran must not be
+    observable: the bits are those of the aligned call.
+    """
+
+    #: One call per vector kernel.
+    OPS = {
+        "avg_k2_s2": functools.partial(oasr.avg_pool1d, kernel_size=2, stride=2),
+        "avg_generic": functools.partial(oasr.avg_pool1d, kernel_size=3, stride=2, padding=1),
+        "max": functools.partial(oasr.max_pool1d, kernel_size=3, stride=2, padding=1),
+    }
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+    # 512 takes a vector kernel when aligned; 128 takes the narrow one in fp16.
+    @pytest.mark.parametrize("channels", [512, 128])
+    @pytest.mark.parametrize("operand", ["input", "out"])
+    @pytest.mark.parametrize("op", list(OPS))
+    def test_an_unaligned_operand_returns_the_aligned_bits(self, op, operand, channels, dtype):
+        torch.manual_seed(0)
+        pool = self.OPS[op]
+        x = torch.randn(2, 16, channels, device="cuda", dtype=dtype)
+        expected = pool(x)
+        operands = {"input": x, "out": torch.empty_like(expected)}
+
+        aligned = operands[operand]
+        shifted = torch.empty(aligned.numel() + 1, device="cuda", dtype=dtype)[1:]
+        operands[operand] = shifted.view(aligned.shape).copy_(aligned)
+        assert operands[operand].data_ptr() % 16 != 0
+
+        assert torch.equal(pool(**operands), expected)
 
 
 class TestAvgPool1dValidation:

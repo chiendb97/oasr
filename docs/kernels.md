@@ -20,7 +20,7 @@ Python functional API (oasr/<family>.py)  — @oasr_api decorated
                             └── Pure CUDA kernels (include/oasr/<family>.cuh)  — facade
                                     └── Config    (cutlass_*_configs.h)
                                     └── Template  (*_cutlass_template.h)
-                                    └── Dispatch  (*_cutlass.h / *_dispatch.inc)
+                                    └── Dispatch  (*_cutlass.h)
 ```
 
 ## The C++/CUDA layer
@@ -31,8 +31,8 @@ Python functional API (oasr/<family>.py)  — @oasr_api decorated
 |---|---|
 | `include/oasr/common/` | Shared types (`types.h`), scalar/vector dtype conversion (`vec_dtypes.h`), warp/block reduction (`reduction.h`), SM dispatch (`arch_dispatch.h`), per-SM hardware facts (`arch_facts.h`), epilogue functors, and math utilities; plus the Ampere-class CuTe toolkit the three CuTe families share (`cute_sm80.h`) and its CuTe-free tile rules (`tile_rules.h`) — see [The C++ CuTe families](#the-c-cute-families) |
 | `include/oasr/activation.cuh` | Vectorized exact GELU, sigmoid, tanh, ReLU, GLU, Swish, and Swoosh activations; unary sigmoid/tanh/ReLU also consume regular padded row strides such as channel chunks without a copy |
-| `include/oasr/norm.cuh` + `norm_dispatch.inc` | LayerNorm, RMSNorm, fused add+LayerNorm/RMSNorm (with optional residual passthrough), BatchNorm1d, GroupNorm, fused norm+activation |
-| `include/oasr/conv/` | `conv1d.cuh` + `conv1d_dispatch.inc` (depthwise with asymmetric padding and optional FSMN mask/residual fusion, its varlen form over packed segments, pointwise, causal); dense BTC Conv1D is the height-one specialization of the `conv2d.cuh` CUTLASS facade |
+| `include/oasr/norm.cuh` | LayerNorm, RMSNorm, fused add+LayerNorm/RMSNorm (with optional residual passthrough), BatchNorm1d, GroupNorm, fused norm+activation |
+| `include/oasr/conv/` | `conv1d.cuh` (depthwise with asymmetric padding and optional FSMN mask/residual fusion, its varlen form over packed segments, pointwise, causal); dense BTC Conv1D is the height-one specialization of the `conv2d.cuh` CUTLASS facade |
 | `include/oasr/pooling.cuh` | BTC AvgPool1D and MaxPool1D; vectorized 2×2 specialization, generic padding/ceil/count semantics, and a flat narrow-channel path for one-channel traces |
 | `include/oasr/slot_state.cuh` | The batched gather / scatter of slot-cached streaming state: every declared state's active slots in one launch (per 48 states), each tensor as `[outer, rows, inner]` around its slot axis, descriptors passed by value as a `__grid_constant__` parameter block so a captured graph bakes them in |
 | `include/oasr/recurrent/` | LSTM and tanh/ReLU RNN inference: fused GEMV/cohort kernels (`recurrent.cuh`), CUTLASS 2.x recurrent GEMM and state epilogues (`recurrent_cutlass.cuh`) with Stream-K/Split-K candidates, the CUTLASS 3.x TMA warp-specialized path for SM90/SM100 (`recurrent_cutlass_sm90.cuh`), and the CuTe fused recurrent step (`recurrent_step_*.h`) |
@@ -68,8 +68,14 @@ Each CUTLASS kernel family splits config, template, and dispatch:
 | `*_cutlass_template.h` | CUTLASS kernel template parameterized by Config + MMATraits | `gemm/gemm_cutlass_template.h` |
 | `*_cutlass.h` | Public dispatch interface (pinned to `OASR_TARGET_SM`, or portable through `OASR_DISPATCH_SM`) | `gemm/gemm_cutlass.h` |
 
-Non-CUTLASS kernels (Conv1D, Norm, Activation) use `*_dispatch.inc` files with
-VecSize / block_size dispatch macros instead.
+Non-CUTLASS kernels (depthwise and causal Conv1D, Norm, Activation) have no
+config or dispatch header: the kernels and the typed launchers that choose
+between them share one `.cuh`. A launcher takes the 128-bit vector path when the
+extent it vectorizes is a whole number of vectors *and* every operand accessed in
+vectors is 16-byte aligned, and the scalar path otherwise. Checking the extent
+alone is not enough: an odd-offset view then faults with `misaligned address`.
+None of these kernels branches on the GPU architecture: one source serves every
+GPU, compiled for the one it runs on.
 
 The three CuTe families (attention, the gated MLP, the recurrent step) keep the
 same three roles but split the template into CUTLASS 3.x-style collectives: the
@@ -83,11 +89,11 @@ by an arch-free kernel shell, and the dispatch is `*_launch_template.h` — see
 |---|---|---|---|
 | GEMM, BMM, GroupGEMM | **jinja** | `cutlass_gemm_configs.h` | Jinja renders `.cu` with baked-in config |
 | Dense Conv1D / Conv2D | **jinja** | `cutlass_conv2d_configs.h` | Jinja renders `.cu` with baked-in config; each tactic exports strict BTC/KSC Conv1D and NHWC/KRSC Conv2D entry points. SM75–89 and SM120 use the CUTLASS 2.x implicit GEMM; SM90/SM100 use the 3.x `conv::CollectiveBuilder` — see [Conv2D on SM90/SM100](#conv2d-on-sm90--sm100) for why that config is *not* a copy of the GEMM one |
-| Depthwise / causal Conv1D | **dispatch** | `conv1d_dispatch.inc` | Direct compilation, VecSize macro |
+| Depthwise / causal Conv1D | **direct** | `conv1d.cuh` | Depthwise launchers pick the vector or scalar path; the causal kernel is scalar |
 | Grouped / depthwise Conv2D | **direct** | `grouped_conv2d.cuh` | NHWC 3×3/7×7 specializations; bias and optional activation share the convolution launch. Padding may be `(before, after)` on either axis, and `lengths` makes the rows of `x[n]` past `lengths[n]` read as zero: a causal stem's masked, padded copy of a 256-channel activation is then never written. It also holds the subsampling stems' dense kernels (at most nine input taps, chosen over cuDNN on sm_90 by `_small_channel_eligible`): `smallChannelConv2d3x3Kernel` for the one-channel 3×3 window every in-tree front end opens with (U2++, Nemotron, Zipformer) -- input rows staged in shared memory, taps in registers, grid-stride tiles, an interior path with no bounds test; it writes at up to 1.8 TB/s on H100, 0.29–0.47× of cuDNN's time on U2++'s 1→256 -- and `smallChannelConv2dKernel` for any other window. Both accumulate in one order, bit-identical to the generic grouped kernel |
-| Norm | **dispatch** | `norm_dispatch.inc` | Direct compilation, block/vec macro |
-| Activation | **dispatch** | `activation_dispatch.inc` | Direct compilation, VecSize macro |
-| Pooling | **direct** | `pooling.cuh` | 128-bit channel vectors in BTC layout; specialized 2×2, generic, and narrow-channel launches |
+| Norm | **direct** | `norm.cuh` | The launcher picks the vector or scalar path; a row-wise norm sizes its block from the hidden size |
+| Activation | **direct** | `activation.cuh` | The launcher picks the vector or scalar path, in blocks of 256 threads |
+| Pooling | **direct** | `pooling.cuh` | 128-bit channel vectors in BTC layout when both operands are aligned, scalar otherwise; specialized 2×2, generic, and narrow-channel launches |
 | Slot state | **direct** | `slot_state.cuh` | One warp per work item (a 4 KiB chunk of a wide row, or several narrow rows); the vector width per state is the widest that divides its addresses and strides |
 | Recurrent | **direct + CUTLASS** | `recurrent/recurrent.cuh` + `recurrent/recurrent_cutlass{,_sm90}.cuh` | fused low-latency GEMV at small batch, shared-weight batch warps for cohorts, sequence-wide input projection, state epilogues, autotuned Stream-K/Split-K for wide states, and TMA warp-specialized collectives on SM90/SM100 |
 | Fused attention, gated MLP, recurrent step (C++ CuTe) | **jinja (per variant)** | `cutlass_{fmha,gated_mlp,recurrent_step}_configs.h` + the CuTe-free tile headers | Jinja renders one `.cu` per variant of a *cell*; the tile is derived (attention) or chosen from a compiled table (MLP, recurrent step) — see [The C++ CuTe families](#the-c-cute-families) |

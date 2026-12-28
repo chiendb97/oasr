@@ -8,6 +8,7 @@ import functools
 import pytest
 import torch
 import torch.nn.functional as F
+from helpers import tol
 
 import oasr
 from oasr.functionals.conv import _get_conv2d_module
@@ -297,6 +298,41 @@ class TestDepthwiseConv1D:
             )
         ).transpose(1, 2)
         torch.testing.assert_close(output, expected, rtol=1e-2, atol=1e-2)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("operand", ["input", "weight", "bias", "out"])
+    @pytest.mark.parametrize("op", ["plain", "fsmn", "silu"])
+    def test_an_unaligned_operand_takes_the_scalar_path(self, op, operand, dtype):
+        """A whole-vector channel count does not put an operand on a vector boundary.
+
+        Both launchers chose the vector kernel on the channel count alone, so an
+        operand that is an odd-offset view of a larger buffer faulted with
+        ``misaligned address`` -- which also poisons the CUDA context for the
+        rest of the process.
+        """
+        batch_size, seq_len, channels, kernel_size = 2, 37, 128, 11
+        operands = {
+            "input": torch.randn(batch_size, seq_len, channels, device="cuda", dtype=dtype),
+            "weight": torch.randn(kernel_size, channels, device="cuda", dtype=dtype),
+            "bias": torch.randn(channels, device="cuda", dtype=dtype),
+            "out": torch.empty(batch_size, seq_len, channels, device="cuda", dtype=dtype),
+        }
+        conv = oasr.depthwise_conv1d_silu if op == "silu" else oasr.depthwise_conv1d
+        kwargs = {"padding": (8, 2)}
+        if op == "fsmn":
+            kwargs["mask"] = torch.rand(batch_size, seq_len, 1, device="cuda") > 0.25
+            kwargs["add_input"] = True
+        expected = conv(**operands, **kwargs).clone()
+
+        aligned = operands[operand]
+        shifted = torch.empty(aligned.numel() + 1, device="cuda", dtype=dtype)[1:]
+        operands[operand] = shifted.view(aligned.shape).copy_(aligned)
+        assert operands[operand].data_ptr() % 16 != 0
+        # Nothing the first call left behind may stand in for this one's output.
+        operands["out"].fill_(float("nan"))
+
+        output = conv(**operands, **kwargs)
+        torch.testing.assert_close(output, expected, **tol(dtype))
 
 
 class TestDepthwiseConv1DVarlen:
