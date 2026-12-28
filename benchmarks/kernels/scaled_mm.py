@@ -18,21 +18,25 @@ int8 ones first:
     static scale; no fp intermediate, no second quantize), ``dynamic`` the
     unfused per-token path it replaces, ``fp16`` the two half-precision GEMMs.
 ``scaled_mm_fp8`` / ``quant_scaled_mm_fp8``
-    The same two measurements in fp8 e4m3 (sm89+): ``cutlass`` is the Sm89 fp8
-    lane, ``torch`` the ``torch._scaled_mm`` lane (``TorchScaledMMLane``), the
-    oracle the fp8 reference.  An fp8 GEMM sums in fp32, so its tolerance adds
-    that accumulation's rounding to the output ulp.
+    The same two measurements in fp8 e4m3 (sm89+): ``cutlass`` is the device's
+    fp8 lane (below), ``torch`` the ``torch._scaled_mm`` lane
+    (``TorchScaledMMLane``), the oracle the fp8 reference.  An fp8 GEMM sums in
+    fp32, so its tolerance adds that accumulation's rounding to the output ulp.
 
 Arms:
 
 ``cutlass``
     ``oasr.scaled_mm`` on the device's default lane, dequant fused in the
     epilogue: the native CUTLASS 3.x kernel on Hopper / Blackwell data-center
-    parts, the CUTLASS 2.x ``mma.sync`` one elsewhere.
+    parts, the CUTLASS 2.x ``mma.sync`` one elsewhere.  For fp8 on an RTX 50
+    the default lane is both: the native TMA kernel on a launch that fills the
+    GPU, the ``mma.sync`` one below it (the same bits either way).
 ``mma_sync``
     The same call on the CUTLASS 2.x ``mma.sync`` lane, present only where the
     default lane is native: what the native kernel buys, interleaved in one run
-    (``OASR_SCALED_MM_BACKEND=mma_sync`` is the end-to-end form).
+    (``OASR_SCALED_MM_BACKEND=mma_sync`` is the end-to-end form).  On an RTX 50
+    the two arms run one kernel wherever the default lane hands the shape to
+    its companion, so a ratio of 1.00 there is the selection, not a tie.
 ``torch``
     ``TorchIntMMLane`` -- ``torch._int_mm`` plus a torch epilogue, the A/B lane
     ``OASR_SCALED_MM_BACKEND=torch`` serves.  In ``quant_scaled_mm`` it is fed

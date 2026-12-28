@@ -90,15 +90,20 @@ module.kernel_name(tensor_a, stream)
 libs = cute.runtime.find_runtime_libraries(enable_tvm_ffi=True)
 ```
 
-## cutlass.utils Module
+## cutlass.memory, cutlass.tensor_utils and cutlass.utils
+
+Since CuTe DSL 4.8 the allocators live in `cutlass.memory`, the tensor metadata
+(`LayoutEnum`, `TensorMapManager`) in `cutlass.tensor_utils` and the layout drawings in
+`cutlass.cute.viz`. The old `cutlass.utils` spellings still import, and warn
+(`DSLDeprecationWarning`) when they are used.
 
 ### Shared Memory Management
 
 ```python
-from cutlass.utils import SmemAllocator
+from cutlass.memory import SmemAllocator, get_smem_capacity_in_bytes
 
-# Get capacity
-capacity = SmemAllocator.get_smem_capacity_in_bytes(compute_capability)
+# Get capacity (bytes one CTA may use on this architecture)
+capacity = get_smem_capacity_in_bytes("sm_90")
 
 # Allocate tensors
 allocator = SmemAllocator()
@@ -106,15 +111,15 @@ smem_A = allocator.allocate_tensor(
     cutlass.Float16, layout, swizzle=None)
 smem_B = allocator.allocate_tensor(
     cutlass.Float16, layout, swizzle=None)
-raw_bytes = allocator.allocate(num_bytes, alignment=128)
+raw_bytes = allocator.allocate(num_bytes, byte_alignment=128)
 array = allocator.allocate_array(cutlass.Float16, count)
-total = allocator.total_bytes()
+total = allocator.calculate_total_usage()
 ```
 
 ### Tensor Memory Management (Blackwell)
 
 ```python
-from cutlass.utils import TmemAllocator
+from cutlass.memory import TmemAllocator
 
 tmem = TmemAllocator(...)
 tmem.wait_for_alloc()          # Sync allocator warp
@@ -124,8 +129,13 @@ TmemAllocator.check_valid_num_columns(n)
 
 ### Tile Scheduling
 
+The schedulers under `cutlass.utils` are deprecated (4.6): they moved to the BSD-licensed
+example helpers so that a kernel can copy and change one --
+`3rdparty/cutlass/examples/python/CuTeDSL/helpers/{static,dynamic}_persistent_tile_scheduler.py`.
+OASR's own are `oasr/kernels/cute/tile_scheduler.py`.
+
 ```python
-from cutlass.utils import (
+from cutlass.utils import (  # deprecated location; see above
     StaticPersistentTileScheduler,
     ClcDynamicPersistentTileScheduler,
     PersistentTileSchedulerParams,
@@ -173,16 +183,18 @@ tiled_mma = make_trivial_tiled_mma(
 ### Layout Utilities
 
 ```python
-from cutlass.utils import LayoutEnum
+from cutlass.tensor_utils import LayoutEnum
 
 LayoutEnum.ROW_MAJOR
 LayoutEnum.COL_MAJOR
+layout = LayoutEnum.from_tensor(tensor)
 
-# Query functions
-LayoutEnum.is_k_major_a(layout)
-LayoutEnum.is_m_major_a(layout)
-LayoutEnum.is_n_major_b(layout)
-LayoutEnum.is_k_major_b(layout)
+# Query methods, on a member
+layout.is_k_major_a()
+layout.is_m_major_a()
+layout.is_n_major_b()
+layout.is_k_major_b()
+layout.mma_major_mode()        # a cute.nvgpu.OperandMajorMode
 ```
 
 ### Scale & Transform
@@ -200,7 +212,7 @@ from cutlass.utils import (
 ### TensorMap Management
 
 ```python
-from cutlass.utils import TensorMapManager, TensorMapUpdateMode
+from cutlass.tensor_utils import TensorMapManager, TensorMapUpdateMode
 
 manager = TensorMapManager(...)
 # Update modes
@@ -237,7 +249,7 @@ from cutlass.utils import (
 ### Visualization
 
 ```python
-from cutlass.utils import print_latex, print_latex_tv
+from cutlass.cute.viz import print_latex, print_latex_tv
 
 print_latex(layout)                    # TiKZ layout diagram
 print_latex_tv(layout, tile_shape)     # Thread-value diagram

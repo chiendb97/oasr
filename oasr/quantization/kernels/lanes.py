@@ -16,9 +16,9 @@ read once on first use, is the A/B switch: naming a backend requires it.
 reachable by naming ``torch`` and never as a fallback, so a layer the CUTLASS
 lanes cannot serve is a declared gap or a refusal at bind -- which is what the
 report then says.  ``cutlass`` is every CUTLASS lane, the native CUTLASS 3.x one
-first where it runs (sm90, sm100); ``mma_sync`` only the CUTLASS 2.x ``mma.sync``
-lanes -- the A/B arm that measures what a native lane buys on Hopper and
-Blackwell.
+first where it runs (sm90, sm100, and fp8 on sm120); ``mma_sync`` only the
+CUTLASS 2.x ``mma.sync`` lanes -- the A/B arm that measures what a native lane
+buys on Hopper and Blackwell.
 """
 
 from __future__ import annotations
@@ -316,10 +316,11 @@ class _CutlassNativeLane(ScaledMMLane):
 
     TMA, a warp-specialized persistent kernel and the architecture's own MMA:
     wgmma with ping-pong / cooperative warpgroups on sm90, tcgen05 with a
-    double-buffered tensor-memory accumulator on sm100 -- one tile's epilogue
-    overlaps the next tile's mainloop.  The epilogue arithmetic, the launcher
-    signatures and the per-format invariant (int8 exact; fp8 one summation order
-    for every tile) are the ``mma.sync`` lane's.
+    double-buffered tensor-memory accumulator on sm100, ``mma.sync`` under
+    ping-pong warpgroups on sm120 -- one tile's epilogue overlaps the next
+    tile's mainloop.  The epilogue arithmetic, the launcher signatures and the
+    per-format invariant (int8 exact; fp8 one summation order for every tile)
+    are the ``mma.sync`` lane's.
     """
 
     backend = "cutlass"
@@ -329,6 +330,8 @@ class _CutlassNativeLane(ScaledMMLane):
     #: ``oasr.jit.scaled_mm.NATIVE_LANE_ID[(sm, fmt)]``, spelled out so the
     #: per-call path runs no import (a test pins the two together).
     lane: ClassVar[str]
+    #: Why the lane does not run on a device of its own family.
+    unavailable: ClassVar[str] = "no native {fmt} kernel runs on this sm{sm}-family device"
 
     @classmethod
     def is_supported(cls, sm: int) -> Tuple[bool, str]:
@@ -338,10 +341,7 @@ class _CutlassNativeLane(ScaledMMLane):
             return False, f"the native lane of sm{cls.sm}, not sm{sm}"
         if native_lane_available(sm, cls.fmt):
             return True, ""
-        return False, (
-            f"no native {cls.fmt} kernel runs on this sm{sm}-family device "
-            "(tcgen05 int8 needs compute capability 10.0: CUTLASS enables it for sm_100a only)"
-        )
+        return False, cls.unavailable.format(fmt=cls.fmt, sm=sm)
 
     @classmethod
     def can_implement(
@@ -395,6 +395,10 @@ class CutlassSm100Int8Lane(_CutlassNativeLane):
     sm = 100
     fmt = "int8"
     lane = "sm100_int8_umma"
+    unavailable = (
+        "no native {fmt} kernel runs on this sm{sm}-family device "
+        "(tcgen05 int8 needs compute capability 10.0: CUTLASS enables it for sm_100a only)"
+    )
 
 
 class CutlassSm100Fp8Lane(_CutlassNativeLane):
@@ -404,6 +408,21 @@ class CutlassSm100Fp8Lane(_CutlassNativeLane):
     sm = 100
     fmt = "fp8"
     lane = "sm100_fp8_umma"
+
+
+class CutlassSm120Fp8Lane(_CutlassNativeLane):
+    """Blackwell GeForce fp8 e4m3: the TMA kernel on a large launch, ``mma.sync`` below it.
+
+    The lane keeps the 2.x fp8 lane as its companion
+    (``oasr.jit.scaled_mm._COMPANION_LANE``): both issue one ``mma.sync`` in one
+    K order, so they compute the same bits, and each call goes to whichever is
+    faster at its shape.  No int8 twin: CUTLASS's sm120 builder is f8f6f4 only.
+    """
+
+    name = "cutlass_sm120_fp8"
+    sm = 120
+    fmt = "fp8"
+    lane = "sm120_fp8_tma"
 
 
 class TorchScaledMMLane(ScaledMMLane):
@@ -469,6 +488,7 @@ _LANES: List[Type[ScaledMMLane]] = [
     CutlassSm90Fp8Lane,
     CutlassSm100Int8Lane,
     CutlassSm100Fp8Lane,
+    CutlassSm120Fp8Lane,
     CutlassSm80Int8Lane,
     CutlassSm89Fp8Lane,
     TorchIntMMLane,

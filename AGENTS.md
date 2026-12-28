@@ -150,6 +150,7 @@ set -a; source .env; set +a          # cp .env.example .env first, and edit the 
 | Transcribe (server / in-process) | `oasr transcribe audio.mp3` · `oasr transcribe audio.mp3 --ckpt-dir <dir>` |
 | Word timestamps | `oasr transcribe audio.mp3 --response-format verbose_json --timestamp-granularity word` |
 | Compile kernels ahead of time (the `nvcc` modules need no GPU) | `python -m oasr.aot --out-dir <dir> --arch "9.0a 12.0a"` (`--portable` adds the multi-architecture modules, `--list` prints the set; the CuTe-DSL kernels are added on a GPU of the architecture being built for, `--no-cute-dsl` leaves them out) · run on it with `OASR_AOT_DIR=<dir>`, and `OASR_DISABLE_JIT=1` to forbid compiling |
+| Move CUTLASS (headers + `nvidia-cutlass-dsl`) to another release | the pins and the order of checks are [`docs/kernels.md`](docs/kernels.md) § Upgrading CUTLASS; `pytest tests/kernels/test_cute_dsl_strict.py` holds the DSL kernels to the release |
 | Rank an architecture's candidate default GEMM configs from tuner measurements | `python scripts/gemm_default_config.py rank <measurements.jsonl>` (`measure` re-measures named candidates on every cell on this GPU) -- the line it argues for goes in `include/oasr/gemm/default_configs.inc` |
 | Where each kernel module would be loaded from | `oasr jit status` (`--require-prebuilt` exits 1 if anything would compile) |
 | Helm chart (`charts/oasr`) lints, renders and matches the Kubernetes schemas | `ci/check_chart.sh` (needs `helm` and `kubeconform`) |
@@ -338,7 +339,7 @@ extension cookbook for each axis.
 | `oasr/engine/vad_stage.py` | The two engine entry points: offline splitter, per-tick streaming stage |
 | `oasr/layers/` | The narrow waist; `_backend.py` holds the routing rules and `KERNEL_GAPS`; `_quantizable.py` the quantization seam |
 | `oasr/quantization/` | The ninth axis: `spec` (formats, `QuantizationSpec`), `layout` (what a model declares), `methods/` + `kernels/lanes.py` (runtime), `calibration/` + `algorithms/` (offline), `export.py` / `cli.py` (`oasr quantize`) |
-| `oasr/functionals/{quant,scaled_mm}.py`, `include/oasr/{quant,scaled_mm}/`, `oasr/jit/scaled_mm.py` | Per-token / static 8-bit quantize (int8, fp8 e4m3) and the 8-bit GEMM with its EVT dequant epilogue: CUTLASS 2.x `mma.sync` (int8 Sm80, e4m3 Sm89) everywhere, plus small-M int8 GEMV variants (`scaled_gemv.cuh`, the same bits), and the native CUTLASS 3.x lanes on sm90 (wgmma, ping-pong / cooperative) and sm100 (tcgen05) -- a *lane* is a kernel generation with its own config space, JIT module and tuning entries |
+| `oasr/functionals/{quant,scaled_mm}.py`, `include/oasr/{quant,scaled_mm}/`, `oasr/jit/scaled_mm.py` | Per-token / static 8-bit quantize (int8, fp8 e4m3) and the 8-bit GEMM with its EVT dequant epilogue: CUTLASS 2.x `mma.sync` (int8 Sm80, e4m3 Sm89) everywhere, plus small-M int8 GEMV variants (`scaled_gemv.cuh`, the same bits), and the native CUTLASS 3.x lanes on sm90 (wgmma, ping-pong / cooperative), sm100 (tcgen05) and, for fp8, sm120 (TMA around `mma.sync`, serving *beside* the 2.x lane: the same bits, the faster of the two per shape) -- a *lane* is a kernel generation with its own config space, JIT module and tuning entries |
 | `oasr/functionals/scaled_conv.py`, `include/oasr/scaled_conv/`, `oasr/jit/scaled_conv.py` | The int8 implicit-GEMM convolution of a quantized `Conv1d` / `Conv2d` (broadcast epilogue: per-channel scale vector, zero-stride bias) |
 | `oasr/jit/core.py`, `oasr/jit/env.py` | JIT specs, nvcc flags, the two keys (the JIT cache's and the source key a precompiled module is matched on) and the lifecycle: `try_load` (precompiled, then cached) → `build` → `load` |
 | `oasr/aot.py`, `oasr/jit/artifacts.py` | `gen_all_modules()` -- every module a server loads, and the one list a new kernel is registered in -- and the ahead-of-time builder; providers, their manifest and the lookup |
@@ -438,7 +439,11 @@ extension cookbook for each axis.
   `oasr/kernels/cute` or the compile site's own file) is not in the key, and the next
   process loads the kernel built for the old value. Same for calling `cute.compile`
   directly: the kernel is then compiled at every start, and under `OASR_DISABLE_JIT=1` it is
-  compiled where compiling was forbidden.
+  compiled where compiling was forbidden. What every compile is given is keyed in one
+  place instead -- `cute_dsl.compile_options` / `export_options`, each naming a setting
+  whose default the DSL has moved (`--divmod-semantics`, the launcher's `host_cpu`) --
+  and so are the DSL's own `CUTE_DSL_*` variables, for the local cache: a new option
+  goes there, not into a compile site's string.
 - **Changing `[tool.isort]` without `[tool.ruff.lint.isort]`** (or vice versa). Both sort
   imports and mirror `known_first_party` / `combine_as_imports` /
   `force_sort_within_sections`; change them together or the two tools fight and CI flaps.
@@ -648,6 +653,20 @@ extension cookbook for each axis.
   The fp8 config uses `OpMultiplyAddFastAccum` and forbids sliced K (`BK == WK`) and any
   split, so every tile sums in K order; `tests/kernels/test_scaled_mm.py::TestFp8` fails
   with the staged operator.
+- **Two fp8 tiles sharing a call at a K of part MMA steps.** "Every tile sums in K order"
+  says nothing about where a K that is not whole 32-element MMA steps leaves its remainder,
+  and the tiles disagree about it: a 2.x tile takes `K % block_k` elements *first*, so its
+  64- and 128-deep tiles differ when `K % 128` is 80 or 112 (about one output in a
+  million), and the sm120 TMA kernel takes the remainder *last*, so it differs from every
+  2.x tile at any `K % 32 == 16` (one in 50 000 at K = 1040). Either passes any tolerance
+  and makes a row depend on the M that picked its tile.
+  `oasr.jit.scaled_mm.serves_shape` leaves such a K to the tiles that place it alike -- in
+  the heuristic, in a tuning entry and in the tuner's candidates -- and
+  `tests/kernels/test_scaled_mm.py::TestFp8` and
+  `test_scaled_mm_native.py::TestCompanionLaneOnDevice` fail without it. Tiles that are to
+  share calls have their bits compared over tens of millions of outputs at a K of every
+  remainder, not at layer widths, which are all multiples of 128: the 2.x tiles had
+  disagreed since the lane was written.
 - **`torch._scaled_mm` row-wise scales with an fp16 output.** A torch / CUDA build can
   accept it and return wrong values on unit scales, silently. The fp8 torch lane runs
   tensor-wise into fp32 and dequantizes in torch.
@@ -957,7 +976,7 @@ fails on one the code reads and the table lacks.
 | `OASR_GATED_MLP_BACKEND` | Which fused gated-MLP lane: `auto` (default, prefers `cxx`) / `cxx` (the C++ CUTLASS/CuTe kernel) / `cute` (the CuTeDSL one). Separate from the switch above, which decides whether to fuse at all |
 | `OASR_RECURRENT_CUTE` | `auto` (default: the `recurrent` tuning file's path -- scalar, GEMM and its tactic, or a fused lane and tile -- for a covered shape, else the hand-timed bands) / `1` / `0` for the fused recurrent step — whether to fuse at all. `1` / `0`, and a pinned `OASR_RECURRENT_BACKEND`, bypass the tuning file |
 | `OASR_RECURRENT_BACKEND` | Which fused recurrent-step lane: `auto` (default, prefers `cxx`) / `cxx` (the C++ CUTLASS/CuTe kernel) / `cute` (the CuTeDSL one). Separate from the switch above, which decides whether to fuse at all |
-| `OASR_SCALED_MM_BACKEND` | Quantized-GEMM lane: `auto` (default: the CUTLASS lanes only, native 3.x first on sm90/sm100 -- what they cannot serve is a declared gap or a refusal, never the torch lane) / `cutlass` (the int8 and fp8 CUTLASS kernels) / `mma_sync` (the CUTLASS 2.x kernels only: the A/B arm for the native lanes) / `torch` (`torch._int_mm` / `torch._scaled_mm` + a torch epilogue). Naming one **requires** it; an unknown value is refused at the first quantized layer's bind |
+| `OASR_SCALED_MM_BACKEND` | Quantized-GEMM lane: `auto` (default: the CUTLASS lanes only, native 3.x first on sm90/sm100 and, for fp8 on sm120, beside the 2.x kernel where it is faster -- what they cannot serve is a declared gap or a refusal, never the torch lane) / `cutlass` (the int8 and fp8 CUTLASS kernels) / `mma_sync` (the CUTLASS 2.x kernels only: the A/B arm for the native lanes) / `torch` (`torch._int_mm` / `torch._scaled_mm` + a torch epilogue). Naming one **requires** it; an unknown value is refused at the first quantized layer's bind |
 | `OASR_TUNE_MODEL_FALLBACK` | `auto` (default) ranks a GEMM shape no tuning entry covers with the cost model the architecture's tuning file ships, when it ships one; `0` keeps every such shape on the default config (A/B, rollback) |
 
 **An old path kept beside its replacement**

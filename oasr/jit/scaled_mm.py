@@ -28,7 +28,10 @@ with its own config space, module and tuning entries:
     run.  Its accumulator is not exact, so batch invariance rests on the config
     space instead: no tile slices K across warps and none splits K, so every
     tile sums each output in the same order and computes the same bits
-    (``cutlass_scaled_mm_configs.h``).
+    (``cutlass_scaled_mm_configs.h``).  One thing the order does not fix is
+    where a K that is not whole 32-element MMA steps leaves its remainder, which
+    a 64-deep and a 128-deep tile can place differently; such a K is served by
+    one K depth alone (:func:`serves_shape`).
 
 * The native CUTLASS 3.x lanes (:data:`NATIVE_LANE_ID`), the default on Hopper
   and Blackwell data-center parts: TMA, a warp-specialized persistent kernel,
@@ -43,12 +46,29 @@ with its own config space, module and tuning entries:
   for ``sm_100a`` and serves compute capability 10.0 (B200) alone; B300 keeps
   the 2.x lane.
 
-**Unmeasured:** the native production sets and their shape heuristic below are
-starting points chosen without Hopper or Blackwell hardware.  They are
-compile-checked, not tuned; a measured tuning entry (``oasr tune build``)
-overrides the heuristic per shape.  The exception is small M on sm90, measured on
-an H100: there the int8 lane also builds the GEMV variants and serves M <= 2 and
-the narrow small-M bands with them (:data:`_NATIVE_GEMV_SM`).
+* The native fp8 lane of Blackwell GeForce (sm120, ``sm120_fp8_tma``): the same
+  TMA, warp-specialized, persistent kernel around the only MMA the architecture
+  has, ``mma.sync`` -- so it does not replace the ``mma.sync`` lane, it *keeps it
+  as a companion* (:data:`_COMPANION_LANE`).  Both run one instruction (16x8x32,
+  e4m3 into fp32) in one K order behind one epilogue, so at a K that is a whole
+  number of those 32-element steps every variant of either computes the same
+  bits, and a call is served by whichever is faster at its shape: a TMA tile on
+  a launch that fills the GPU (measured 0.91x the best ``mma.sync`` tile's time
+  on an RTX 5090, where a tile's epilogue hides behind the other warpgroup's
+  mainloop), the ``mma.sync`` tile below it, where the warp-specialized
+  kernel's ~1.2 us of fixed cost is the larger share
+  (:func:`_select_sm120_fp8`).  At any other K the ``mma.sync`` lane serves
+  alone: the TMA kernel puts the remainder last where ``mma.sync`` puts it first
+  (:data:`COMPANION_K_STEP`).  fp8 only: CUTLASS's sm120 builder takes the
+  f8f6f4 instruction and nothing else, so int8 stays on the 2.x lane there.
+
+**Unmeasured:** the native production sets of sm90 and sm100 and their shape
+heuristic below are starting points chosen without Hopper or Blackwell hardware.
+They are compile-checked, not tuned; a measured tuning entry (``oasr tune
+build``) overrides the heuristic per shape.  The exception is small M on sm90,
+measured on an H100: there the int8 lane also builds the GEMV variants and
+serves M <= 2 and the narrow small-M bands with them (:data:`_NATIVE_GEMV_SM`).
+The sm120 lane is measured (:data:`_NATIVE_TILES`).
 """
 
 from __future__ import annotations
@@ -96,9 +116,82 @@ NATIVE_LANE_ID: Dict[Tuple[int, str], str] = {
     (90, "fp8"): "sm90_fp8_wgmma",
     (100, "int8"): "sm100_int8_umma",
     (100, "fp8"): "sm100_fp8_umma",
+    (120, "fp8"): "sm120_fp8_tma",
 }
 
 _NATIVE_LANE_KEY = {lane: key for key, lane in NATIVE_LANE_ID.items()}
+
+#: A native lane that keeps its family's ``mma.sync`` lane beside it instead of
+#: replacing it: ``{native lane: the mma.sync lane it also serves with}``.
+#:
+#: Only where the two compute the **same bits**, which is what lets one call go
+#: to either: on sm120 the TMA kernel and the 2.x kernel issue the same
+#: ``mma.sync`` (16x8x32, e4m3 -> fp32) in the same K order and share the
+#: epilogue's arithmetic (``tests/kernels/test_scaled_mm_native.py`` compares
+#: every variant of one with every variant of the other, byte for byte).  Not on
+#: sm90 or sm100: wgmma and tcgen05 accumulate differently from ``mma.sync``, so
+#: there a mix per shape would make a row's value depend on the batch it came in.
+_COMPANION_LANE: Dict[str, str] = {
+    "sm120_fp8_tma": "sm89_fp8_mma",
+}
+
+#: The K elements one fp8 ``mma.sync`` adds to the fp32 accumulator (16x8x32).
+#:
+#: An fp8 sum's rounding depends on which elements share a step, so "every tile
+#: sums in K order" holds only for tiles that also cut K into the *same* steps.
+#: At a K of whole steps every kernel does.  At ``K % 32 == 16`` -- the operand
+#: contract is ``K % 16`` -- the remainder has to go somewhere, and where it goes
+#: differs:
+#:
+#: * a 2.x tile takes it **first**: its leading K tile holds ``K % block_k``
+#:   elements, so the steps after it start at that offset.  A 64-deep and a
+#:   128-deep tile then agree when the two remainders are the same number
+#:   (``K % 128 < 64``) and differ when they are not: 13 to 68 of 67 M outputs
+#:   in the last bit at K = 80, 112, 208, 240 and 336, measured, and none at
+#:   K = 16, 48, 144, 176, 272, 304;
+#: * the sm120 TMA kernel takes it **last**, so it differs from every 2.x tile:
+#:   91 to 1417 of 67 M outputs at K = 144 to 1040.
+#:
+#: Rare enough to pass any tolerance and exactly the batch dependence a row must
+#: not have -- M picks the tile -- so :func:`serves_shape` hands such a K to one
+#: class of tile only.
+COMPANION_K_STEP = 32
+
+
+def _remainder_refusal(cfg: "AnyScaledMmConfig", k: int) -> Optional[str]:
+    """Why *cfg* may not serve depth *k* beside the other tiles of its call, or ``None``.
+
+    Only fp8 at a K of part MMA steps is ever refused (:data:`COMPANION_K_STEP`;
+    int8 accumulates exactly).  There the tiles that serve are the ones that
+    place the remainder as the lane's deepest ``mma.sync`` K tile does
+    (:data:`_FP8_REMAINDER_K_TILE`): every 128-deep 2.x tile, a 64-deep one
+    while ``K % 128 < 64``, and no tile of a native lane that serves beside them.
+    A native lane that serves alone (sm90, sm100) has one K-tile depth, so all
+    of its tiles agree and none is refused.
+    """
+    k = int(k)
+    if isinstance(cfg, ScaledGemvConfig) or not cfg.fp8 or k % COMPANION_K_STEP == 0:
+        return None
+    if cfg.lane in _COMPANION_LANE:
+        return f"is a native tile and K={k} is not a multiple of {COMPANION_K_STEP}"
+    if is_native_lane_id(cfg.lane) or k % cfg.block_k == k % _FP8_REMAINDER_K_TILE:
+        return None
+    return (
+        f"is {cfg.block_k} deep and K={k} leaves it another remainder than a "
+        f"{_FP8_REMAINDER_K_TILE}-deep tile"
+    )
+
+
+def serves_shape(cfg: "AnyScaledMmConfig", k: int) -> bool:
+    """Whether *cfg* may serve a GEMM of depth *k*.
+
+    The tiles one call may be served with must compute the same bits, or a row's
+    value follows the M that picked its tile.  This is the predicate that keeps
+    them to such a set (:func:`_remainder_refusal`); the shape heuristic, a
+    tuning entry and the tuner's candidates all ask it.
+    """
+    return _remainder_refusal(cfg, k) is None
+
 
 #: The compute capabilities a native lane runs on, where narrower than its SM
 #: family.  tcgen05 ``kind::i8`` is enabled by CUTLASS for ``sm_100a`` /
@@ -182,6 +275,7 @@ class ScaledMmConfig:
 _NATIVE_SCHEDULES = {
     90: {"pingpong": "kPingpong", "cooperative": "kCooperative"},
     100: {"1sm": "k1Sm", "2sm": "k2Sm"},
+    120: {"pingpong": "kPingpong"},
 }
 
 _SCHEDULE_TAG = {"pingpong": "pp", "cooperative": "coop", "1sm": "1sm", "2sm": "2sm"}
@@ -189,11 +283,12 @@ _SCHEDULE_TAG = {"pingpong": "pp", "cooperative": "coop", "1sm": "1sm", "2sm": "
 
 @dataclass(frozen=True)
 class NativeScaledMmConfig:
-    """One native (CUTLASS 3.x) 8-bit tile configuration on sm90 or sm100.
+    """One native (CUTLASS 3.x) 8-bit tile configuration on sm90, sm100 or sm120.
 
     ``block_m`` is the MMA tile's M -- for the 2-SM sm100 schedule the CTA pair's
     combined extent.  ``schedule``: ``pingpong`` / ``cooperative`` (sm90),
-    ``1sm`` / ``2sm`` (sm100).  Data-parallel only: no Stream-K, no split-K.
+    ``1sm`` / ``2sm`` (sm100), ``pingpong`` (sm120).  Data-parallel only: no
+    Stream-K, no split-K.
     """
 
     sm: int
@@ -480,9 +575,22 @@ _STREAMK_PRODUCTION: Tuple[ScaledMmConfig, ...] = (
 )
 
 
+#: The K-tile depth whose remainder placement serves an fp8 K of part MMA steps
+#: (:func:`_remainder_refusal`): the deepest of the set below.  The 128-deep
+#: tiles and not the 64-deep ones, because the three of them include the
+#: small-M tiles: measured at such K against what the unrestricted heuristic
+#: picked (42 points, N = 256-4096, RTX 5090, 2026-12-28), they cost nothing up
+#: to M = 64, 1.03x at 256, 1.16x at 1024 and 1.3-1.4x from 4096 (worst 1.58x) --
+#: their largest tile is 64 x 64 -- where the five 64-deep tiles would cost a
+#: decode step 1.4x, and latency is what a streaming server is judged by.  No
+#: shipped architecture has such a layer, so today the price is paid by none.
+_FP8_REMAINDER_K_TILE = 128
+
 #: The fp8 production set (fast accumulation, ``block_k == warp_k``: no K is
 #: sliced across warps, so every tile sums in the same order -- see the module
-#: docstring).  Chosen from a sweep of 16 such tiles over 18 shapes (Conformer,
+#: docstring -- and, at a K of part MMA steps, only the tiles that also place
+#: its remainder alike serve it: :func:`serves_shape`).  Chosen from a sweep of
+#: 16 such tiles over 18 shapes (Conformer,
 #: Whisper-large, Nemotron, Qwen2-7B; M from 1 to 16384) on an RTX 5090,
 #: graph-captured, 2026-10-21: these eight are within 0.9 % of the best of all
 #: sixteen at every point, and the shape heuristic below picks within 5 % of the
@@ -525,6 +633,17 @@ def _buildable(cfg: Union[ScaledMmConfig, ScaledGemvConfig], sm: int) -> bool:
 #: cooperative tiles for large M and N.  sm100: 1-SM tcgen05 tiles up to 128
 #: rows, and 2-SM (CTA-pair) tiles of 256 rows for large M, each SM then loading
 #: half of B.  **Not measured on either architecture** (see the module docstring).
+#:
+#: sm120 (fp8 only): two ping-pong tiles, **measured**.  Seventeen native
+#: candidates -- 16 to 256 rows, 64 to 256 columns, ping-pong and cooperative, 64-
+#: and 128-deep K tiles -- against the eight ``mma.sync`` tiles on 23 layer shapes
+#: of five architectures (U2++, Whisper-tiny and -large, Nemotron, Qwen2-7B) at
+#: M = 1 to 16384, with the tuner's protocol, on an RTX 5090 (2026-12-27).  A
+#: native tile wins only on a large launch (:func:`_select_sm120_fp8`), and
+#: there the better of these two is within 2 % of the best of all seventeen
+#: (0.1 % geomean): cooperative, the 64-deep K tiles and the tiles under 64 rows
+#: were never ahead.  Below that the ``mma.sync`` tiles serve
+#: (:data:`_COMPANION_LANE`), so the lane needs no small tile of its own.
 _NATIVE_TILES: Dict[int, Tuple[Tuple[int, int, int, int, str], ...]] = {
     90: (
         (64, 64, 1, 1, "pingpong"),
@@ -542,6 +661,10 @@ _NATIVE_TILES: Dict[int, Tuple[Tuple[int, int, int, int, str], ...]] = {
         (256, 128, 2, 1, "2sm"),
         (256, 256, 2, 1, "2sm"),
     ),
+    120: (
+        (64, 128, 1, 1, "pingpong"),
+        (128, 128, 1, 1, "pingpong"),
+    ),
 }
 
 
@@ -553,6 +676,8 @@ def _native_buildable(cfg: NativeScaledMmConfig) -> bool:
     """
     if cfg.schedule not in _NATIVE_SCHEDULES.get(cfg.sm, {}):
         return False
+    if cfg.sm == 120:
+        return _sm120_buildable(cfg)
     if cfg.block_k != 128 or cfg.block_n % 16 or cfg.block_n > 256:
         return False
     if cfg.schedule == "pingpong":
@@ -569,6 +694,31 @@ def _native_buildable(cfg: NativeScaledMmConfig) -> bool:
         and cfg.cluster_m % 2 == 0
         and (cfg.block_n <= 128 or cfg.block_n % 64 == 0)
     )
+
+
+#: Shared memory of an sm120 CTA (``cutlass::arch::sm120_smem_capacity_bytes``).
+_SM120_SMEM_BYTES = 101376
+
+#: What the sm120 predicate leaves of it for the epilogue: two 64 x 32 output
+#: sub-tiles and the broadcast leaves' rows, 11 KiB at the widest tile.
+_SM120_EPILOGUE_BYTES = 16 * 1024
+
+
+def _sm120_buildable(cfg: NativeScaledMmConfig) -> bool:
+    """``_native_buildable`` for sm120: the config's asserts and the builder's stage count.
+
+    fp8, no cluster, a ping-pong tile of 64 or 128 rows with N in the epilogue's
+    32-column sub-tiles.  And the mainloop asserts two pipeline stages of A and
+    B in what the epilogue leaves of shared memory, which is what refuses
+    128 x 256: 48 KiB of operands a stage, where 64 x 256 (40) and 128 x 128
+    (32) fit two.
+    """
+    if not cfg.fp8 or (cfg.cluster_m, cfg.cluster_n) != (1, 1) or cfg.block_k != 128:
+        return False
+    if cfg.block_m not in (64, 128) or cfg.block_n % 32 or not 32 <= cfg.block_n <= 256:
+        return False
+    stage = (cfg.block_m + cfg.block_n) * cfg.block_k
+    return 2 * stage + _SM120_EPILOGUE_BYTES <= _SM120_SMEM_BYTES
 
 
 def _check_fmt(fmt: str) -> str:
@@ -598,10 +748,10 @@ def _device_capability() -> Tuple[int, int]:
 def native_lane_available(sm: int, fmt: str = "int8") -> bool:
     """Whether *sm*'s native *fmt* lane exists and runs on this device.
 
-    A family without one (everything but 90 and 100) says no, and so does any
-    family this device is not (nothing native runs here, so the default stays
-    ``mma.sync``); so does int8 on an sm100-family device other than compute
-    capability 10.0 (:data:`_NATIVE_CAPABILITIES`).
+    A family without one (everything but 90, 100 and, for fp8, 120) says no, and
+    so does any family this device is not (nothing native runs here, so the
+    default stays ``mma.sync``); so does int8 on an sm100-family device other
+    than compute capability 10.0 (:data:`_NATIVE_CAPABILITIES`).
     """
     from .core import sm_family
 
@@ -654,6 +804,23 @@ def _resolve_lane(sm: int, fmt: str, lane: Optional[str]) -> str:
     return lane
 
 
+def companion_lane(lane: str) -> Optional[str]:
+    """The ``mma.sync`` lane *lane* also serves with (:data:`_COMPANION_LANE`), or ``None``."""
+    return _COMPANION_LANE.get(lane)
+
+
+def served_lanes(sm: int | None = None, fmt: str = "int8") -> List[str]:
+    """The lanes an unqualified *fmt* call on *sm* is served from: the default, then its companion.
+
+    One lane everywhere but sm120 fp8, whose two each hold a module a server
+    loads -- what an ahead-of-time build and a tuning prebuild must both compile.
+    """
+    sm = _get_target_sm() if sm is None else int(sm)
+    lane = default_lane(sm, fmt)
+    companion = _COMPANION_LANE.get(lane)
+    return [lane] if companion is None else [lane, companion]
+
+
 def quant_n_alignment(lane: str) -> int:
     """N alignment the fused quantizing launch of *lane* needs (the functional unfuses below it)."""
     return NATIVE_QUANT_N_ALIGNMENT if is_native_lane_id(lane) else N_ALIGNMENT
@@ -682,12 +849,35 @@ def get_production_configs(
     """``{compile_name: config}`` for every *fmt* production variant of *lane* on *sm*.
 
     *lane* defaults to :func:`default_lane` -- the native lane on a Hopper or
-    Blackwell data-center device, the ``mma.sync`` lane elsewhere.
+    Blackwell device (fp8 only on Blackwell GeForce), the ``mma.sync`` lane
+    elsewhere.  A native lane with a companion is served from more than this
+    set: :func:`selectable_configs`.
     """
     sm = _get_target_sm() if sm is None else int(sm)
     fmt = _check_fmt(fmt)
     lane = _resolve_lane(sm, fmt, lane)
     return {cfg.compile_name: cfg for cfg in _production_configs(sm, fmt, lane)}
+
+
+def selectable_configs(
+    sm: int | None = None, fmt: str = "int8", lane: Optional[str] = None
+) -> Dict[str, AnyScaledMmConfig]:
+    """``{compile_name: config}`` of every variant a call on *lane* may be served with.
+
+    The lane's own production set (:func:`get_production_configs`, what its JIT
+    module holds) and, where it keeps one, its companion lane's
+    (:data:`_COMPANION_LANE`) -- the candidates the shape heuristic and a tuning
+    entry choose among, and the ones a tuning build measures.  Each config still
+    names the lane whose module exports it (``cfg.lane``).
+    """
+    sm = _get_target_sm() if sm is None else int(sm)
+    fmt = _check_fmt(fmt)
+    lane = _resolve_lane(sm, fmt, lane)
+    configs = dict(get_production_configs(sm, fmt, lane))
+    companion = _COMPANION_LANE.get(lane)
+    if companion is not None:
+        configs.update(get_production_configs(sm, fmt, companion))
+    return configs
 
 
 @functools.lru_cache(maxsize=None)
@@ -765,6 +955,51 @@ def _select_native(
     return by_size[-1]
 
 
+#: The deepest K an sm120 TMA tile serves.  Its gain is the epilogue it hides
+#: behind the other warpgroup's mainloop, a share of the tile's life that shrinks
+#: as K grows: 14-18 % at K = 256-384, 9 % at 1024, 6 % at 1280, 3-5 % at
+#: 3584-4096.  Past that it was measured on two layers only -- parity at K = 5120
+#: (0.99-1.01x the best ``mma.sync`` tile) and 2.5 % at 18944 -- which is not
+#: enough to carry the rule there.
+_SM120_MAX_K = 4096
+
+#: From this K the 128 x 128 tile is the larger launch's; at K = 256 it lost to
+#: 64 x 128 at every M (a 128-row tile's epilogue is twice what the other
+#: warpgroup's two K iterations cover).
+_SM120_TALL_TILE_MIN_K = 384
+
+
+def _select_sm120_fp8(
+    m: int, n: int, k: int, num_sms: int, built: Dict[str, AnyScaledMmConfig]
+) -> Optional[NativeScaledMmConfig]:
+    """The sm120 TMA tile for ``[m, k] @ [n, k]ᵀ``, or ``None`` where ``mma.sync`` serves.
+
+    A TMA tile is the persistent kernel's: an SM takes one output tile after
+    another, and from the second on a tile's epilogue runs under the next one's
+    mainloop.  That pays once every SM has several tiles to chain -- measured
+    from 4.5 CTAs of the 64 x 128 tile per SM, 6.3 M outputs on the 170 SMs of an
+    RTX 5090 -- and not before, where the warp-specialized launch's ~1.2 us of
+    fixed cost is the larger share: the best of seventeen TMA candidates, 16-row
+    tiles among them, took 1.3x the ``mma.sync`` tile's time at M <= 64 and 1.07x
+    at M = 1024.  On the 57 measured points this serves, its pick is 0.91x the
+    best ``mma.sync`` tile (geomean; never above 1.00x) and 0.85x the
+    ``mma.sync`` heuristic's; a tuning entry decides a shape it gets wrong,
+    either way, since both lanes' tiles are its to name.
+    """
+    tiles = sorted(
+        (c for c in built.values() if isinstance(c, NativeScaledMmConfig)),
+        key=lambda c: c.block_m * c.block_n,
+    )
+    wide, tall = tiles[0], tiles[-1]
+    if not serves_shape(wide, k):
+        return None  # the two lanes would round this K differently
+    if k > _SM120_MAX_K or 2 * _ctas(m, n, wide) < 9 * num_sms:
+        return None
+    if k >= _SM120_TALL_TILE_MIN_K and _ctas(m, n, tall) >= 5 * num_sms:
+        return tall
+    return wide
+
+
 @functools.lru_cache(maxsize=4096)
 def _select(
     m: int, n: int, k: int, sm: int, num_sms: int, fmt: str = "int8", lane: Optional[str] = None
@@ -776,12 +1011,18 @@ def _select(
             gemv = _native_gemv_pick(m, n, k, num_sms)
             if gemv is not None:
                 return built[replace(gemv, sm=sm).compile_name]
+        companion = _COMPANION_LANE.get(lane)
+        if companion is not None:
+            native = _select_sm120_fp8(m, n, k, num_sms, built)
+            return native if native is not None else _select(m, n, k, sm, num_sms, fmt, companion)
         return _select_native(m, n, num_sms, built)
     if fmt == "int8":
         return _select_int8(m, n, k, num_sms, built)
-    # fp8: the largest data-parallel tile that still launches half a wave of CTAs.
+    # fp8: the largest data-parallel tile that still launches half a wave of CTAs,
+    # among the tiles that may serve this K beside each other (all of them when K
+    # is whole MMA steps or leaves every tile one remainder).
     by_area = sorted(
-        (c for c in built.values() if not c.stream_k),
+        (c for c in built.values() if not c.stream_k and serves_shape(c, k)),
         key=lambda c: c.block_m * c.block_n,
         reverse=True,
     )
@@ -809,6 +1050,25 @@ def _process_num_sms() -> int:
     return _num_sms(torch.cuda.current_device())
 
 
+def _heuristic(
+    op: str, m: int, n: int, k: int, sm: int, num_sms: int, lane: str
+) -> AnyScaledMmConfig:
+    """The shape heuristic's pick for *op* on *lane*: what the tuning sentinel resolves to.
+
+    :func:`_select`, except a quantizing launch a native tile could not store
+    on a lane that keeps a companion: the 8-bit TMA store needs ``N % 16``,
+    the companion's launcher fuses the quantize at ``N % 8``, and a native tile
+    would run the unfused pair there -- a second launch and an fp round trip
+    of the output through global memory.
+    """
+    fmt = op_format(op)
+    cfg = _select(m, n, k, sm, num_sms, fmt, lane)
+    companion = _COMPANION_LANE.get(lane)
+    if companion is not None and is_quant_op(op) and n % quant_n_alignment(cfg.lane):
+        return _select(m, n, k, sm, num_sms, fmt, companion)
+    return cfg
+
+
 def heuristic_config(
     m: int,
     n: int,
@@ -817,12 +1077,21 @@ def heuristic_config(
     num_sms: int | None = None,
     fmt: str = "int8",
     lane: Optional[str] = None,
+    op: Optional[str] = None,
 ) -> AnyScaledMmConfig:
-    """The shape heuristic's pick, ignoring the tuning DB (what a build measures against)."""
+    """The shape heuristic's pick, ignoring the tuning DB (what a build measures against).
+
+    *op* names the launch where it matters (``scaled_mm_quant`` /
+    ``scaled_mm_fp8_quant``: see :func:`_heuristic`); the fp-output one otherwise.
+    """
     sm = _process_sm() if sm is None else int(sm)
     num_sms = _process_num_sms() if num_sms is None else int(num_sms)
     fmt = _check_fmt(fmt)
-    return _select(int(m), int(n), int(k), sm, num_sms, fmt, _resolve_lane(sm, fmt, lane))
+    if op is None:
+        op = FORMAT_OPS[fmt][0]
+    elif op_format(op) != fmt:
+        raise ValueError(f"op {op!r} is a {op_format(op)} launch, not {fmt}")
+    return _heuristic(op, int(m), int(n), int(k), sm, num_sms, _resolve_lane(sm, fmt, lane))
 
 
 def select_config(
@@ -844,8 +1113,11 @@ def select_config(
     tiles on five architectures' shapes); for fp8 the largest data-parallel tile
     that still launches at least half a wave of CTAs, else the smallest; for a
     native lane :func:`_select_native`, after the small-M GEMV where the lane
-    builds one (:func:`_native_gemv_pick`).  *lane* defaults to :func:`default_lane`;
-    an entry naming another lane's config is warned about once and skipped.
+    builds one (:func:`_native_gemv_pick`); for sm120's, which keeps the fp8
+    ``mma.sync`` lane as its companion, a TMA tile on a large launch and the
+    ``mma.sync`` pick below it (:func:`_select_sm120_fp8`).  *lane* defaults to
+    :func:`default_lane`; an entry naming a config of a lane that is neither it
+    nor its companion is warned about once and skipped.
 
     A function of shape, device and the tuning-DB snapshot alone — never of
     capture state (AGENTS.md rule 11) — so an eager call and a graph replay of a
@@ -1170,8 +1442,15 @@ def _region(rules: List[_Rule], m: int) -> Optional[_Rule]:
     return None
 
 
-def _unusable_reason(op: str, choice, sm: int, lane: Optional[str] = None) -> Optional[str]:
-    """Why *choice* cannot be dispatched for *op* on *sm*'s *lane* (``None``: it can)."""
+def _unusable_reason(
+    op: str, choice, sm: int, lane: Optional[str] = None, k: Optional[int] = None
+) -> Optional[str]:
+    """Why *choice* cannot be dispatched for *op* on *sm*'s *lane* (``None``: it can).
+
+    *k* is the signature's depth where the caller has one: at an fp8 K of part
+    MMA steps only the tiles that place its remainder alike serve
+    (:func:`serves_shape`).
+    """
     if choice == HEURISTIC_ID:
         return None
     if not isinstance(choice, (ScaledMmConfig, NativeScaledMmConfig, ScaledGemvConfig)):
@@ -1180,13 +1459,13 @@ def _unusable_reason(op: str, choice, sm: int, lane: Optional[str] = None) -> Op
     if choice.fmt != fmt:
         return f"is a {choice.fmt} config, not {fmt}"
     lane = _resolve_lane(sm, fmt, lane)
-    if choice.lane != lane:
+    if choice.lane != lane and choice.lane != _COMPANION_LANE.get(lane):
         return f"belongs to lane {choice.lane}, not {lane}"
-    if get_production_configs(sm, fmt, lane).get(choice.compile_name) != choice:
-        return f"is not in sm{sm}'s {lane} production set"
+    if get_production_configs(sm, fmt, choice.lane).get(choice.compile_name) != choice:
+        return f"is not in sm{sm}'s {choice.lane} production set"
     if is_quant_op(op) and choice.stream_k:
         return "is Stream-K, which the quantizing launcher does not build"
-    return None
+    return None if k is None else _remainder_refusal(choice, k)
 
 
 def _note_unusable(tier: str, op: str, n: int, k: int, cid: str, reason: str, sm: int) -> None:
@@ -1221,7 +1500,7 @@ def _lookup(op: str, m: int, n: int, k: int, sm: int, lane: Optional[str] = None
         if rule is None:  # above every bounded region: never measured there
             continue
         _, cid, choice = rule
-        reason = _unusable_reason(op, choice, sm, lane)
+        reason = _unusable_reason(op, choice, sm, lane, k)
         if reason is None:
             return tier, choice
         _note_unusable(tier, op, n, k, cid, reason, sm)
@@ -1233,16 +1512,16 @@ def _resolve(
 ) -> AnyScaledMmConfig:
     from oasr.tune.database import record_tier
 
-    fmt, family = op_format(op), op_family(op)
+    family = op_family(op)
     hit = _lookup(op, m, n, k, sm, lane)
     if hit is not None:
         tier, choice = hit
         record_tier(family, op, tier)
         if isinstance(choice, (ScaledMmConfig, NativeScaledMmConfig, ScaledGemvConfig)):
             return choice
-        return _select(m, n, k, sm, num_sms, fmt, lane)  # the heuristic sentinel
-    record_tier(family, op, "heuristic")
-    return _select(m, n, k, sm, num_sms, fmt, lane)
+    else:
+        record_tier(family, op, "heuristic")
+    return _heuristic(op, m, n, k, sm, num_sms, lane)  # no entry, or its heuristic sentinel
 
 
 def _memoise(key: tuple, op: str, m, n, k, sm, num_sms, lane) -> AnyScaledMmConfig:
@@ -1285,7 +1564,9 @@ def signature_tier(
     sm = _process_sm() if sm is None else int(sm)
     for tier, table in _tier_views(sm, op_family(op)):
         rules = table.get((op, int(N), int(K)))
-        if rules and any(_unusable_reason(op, choice, sm, lane) is None for _, _, choice in rules):
+        if rules and any(
+            _unusable_reason(op, choice, sm, lane, int(K)) is None for _, _, choice in rules
+        ):
             return tier
     return None
 
@@ -1389,6 +1670,7 @@ NATIVE_MODULE_NAME = {
     "sm90_fp8_wgmma": "scaled_mm_fp8_sm90",
     "sm100_int8_umma": "scaled_mm_sm100",
     "sm100_fp8_umma": "scaled_mm_fp8_sm100",
+    "sm120_fp8_tma": "scaled_mm_fp8_sm120",
 }
 
 
@@ -1415,6 +1697,15 @@ def gen_scaled_mm_module(fmt: str = "int8", lane: Optional[str] = None) -> JitSp
     return gen_jit_spec(module_name(fmt, lane), sources, gencode_target=gencode)
 
 
+def gen_scaled_mm_modules(fmt: str = "int8") -> List[JitSpec]:
+    """The modules an unqualified *fmt* call is served from on this device (:func:`served_lanes`)."""
+    return [gen_scaled_mm_module(fmt, lane) for lane in served_lanes(fmt=fmt)]
+
+
 def gen_scaled_mm_fp8_modules() -> List[JitSpec]:
-    """The fp8 module, or nothing on an SM with no fp8 lane (for the AOT list)."""
-    return [gen_scaled_mm_module("fp8")] if lane_available(_get_target_sm(), "fp8") else []
+    """The fp8 modules a server loads (for the AOT list): none on an SM with no fp8 lane.
+
+    The default lane's, and its companion lane's where it keeps one: on sm120 a
+    call is served from either.
+    """
+    return gen_scaled_mm_modules("fp8") if lane_available(_get_target_sm(), "fp8") else []

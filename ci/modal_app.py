@@ -185,7 +185,7 @@ def _cutlass_ref() -> str:
     Read from the *index*, not the working tree, so it is right whether or not
     the submodule is checked out — which matters because the whole point is that
     CI no longer checks it out.  ``OASR_MODAL_CUTLASS_REF`` overrides; the
-    literal is the v4.6.1 tag the JIT cache key stamps
+    literal is the v4.9.0 tag the JIT cache key stamps
     (``oasr/jit/attention.py::MIN_CUTEDSL_VERSION`` and the pinned
     ``nvidia-cutlass-dsl`` wheel are versioned with it).
     """
@@ -203,7 +203,7 @@ def _cutlass_ref() -> str:
             return out[2]
     except Exception:
         pass
-    return "e05f953a5b3d38adc240df2ff928e0421c2abba3"  # v4.6.1
+    return "0383f97e16189dd5872503395e2f9be7dcf26c3f"  # v4.9.0
 
 
 CUTLASS_REF = _cutlass_ref()
@@ -307,7 +307,7 @@ image = (
         # kernels against one release while tracing them on another is testing a
         # combination nobody runs.  Floor lives in
         # oasr/jit/attention.py::MIN_CUTEDSL_VERSION.
-        "nvidia-cutlass-dsl==4.6.1",
+        "nvidia-cutlass-dsl==4.9.0",
         "pytest==9.2.0",
     )
     # `pip install -e . --no-build-isolation` below needs pyproject's

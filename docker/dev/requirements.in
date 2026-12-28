@@ -47,9 +47,10 @@ safetensors
 sentencepiece
 tokenizers
 # The CuTeDSL half of CUTLASS, in step with the 3rdparty/cutlass submodule
-# (v4.6.1) as CI pins it.  It requires protobuf 6, which is what holds
-# grpcio-tools below to a protobuf-6 release.
-nvidia-cutlass-dsl==4.6.1
+# (v4.9.0) as CI pins it.  Since 4.9 it no longer requires protobuf (its
+# profiler moved to nvidia-cutlass-dsl-tools), so nothing here ties the
+# protobuf line to it.
+nvidia-cutlass-dsl==4.9.0
 
 # ---- [build-system] requires ------------------------------------------------------
 # `pip install -e . --no-build-isolation` finds these in the environment rather

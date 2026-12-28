@@ -23,7 +23,7 @@ directory per module and wipes it when its ``meta.json`` no longer matches.
 An edit therefore leaves the old key for ``oasr jit prune`` rather than
 deleting objects another process may be about to load.
 
-**What a kernel is** decides both keys, and it is four things:
+**What a kernel is** decides both keys, and it is five things:
 
 * *its sources*: every file under ``oasr/kernels/cute`` and the module that
   compiles the family (the descriptors and options it passes are part of what
@@ -33,6 +33,12 @@ deleting objects another process may be about to load.
   is keyed on;
 * *its target*: ``sm_120a``, named to the compiler explicitly
   (:func:`compile_options`), so OASR's device and the DSL's agree;
+* *how it is compiled*: the options every compile is given and how its
+  launcher is exported (:func:`compile_options`, :func:`export_options`).
+  Each names a setting whose default the DSL has moved between releases.  The
+  JIT cache also keys the DSL's own environment (``CUTE_DSL_*``), which the DSL
+  applies on top of those options; a provider is matched on what OASR
+  declares, as an ``nvcc`` module's is;
 * *the compiler stack*: every installed ``nvidia-cutlass-dsl*`` distribution
   and TVM-FFI.  The JIT cache also keys their ``RECORD`` (a rebuilt wheel of
   one version is another compiler); a provider is matched on names and
@@ -50,6 +56,7 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import re
 import sys
 import sysconfig
@@ -70,6 +77,7 @@ __all__ = [
     "cached_kernels",
     "compile_options",
     "compile_target",
+    "export_options",
     "forget",
     "forget_sources",
     "kernel_name",
@@ -142,8 +150,30 @@ def compile_target() -> str:
     return f"sm_{major}{minor}{'a' if major >= 9 else ''}"
 
 
+#: What every kernel is compiled with besides its target, and part of both keys.
+#:
+#: ``--divmod-semantics`` is named because its default is moving: CuTe DSL 4.9
+#: began taking signed ``%`` (and floating ``%`` and ``//``) to Python's
+#: semantics, and a compile that says nothing keeps the old lowering and warns
+#: at every site it cannot prove unaffected.  The kernels take ``%`` of
+#: non-negative indices only, so both semantics compute the same values;
+#: ``legacy`` keeps the instructions they were measured with, and says so.
+_COMPILE_FLAGS = "--enable-tvm-ffi --divmod-semantics=legacy"
+
+#: ``platform.machine() -> the CPU an exported launcher is compiled for``.
+#:
+#: A kernel's object is a cubin and the host code that launches it, and the DSL
+#: compiles that host code for the CPU it is running on unless told otherwise
+#: (``export_to_c(host_cpu=...)``, since 4.9): built where AVX is available it
+#: uses it, and faults on a CPU without.  A provider is built on one machine
+#: and loaded on others, and the JIT cache's objects are what a provider is
+#: copied from, so every export names the baseline of its architecture.  The
+#: cubin is the same either way.
+_EXPORT_HOST_CPU = {"x86_64": "x86-64"}
+
+
 def compile_options(*, export: bool = False) -> Dict[str, Any]:
-    """Keyword arguments for ``cute.compile``: TVM-FFI, and the target by name.
+    """Keyword arguments for ``cute.compile``: :data:`_COMPILE_FLAGS`, and the target by name.
 
     Every compile site passes these, so the object a site exports is the one
     :class:`CuteDslJitSpec` keyed.  ``--gpu-arch`` at the device's own
@@ -153,10 +183,46 @@ def compile_options(*, export: bool = False) -> Dict[str, Any]:
     so the DSL's execution engine is work nothing uses -- and the object is the
     same without it.
     """
-    options: Dict[str, Any] = {"options": f"--enable-tvm-ffi --gpu-arch={compile_target()}"}
+    options: Dict[str, Any] = {"options": f"{_COMPILE_FLAGS} --gpu-arch={compile_target()}"}
     if export:
         options["no_jit_engine"] = True
     return options
+
+
+def export_options() -> Dict[str, Any]:
+    """Keyword arguments for ``export_to_c``: the launcher's CPU (:data:`_EXPORT_HOST_CPU`)."""
+    cpu = _EXPORT_HOST_CPU.get(platform.machine())
+    return {"host_cpu": cpu} if cpu else {}
+
+
+def _declared_settings() -> str:
+    """What OASR asks of every compile and export: the part of both keys no kernel owns."""
+    return json.dumps({"compile": _COMPILE_FLAGS, "export": export_options()}, sort_keys=True)
+
+
+def _dsl_environment() -> str:
+    """Every ``CUTE_DSL_*`` setting of this process: part of the JIT cache's key.
+
+    The DSL applies its environment on top of the options a compile is given:
+    the optimisation level and passes (``CUTE_DSL_COMPILER_OPT``), assertions,
+    line info, which pipeline lowers the kernel
+    (``CUTE_DSL_USE_EXTENSION_COMPILER``).  A kernel compiled under one is
+    another kernel.  All of them are keyed, not the ones known to matter: a
+    variable that changes only what is printed or kept costs a second copy of
+    an object, where one that changes the code and is not keyed costs a stale
+    kernel that nothing reports -- and a variable such as ``CUTE_DSL_KEEP``
+    acts only when a kernel is compiled, which a cache hit would skip.
+    ``CUTE_DSL_ARCH`` is the exception: it is the target, keyed by name.
+
+    Not part of a provider's key, like ``OASR_EXTRA_CUDAFLAGS`` for an ``nvcc``
+    module: a provider is matched on what OASR declares.
+    """
+    settings = sorted(
+        (name, value)
+        for name, value in os.environ.items()
+        if name.startswith(("CUTE_DSL_", "CUTE_EXPERIMENTAL_DSL_")) and name != "CUTE_DSL_ARCH"
+    )
+    return "\n".join(f"{name}={value}" for name, value in settings)
 
 
 def _sanitize(name: str) -> str:
@@ -304,19 +370,37 @@ class CuteDslJitSpec(KernelSpec):
 
     def source_key(self, headers: Optional[bytes] = None) -> str:
         h = hashlib.sha256(b"oasr-cute-source-key-1")
-        for part in (_FORMAT, self.name, self.target, self._digest() or "", _stack_versions()):
+        for part in (
+            _FORMAT,
+            self.name,
+            self.target,
+            _declared_settings(),
+            self._digest() or "",
+            _stack_versions(),
+        ):
             h.update(part.encode())
             h.update(b"\0")
         return h.hexdigest()[:16]
 
     def _content_hash(self, headers: Optional[bytes] = None) -> str:
-        """The JIT cache's key: the family's sources, the target and the compiler stack.
+        """The JIT cache's key: the family's sources, the target, how it is compiled, the stack.
 
         Not the kernel: every specialization built from one set of sources by
-        one compiler shares a directory, and is a file in it.
+        one compiler under one set of settings shares a directory, and is a
+        file in it.  Stricter than :meth:`source_key`, like an ``nvcc``
+        module's: the DSL's environment is here and not there
+        (:func:`_dsl_environment`).
         """
         h = hashlib.sha256()
-        for part in (_FORMAT, self.module, self.target, self._digest() or "", _stack_fingerprint()):
+        for part in (
+            _FORMAT,
+            self.module,
+            self.target,
+            _declared_settings(),
+            _dsl_environment(),
+            self._digest() or "",
+            _stack_fingerprint(),
+        ):
             h.update(part.encode())
             h.update(b"\0")
         return h.hexdigest()[:16]
@@ -348,7 +432,7 @@ class CuteDslJitSpec(KernelSpec):
     def _export(self, staging: str) -> None:
         """Compile and write the object to *staging* (:func:`locked_compile` publishes it)."""
         compiled = self._compile(export=True)
-        compiled.export_to_c(staging, function_name=self.symbol)
+        compiled.export_to_c(staging, function_name=self.symbol, **export_options())
         atomic_write_bytes(
             str(self._get_lib_path().with_suffix(".json")),
             (json.dumps(self.identity(), indent=1, sort_keys=True) + "\n").encode(),

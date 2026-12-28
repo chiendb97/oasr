@@ -51,7 +51,6 @@ from typing import Any, Optional
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as cutlass_utils
 from cutlass.cute.nvgpu import warp
 
 from ..ampere_helpers import gemm_rs, gemm_with_smem_prefetch
@@ -223,7 +222,9 @@ class FmhaSm80(FmhaBase):
     @classmethod
     def _smem_capacity_in_bytes(cls) -> int:
         """Shared memory a launch on this arch will actually be granted."""
-        return cutlass_utils.get_smem_capacity_in_bytes(cls._smem_arch_str()) - _DRIVER_SMEM_RESERVE
+        return (
+            cutlass.memory.get_smem_capacity_in_bytes(cls._smem_arch_str()) - _DRIVER_SMEM_RESERVE
+        )
 
     @staticmethod
     def _padded_head_dim(head_dim: int) -> int:
@@ -669,7 +670,7 @@ class FmhaSm80(FmhaBase):
         # smem_pipe_read / smem_pipe_write Int32 counters. When q_in_regs is
         # on, sV reuses sQ's smem region via ``cute.recast_ptr`` — sized to
         # hold the multi-stage V ring (max of sQ-cosize, sV-cosize).
-        smem = cutlass_utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(SharedStorage)
         sQ = storage.sQ.get_tensor(sQ_layout)
         sK = storage.sK.get_tensor(sK_layout)
@@ -1317,7 +1318,7 @@ class FmhaSm80(FmhaBase):
                 (None, 0),
             )
 
-            smem = cutlass_utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             storage = smem.allocate(SharedStorage)
             sQ = storage.sQ.get_tensor(sQ_layout)
             sK = storage.sK.get_tensor(sK_layout)

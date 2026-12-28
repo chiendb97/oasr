@@ -53,10 +53,13 @@ tiler = (..., vec_size)  # vec_size on the vectorized dimension
 gA = cute.zipped_divide(mA, tiler)
 ```
 
-### P4: Bounds Checking with cutlass.dynamic_expr
+### P4: Bounds Checking with a plain `if`
+
+A condition on a runtime value needs no wrapper: `cutlass.dynamic_expr` is deprecated
+(it warns since 4.9) and generates the same code.
 
 ```python
-if cutlass.dynamic_expr(thread_idx < total_tiles):
+if thread_idx < total_tiles:
     # ... load, compute, store
 ```
 
@@ -74,7 +77,7 @@ def kernel(gA, gC):
 # CORRECT — predicated execution
 @cute.kernel
 def kernel(gA, gC):
-    if cutlass.dynamic_expr(thread_idx < total_tiles):
+    if thread_idx < total_tiles:
         gC[...] = gA[...].load() + gA[...].load()
 ```
 
@@ -176,7 +179,7 @@ def elementwise_kernel(gA: cute.Tensor, gC: cute.Tensor):
     ni = thread_idx % n
     mi = thread_idx // n
     total_tiles = m * n
-    if cutlass.dynamic_expr(thread_idx < total_tiles):
+    if thread_idx < total_tiles:
         a_val = gA[(None, (mi, ni))].load()
         c_val = a_val + a_val  # Replace with your operation
         gC[(None, (mi, ni))] = c_val
@@ -207,7 +210,7 @@ def run_kernel(input_t: torch.Tensor) -> torch.Tensor:
 
 | Operation | Implementation | Notes |
 |-----------|---------------|-------|
-| ReLU | `cute.where(a > 0, a, 0)` | |
+| ReLU | `cute.where(a > 0, a, cute.zeros_like(a))` | both branches must have the tensor's dtype |
 | GELU | Use `cute.math` functions | Approximation or exact |
 | Tanh | `cute.math.tanh(a)` | |
 | Exp | `cute.math.exp(a)` | |

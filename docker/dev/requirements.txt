@@ -1033,53 +1033,13 @@ cuda-bindings==13.5.0 \
     --hash=sha256:f812952466b140cb13a756d2e38709b6f6cc32afcf9ec6d16708afd8b165ff98 \
     --hash=sha256:fb26fb0532d9bb0f5d5469493530c71fe6dce8614e20006beaa546408a97e4bc
     # via
-    #   cuda-python
-    #   torch
-cuda-core==1.2.2 \
-    --hash=sha256:08537b22c7f1bc9383956c1e66262b8130d660d7785730e1b1020bdfc3b6ebe5 \
-    --hash=sha256:0b299eee52edece08b77428cfc22b33b29be1bc69c42878d2e6114031eac17e6 \
-    --hash=sha256:1094bb311722d3dde862235645244451f39f07f34ce310b894d3f02d0acafbb0 \
-    --hash=sha256:112fd0fe6f190580f05dcf47d8e74aa664cfac9232c47520b6b10a5dd6873c96 \
-    --hash=sha256:14ddf9fbf7ffc486d4abc9e147a593e2ba8d8004699bea137dffb704a255d4b6 \
-    --hash=sha256:202679860274849e0fd61ecb8390286555ec764f0772db7ccc7768cfc1406d6c \
-    --hash=sha256:25a823c4c0a9007e46662b9612dfdd5252fe7955c50e04861bc4cbdaa0e7062f \
-    --hash=sha256:25dc19a7e3cfb1cb0a602361141a62c2b48771ac649e2e4ea9e16266c2ffb51d \
-    --hash=sha256:287a6f19c2fdec64242dcc49605b95bb2b9432374ab33b632374c8dc1bfefe7b \
-    --hash=sha256:29f0b14a513374e47c6bbd7f1185d735a9a8c3573abf8da4e836805c3d6c7d82 \
-    --hash=sha256:2e73547ea81ba0de8af9b48b17da86045735b7d5003251b001553c4eb83c9ebd \
-    --hash=sha256:365baf1e7ac2227f3d847dd83f0cdc75b7d05fa7580f2926e05caca56cea8ea3 \
-    --hash=sha256:3c31e986bcaecb221ef520020f50ba4650d2a2de51fd1f88cffb1df55176d98a \
-    --hash=sha256:3f68e5659cbda6b7d6271a63299778386a8836b99a91061619545163fd15f569 \
-    --hash=sha256:4c093f2b5a952e6a8150d5420ef46241707f8a8d6821a3e6fa23e22019d95e50 \
-    --hash=sha256:4f346d42c8df86aa75d76f2d41c01efff719cb55beb7b02bbdadf19f9eee3901 \
-    --hash=sha256:50f2d3e484f50dd7ceaf34e2107aafdf3b7cbcacd73ae38889ca6e477ca3ad5b \
-    --hash=sha256:55a0ea9e590e54e696f04f20b037f52dbac3af09bce0039602324cd4151daab9 \
-    --hash=sha256:5fd8ac1b7138babe1dc5476650aaab54810292885e5db9e18808ba616f4ccdce \
-    --hash=sha256:7911da1a70e9d6b115db16f4995c4c00b9bb18457e4e5145b3ff27aa4dc291cd \
-    --hash=sha256:95a9228d6a82f38838f493eecf205673a181833baa97961a1ee625ada67ea3c8 \
-    --hash=sha256:9ef12d40b381dfb098b444285ccdcda4492e6c062d120e315b24029c8c09e445 \
-    --hash=sha256:aba19b094d58931142a890b22b5cdd3ce4568a23b737da42b42cf6c1dcd859f6 \
-    --hash=sha256:b025faca9b6d4a78d03a3d54f2fefddc087383213665b0b43df379460d6b8e53 \
-    --hash=sha256:c06a0cdbaba040833cff49f0671d5fe2465d553b839b65967e5f25065b5a8847 \
-    --hash=sha256:c8beec95e3db7bca7b45e4c612a233414de658cf2175116e3c1627750398799f \
-    --hash=sha256:d1feed1fa543c01cd115d31cbb7d74145d742b1252b2a748c71e37cb2ce194b2 \
-    --hash=sha256:d4e6aebf81ade4dd5cf8e2dcf3af25567921bb9439af051f1c2b250f0185d21b \
-    --hash=sha256:e0f70cde75b11a2de47cebf17b3479442dea02aae9cc43957175dcdfd5680e5c \
-    --hash=sha256:e833404527908776bc46991484f825dede7df7e9bca544334a292e845c794eb8 \
-    --hash=sha256:f43ebc01ed8143d2fc7a2ae5bec1c64f96b35d72f55f728198ded869605bcbfd
-    # via cuda-python
-cuda-pathfinder==1.9.1 \
-    --hash=sha256:b743c132f90ad2d1e71d43fd28f31ebcde518f943e50fd44aca62b2a80d5230d
-    # via
-    #   cuda-bindings
-    #   cuda-core
-    #   cuda-python
-cuda-python==13.5.0 \
-    --hash=sha256:0fd6e6123cd648bd148bcd04675a98596508335951e1f8c1f3737d6ecd7a5025
-    # via
     #   nvidia-cutlass-dsl-libs-base
     #   nvidia-cutlass-dsl-libs-core
     #   nvidia-cutlass-dsl-libs-cu12
+    #   torch
+cuda-pathfinder==1.9.1 \
+    --hash=sha256:b743c132f90ad2d1e71d43fd28f31ebcde518f943e50fd44aca62b2a80d5230d
+    # via cuda-bindings
 cuda-toolkit==13.0.2 \
     --hash=sha256:b198824cf2f54003f50d64ada3a0f184b42ca0846c1c94192fa269ecd97a66eb
     # via torch
@@ -2824,13 +2784,9 @@ numpy==2.5.1 \
     #   -c docker/dev/../../ci/mypy-requirements.txt
     #   -r docker/dev/requirements.in
     #   contourpy
-    #   cuda-core
     #   librosa
     #   matplotlib
     #   numba
-    #   nvidia-cutlass-dsl-libs-base
-    #   nvidia-cutlass-dsl-libs-core
-    #   nvidia-cutlass-dsl-libs-cu12
     #   scikit-learn
     #   scipy
     #   soundfile
@@ -2849,15 +2805,6 @@ nvidia-cuda-cupti==13.0.85 \
     --hash=sha256:683f58d301548deeefcb8f6fac1b8d907691b9d8b18eccab417f51e362102f00 \
     --hash=sha256:796bd679890ee55fb14a94629b698b6db54bcfd833d391d5e94017dd9d7d3151
     # via cuda-toolkit
-nvidia-cuda-nvdisasm==13.5.37 \
-    --hash=sha256:93d069ab85936460323f4b180918398c06355df270d82b052161a807b60f983f \
-    --hash=sha256:a3a8248074edb9fba63b74c38a5416b712a91ab09e70b8ab37186c3d293fc605 \
-    --hash=sha256:aa42a3ecda8c58ff6ff2f9cbe1fc905d7f797a1ca4071941349fda114bf2a628 \
-    --hash=sha256:d3fdbdd49fa53e2e4aacd3db8259d052bd2b049ececdcb69e92e083c6728e7ca
-    # via
-    #   nvidia-cutlass-dsl-libs-base
-    #   nvidia-cutlass-dsl-libs-core
-    #   nvidia-cutlass-dsl-libs-cu12
 nvidia-cuda-nvrtc==13.0.88 \
     --hash=sha256:6bcd4e7f8e205cbe644f5a98f2f799bef9556fefc89dd786e79a16312ce49872 \
     --hash=sha256:ad9b6d2ead2435f11cbb6868809d2adeeee302e9bb94bcf0539c7a40d80e8575 \
@@ -2906,41 +2853,36 @@ nvidia-cusparselt-cu13==0.8.1 \
     --hash=sha256:786ce87568c303fadb5afcc7102d454cd3040d75f6f8626f5db460d1871f4dd0 \
     --hash=sha256:dccbd362f91a7b9024d1f55ee9f548ac065027ff15d8c8b0db889ab3a8f31215
     # via torch
-nvidia-cutlass-dsl==4.6.1 \
-    --hash=sha256:93135a9d48e1bedf584828e0a021f174ac31591ef21f6ea53c206169ccbfab26
+nvidia-cutlass-dsl==4.9.0 \
+    --hash=sha256:ebe9d83514f2316f826fa948bdcd19255101ad36458a2965426298b5d0430190
     # via -r docker/dev/requirements.in
-nvidia-cutlass-dsl-libs-base==4.6.1 \
-    --hash=sha256:09a6aace841594ea39cf75f7cee68dc31b8cf3cdbadffcbd494f08fc73c6466d \
-    --hash=sha256:0a1bd67e0a387834389b81c1742a3af8c583fe2499fd01d8da9fc4354d4c322d \
-    --hash=sha256:27461ff52338280b6c02475f87851273b5a11c387d9daa383376225a3f767cc2 \
-    --hash=sha256:5fd2c4051a9251009a978ecdb61381271f904dd44704fc7f2a8995777d87dbfa \
-    --hash=sha256:617ff12b9a1fcbc3ec7397dea99380a72855a477c69c2421ce8a773966c127bb \
-    --hash=sha256:7ca4e5ca9bd0caa2ec797ebb1e404bb3eb0f76d235823611795cb14d8d341e4c \
-    --hash=sha256:96815af98b19b8045802fd8b0a53d5e197e0d3bce42c7038e2861af7c8483f5d \
-    --hash=sha256:b1ffc932923fc7871be9d9890622c4a827fe64ab291f3660792b53f808f08801 \
-    --hash=sha256:dcbbf471839801501030f1097ce13dbf5082ad34f26d6b503459c6fed078e4e9 \
-    --hash=sha256:df002a6d01624bacfef3bb0b0096ef190a324e3951870ad9685ba9a3daf7ec78 \
-    --hash=sha256:e244956cb5097c0f9595a23fb204c7b6b1ef9ecb23db6389e5103605f7d324da \
-    --hash=sha256:e68ac160f75f79b690c267be3785cd35631d5bc147fc5c5a4e1902454bdd0d4c
+nvidia-cutlass-dsl-libs-base==4.9.0 \
+    --hash=sha256:f2f29db76534b99479ecba584fdcb5ecc487d568270bb1cee09c9e66bc755341
     # via
     #   nvidia-cutlass-dsl
     #   nvidia-cutlass-dsl-libs-cu12
-nvidia-cutlass-dsl-libs-core==4.6.1 \
-    --hash=sha256:f1d895ee24b1ba711b2b9d4a43c62fa1f6fe3a50634e25eeffe88fa17f6c5e47
+nvidia-cutlass-dsl-libs-core==4.9.0 \
+    --hash=sha256:7aafb8bb71fe9181a2e8643440acf8ef69923e91867c4f875d80aff5433a6eca
     # via nvidia-cutlass-dsl-libs-base
-nvidia-cutlass-dsl-libs-cu12==4.6.1 \
-    --hash=sha256:02f89f79bffca1f670dc3e19e5238f1208051630eb4ebd83571ccaaa34e7ea45 \
-    --hash=sha256:17d9d5bdb8f530266dc8424236a80523ee2a9807e852a24c22096438a12df3bd \
-    --hash=sha256:2504b5bdb2f0210a6a1bc923acefe979006366694b73f1458a3c8571aef3b765 \
-    --hash=sha256:271d2a586be0782a68a1c9cb5cd59794cedca002cc61f9e040e93086f0080aef \
-    --hash=sha256:2999be5954805219611969c7e3f204d8a8d03e73cf7dd44c8dfba196e83142d7 \
-    --hash=sha256:4aa1c937d941218cc77c08145b65a6f9be876cc3cc2fe5e760f9a1921f8a9c7c \
-    --hash=sha256:68a09e6e42d64588b2026e5a36eedc789233c200cbe1871a9e4bdf5371e980cc \
-    --hash=sha256:7a0745abb6b65a2c43002d924949df979fcb2d2bb6aad6efa5af44ea611e0eb4 \
-    --hash=sha256:adef539dbee08d79825aac8603737cc5354c5021d6959fff0dfdace3c0d014c1 \
-    --hash=sha256:c84ec5d4f45b634abe16b2f111c5352fd21ec665ebb929e4031883dcf135d311 \
-    --hash=sha256:e212b17fd8e35c8ddbbf27288dc56dcce1ca0051fb3d466ced4afb47d3e97bf8 \
-    --hash=sha256:f4df623107d4f1e92fd534b8c49c8a3fe8bdd5a9ce47eb8ce4c186666e254ccf
+nvidia-cutlass-dsl-libs-cu12==4.9.0 \
+    --hash=sha256:0cae2428f1ba50f533ce7a9eba3f4141b5b42a8e0f88df7617b77503545dfb5d \
+    --hash=sha256:1eb190c2a720bbaab287f991820be36f5ad8aecffe597a2d0109c30536a07de9 \
+    --hash=sha256:27f304d32fb42213aceaeb120e673e7dc343dfeb169cc7f74897c58f30842864 \
+    --hash=sha256:399fc49c5332d7f44bb16edaa4160ff636f67f87f76c9bc77517081559f6728b \
+    --hash=sha256:535f90953d36af704b72ed77259dba93664c1148070975686d1d32aa6acd8b57 \
+    --hash=sha256:5d8af587f9763165ccc93f0548e689aa2f34466ffd557c06e4388a5e9288be61 \
+    --hash=sha256:5fa5bb37c293ced4233eaa166ec8a75f22b41af762469a25bd7eb7b0ba5a5771 \
+    --hash=sha256:65a0ac53898ae033907b58320d0b4e82f2c84d1ae707574174090aa78d8735d3 \
+    --hash=sha256:67118dd192c239211a7e77b5835379d6407b2cfba6015047d653803d3ed522b9 \
+    --hash=sha256:802efe6c4b82a264b8df3b17e481cc0e8e036eb866372d9cf0ce811c6cf2a40f \
+    --hash=sha256:805a8bf89a493d96e3f4e3c3370ee848244cd2f282dec6eba15e8d74edae1e23 \
+    --hash=sha256:8286b6046992eba43a35c8c2784721c4d3ec97cd593f5a3b54af5fc1a6444d86 \
+    --hash=sha256:a61e4e268d65422da9fc5c95e4ec386f9d15b0b1d7b79c246388fab26bbed800 \
+    --hash=sha256:baf98262dbc409cb94c7e9bd94f6aa7c966b2f850790380978f3d0e9a9fbd37b \
+    --hash=sha256:d281e4a96bd42dd26bdb95ed0c088897eec41781b0ca62421057919a3fc2022a \
+    --hash=sha256:db69a9aa86556111196fc866164e451b4411b3b8e39272450eff2f582bdc5ced \
+    --hash=sha256:efef3b469245c82a307f554118aaaf02e27ffa3da7e1fab58b5be22a9581d7ae \
+    --hash=sha256:f4f4730e28c31f58905f60a27fdaf835ea5635170935bb5665cd5d85a150fcd3
     # via nvidia-cutlass-dsl
 nvidia-ml-py==13.615.71 \
     --hash=sha256:959bf4adf6fe1308e4bd739e722236b0d1ec8392e2cefad33ff70c311380b9b6 \
@@ -3012,6 +2954,9 @@ packaging==26.4 \
     #   lazy-loader
     #   matplotlib
     #   mkdocs
+    #   nvidia-cutlass-dsl-libs-base
+    #   nvidia-cutlass-dsl-libs-core
+    #   nvidia-cutlass-dsl-libs-cu12
     #   pooch
     #   pytest
     #   transformers
@@ -3309,9 +3254,6 @@ protobuf==6.33.6 \
     # via
     #   grpcio-tools
     #   modal
-    #   nvidia-cutlass-dsl-libs-base
-    #   nvidia-cutlass-dsl-libs-core
-    #   nvidia-cutlass-dsl-libs-cu12
 psutil==7.2.2 \
     --hash=sha256:0746f5f8d406af344fd547f1c8daa5f5c33dbc293bb8d6a16d80b4bb88f59372 \
     --hash=sha256:076a2d2f923fd4821644f5ba89f059523da90dc9014e85f8e45a5774ca5bc6f9 \

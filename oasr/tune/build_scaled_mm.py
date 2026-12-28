@@ -8,10 +8,14 @@ its own lane; :func:`build_scaled_mm` takes the format.  Each has a fixed, small
 production set (``oasr.jit.scaled_mm``: int8 six data-parallel tiles and two
 Stream-K tiles, fp8 eight data-parallel tiles; one module per format) and a
 shape heuristic that is within a few percent of the best tile on the shapes it
-was written against.  So, unlike the fp GEMM build, there is no
-candidate space to prune and no cost model to ship: every eligible variant is
-measured at every point, and the question each point answers is *does anything
-beat the heuristic by more than the gate and the noise?*
+was written against.  On sm120 the fp8 candidates are two lanes' -- the native
+TMA lane keeps the ``mma.sync`` one as its companion
+(:func:`oasr.jit.scaled_mm.selectable_configs`), so a region may name a tile of
+either, each measured from its own lane's module.  So, unlike the fp GEMM
+build, there is no candidate space to prune and no cost model to ship: every
+eligible variant is measured at every point, and the question each point
+answers is *does anything beat the heuristic by more than the gate and the
+noise?*
 
 Per signature ``(op, N, K)`` of the census -- ``op`` is the format's fp16/bf16-output
 GEMM (``scaled_mm`` / ``scaled_mm_fp8``) or its 8-bit-output producer
@@ -99,18 +103,25 @@ _OUT_DTYPE = torch.float16
 _REFERENCE_ROWS = 512
 
 
-def candidates(op: str, sm: int) -> Dict[str, Any]:
-    """``{config id: config}`` of the variants *op* may run on *sm*.
+def candidates(op: str, sm: int, K: Optional[int] = None) -> Dict[str, Any]:
+    """``{config id: config}`` of the variants *op* may run on *sm* (at depth *K*).
 
-    Every production variant of *op*'s format for the fp-output op; the
+    Every variant a call on the device's lane is served with
+    (:func:`oasr.jit.scaled_mm.selectable_configs`: its production set and, on
+    sm120 fp8, its companion ``mma.sync`` lane's) for the fp-output op; the
     data-parallel ones only for a quantizing op (Stream-K has no quantizing
-    launcher).
+    launcher).  With *K*, only the ones that serve that depth
+    (:func:`oasr.jit.scaled_mm.serves_shape`): the bitwise gate below would
+    reject a native tile at another K only when its rare last-bit difference
+    happened to land in the measured operands.
     """
     import oasr.jit.scaled_mm as jsm
 
-    cfgs = jsm.get_production_configs(sm, jsm.op_format(op))
+    cfgs = jsm.selectable_configs(sm, jsm.op_format(op))
     if jsm.is_quant_op(op):
         cfgs = {k: c for k, c in cfgs.items() if not c.stream_k}
+    if K is not None:
+        cfgs = {k: c for k, c in cfgs.items() if jsm.serves_shape(c, K)}
     return {jsm.config_id(c): c for c in cfgs.values()}
 
 
@@ -228,14 +239,13 @@ def measure_case(
 
     fmt = jsm.op_format(op)
     case = gemm_tune.GemmCase(op, M, N, K, _DTYPE_STR[fmt], 1)
-    cfgs = candidates(op, sm)
-    heur_id = jsm.config_id(jsm.heuristic_config(M, N, K, sm, fmt=fmt))
+    cfgs = candidates(op, sm, K)
+    heur_id = jsm.config_id(jsm.heuristic_config(M, N, K, sm, fmt=fmt, op=op))
     copies = bench.l2_copies(
         case.weight_bytes, working_set_bytes=working_set_bytes, max_copies=policy.max_rotation_calls
     )
     a, bs, a_scale, b_scale, bias, out_mul, out = _operands(op, M, N, K, copies)
     act = activation_id(_ACTIVATION)
-    mod = _get_scaled_mm_module(fmt)
 
     if jsm.is_quant_op(op):
         code = _ROUND_DTYPE_CODE[_OUT_DTYPE]
@@ -257,7 +267,9 @@ def measure_case(
     anchor = None
     for name in [heur_id] + sorted(n for n in cfgs if n != heur_id):
         try:
-            fn = getattr(mod, func_name(cfgs[name]))
+            # Each variant from the module of its own lane: a lane with a companion
+            # is served from two.
+            fn = getattr(_get_scaled_mm_module(fmt, cfgs[name].lane), func_name(cfgs[name]))
             fn(*call_args(0))
             torch.cuda.synchronize()
         except Exception as exc:  # noqa: BLE001 -- recorded per arm
@@ -326,7 +338,7 @@ def measure_signature(
         )
         alpha = _alpha_for(M, points)
         choice, sp, note = decide_point(res, jsm.HEURISTIC_ID, alpha, opts)
-        heur = jsm.heuristic_config(M, N, K, sm, fmt=jsm.op_format(op))
+        heur = jsm.heuristic_config(M, N, K, sm, fmt=jsm.op_format(op), op=op)
         note += f" [heuristic: {jsm.config_id(heur)}]"
         w = census_ms[M].weight if M in census_ms and census_ms[M].weight > 0 else fill_w
         out.append(
@@ -360,7 +372,7 @@ def _log_rows(pr: PointResult, sig, sm: int, sku, impl_hash: str) -> List[Dict[s
                 "config": name,
                 "params": jsm.choice_to_params(m.payload),
                 "heuristic": jsm.config_id(
-                    jsm.heuristic_config(pr.M, N, K, sm, fmt=jsm.op_format(op))
+                    jsm.heuristic_config(pr.M, N, K, sm, fmt=jsm.op_format(op), op=op)
                 ),
                 "median_ms": round(m.median_ms, 7),
                 "sigma_ms": round(m.sigma_ms, 7),
@@ -385,6 +397,26 @@ def _log_path(opts: BuildOptions, sm: int, family: str = "scaled_mm") -> Optiona
         return str(p.with_name(f"{p.stem}.{family}{p.suffix or '.jsonl'}"))
     root = database.user_root()
     return str(root / "measurements" / f"sm{sm}_{family}.jsonl") if root is not None else None
+
+
+def _fallback_note(sm: int, fmt: str) -> str:
+    """What the heuristic sentinel resolves to on *sm*'s default *fmt* lane, for the provenance."""
+    import oasr.jit.scaled_mm as jsm
+
+    mma = (
+        "_INT8_LADDER: the largest tile filling enough of the GPU for its K"
+        if fmt == "int8"
+        else "largest data-parallel tile launching >= half a wave of CTAs"
+    )
+    lane = jsm.default_lane(sm, fmt)
+    if not jsm.is_native_lane_id(lane):
+        return mma
+    if jsm.companion_lane(lane) is not None:
+        return (
+            f"{lane}: a TMA tile on a launch that fills the GPU (_select_sm120_fp8), "
+            f"else the {jsm.companion_lane(lane)} lane's -- {mma}"
+        )
+    return f"{lane}: _select_native, the largest tile not mostly padding that launches half a wave"
 
 
 def build_scaled_mm(
@@ -525,12 +557,7 @@ def build_scaled_mm(
             "census": shapes.provenance,
             "contended": contended,
             "elapsed_s": round(time.time() - t0, 1),
-            "fallback": "heuristic: oasr.jit.scaled_mm.heuristic_config ("
-            + (
-                "_INT8_LADDER: the largest tile filling enough of the GPU for its K)"
-                if fmt == "int8"
-                else "largest data-parallel tile launching >= half a wave of CTAs)"
-            ),
+            "fallback": f"heuristic: oasr.jit.scaled_mm.heuristic_config ({_fallback_note(sm, fmt)})",
             "operands": f"random {_DTYPE_STR[fmt]}, per-token/per-channel fp32 scales, "
             f"{_OUT_DTYPE} bias, {_ACTIVATION} epilogue",
         }

@@ -117,15 +117,15 @@ smem = cute.arch.alloc_smem(dtype, layout)
 smem_ptr = cute.arch.get_dyn_smem(dtype, offset)
 ```
 
-### SmemAllocator (Utils)
+### SmemAllocator (cutlass.memory)
 
 ```python
-from cutlass.utils import SmemAllocator
+from cutlass.memory import SmemAllocator
 
 allocator = SmemAllocator()
-smem_A = allocator.allocate_tensor(cutlass.Float16, layout_A, swizzle)
-smem_B = allocator.allocate_tensor(cutlass.Float16, layout_B, swizzle)
-total_smem = allocator.total_bytes()
+smem_A = allocator.allocate_tensor(cutlass.Float16, layout_A, byte_alignment=16, swizzle=swizzle)
+smem_B = allocator.allocate_tensor(cutlass.Float16, layout_B, byte_alignment=16, swizzle=swizzle)
+total_smem = allocator.calculate_total_usage()
 ```
 
 ### Swizzled Layouts for Bank Conflict Avoidance
@@ -180,9 +180,10 @@ cute.nvgpu.cpasync.fence_tma_desc_release()
 Non-bulk asynchronous global → shared memory copy:
 
 ```python
-from cutlass.cute.nvgpu.cpasync import CopyG2SOp, LoadCacheMode
+from cutlass.cute.nvgpu import LoadCacheMode
+from cutlass.cute.nvgpu.cpasync import CopyG2SOp
 
-copy_op = CopyG2SOp(cache_mode=LoadCacheMode.always_)
+copy_op = CopyG2SOp(cache_mode=LoadCacheMode.ALWAYS)   # ALWAYS, GLOBAL, STREAMING, LAST_USE, NONE
 ```
 
 Commit and wait:

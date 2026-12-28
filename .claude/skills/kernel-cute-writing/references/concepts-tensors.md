@@ -165,14 +165,15 @@ cA = cute.make_identity_tensor(cute.shape(mA))
 tiled_cA = cute.zipped_divide(cA, tiler)
 
 # Check bounds
-if cutlass.dynamic_expr(thread_idx < total_tiles):
+if thread_idx < total_tiles:
     coord = tiled_cA[(None, (mi, ni))]
     # coord gives the logical position; compare against shape
 ```
 
-In CuTe DSL element-wise kernels, use `cutlass.dynamic_expr` for bounds:
+In CuTe DSL element-wise kernels, a plain `if` on a runtime value is the bounds check
+(`cutlass.dynamic_expr` is deprecated and adds nothing):
 ```python
-if cutlass.dynamic_expr(thread_idx < total_tiles):
+if thread_idx < total_tiles:
     a_val = gA[(None, (mi, ni))].load()
     gC[(None, (mi, ni))] = result
 ```

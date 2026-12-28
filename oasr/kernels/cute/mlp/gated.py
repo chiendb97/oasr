@@ -20,7 +20,6 @@ from typing import Optional
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as cutlass_utils
 from cutlass.cute.nvgpu import warp
 
 from oasr.kernels.cute.ampere_helpers import gemm_dual_with_smem_prefetch
@@ -345,7 +344,7 @@ class GatedMlpCute:
         gWg = cute.local_tile(mWg, (self._n_block, self._k_block), (n_block, None))
         gWu = cute.local_tile(mWu, (self._n_block, self._k_block), (n_block, None))
 
-        smem = cutlass_utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(SharedStorage)
         sX = storage.sX.get_tensor(sX_layout)
         sWg = storage.sWg.get_tensor(sW_layout)

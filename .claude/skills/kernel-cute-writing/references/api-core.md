@@ -231,7 +231,7 @@ cute.sym_int()                  # Symbolic integer for fake tensors
 ## Control Flow Helpers
 
 ```python
-cutlass.dynamic_expr(cond)      # Runtime conditional guard
+cutlass.dynamic_expr(cond)      # Deprecated (warns): write the plain `if cond:` instead
 cutlass.const_expr(cond)        # Compile-time conditional
 cutlass.Constexpr               # Type annotation for compile-time args
 cutlass.range(n)                # IR loop with optional attributes

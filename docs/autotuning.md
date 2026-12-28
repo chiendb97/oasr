@@ -181,31 +181,53 @@ names a tile, or the heuristic (an illustrative entry):
   numerics-gated **bitwise** against the heuristic's variant, and partitioned
   against a `heuristic` pseudo-arm (`oasr/tune/build_scaled_mm.py`).
 - **fp8: a family of its own.** The fp8 e4m3 GEMM (`fp8_w8a8`) keeps its entries
-  in `scaled_mm_fp8.json` (family `scaled_mm_fp8`, lane `sm89_fp8_mma`), keyed
+  in `scaled_mm_fp8.json` (family `scaled_mm_fp8`, lane `sm89_fp8_mma` -- on an
+  RTX 50 `sm120_fp8_tma`, see *Lanes* below), keyed
   `scaled_mm_fp8|op=scaled_mm_fp8|N=..|K=..` and `op=scaled_mm_fp8_quant`; the
   recorder files an fp8-operand call under those ops (dtype `float8_e4m3fn`),
   `oasr tune census --quantization fp8_w8a8` probes it, and `oasr tune build`
   (`--family scaled_mm_fp8`) measures its eight tiles the same way. Its tiles
   also compute the same bits as each other (one summation order, see
-  [quantization.md](quantization.md#fp8)), so the bitwise numerics gate holds.
+  [quantization.md](quantization.md#fp8)), so the bitwise numerics gate holds --
+  among the tiles that may serve the signature's K, which are the ones a build
+  measures: at a K of part MMA steps that is one K depth
+  (`oasr.jit.scaled_mm.serves_shape`), and an entry naming another is warned
+  about and skipped.
   The anchor itself is checked against an fp64 reference with an allowance of
   2^-9 of each output's summand magnitude, `sum_k |a_k b_k|`: Ada's and
   Hopper's fp8 tensor cores accumulate below fp32 precision, so a bound on the
   result alone -- enough on sm_120 -- rejected sound anchors on an L4 and an
   H100.
-  The shipped `sm120/scaled_mm_fp8.json` covers the Conformer widths: at large
-  M the 64x64 tile beats the heuristic's 128-wide ones on every signature.
+  The shipped `sm120/scaled_mm_fp8.json` covers the Conformer widths, measured
+  over both lanes' tiles (below): the widest GEMM (the FFN's `w_1`, N = 2048)
+  keeps the heuristic, whose pick from M = 3072 is the TMA tile and was the
+  fastest of the ten at every point measured there, and the 64x64 `mma.sync`
+  tile takes the large-M regions of two narrower signatures.
 - **Lanes.** A *lane* is a kernel generation with its own config space and JIT
-  module: the CUTLASS 2.x `mma.sync` lanes (`sm80_int8_mma`, `sm89_fp8_mma`) and, on
-  sm90 / sm100, the native CUTLASS 3.x ones (`sm90_int8_wgmma`, `sm90_fp8_wgmma`,
-  `sm100_int8_umma`, `sm100_fp8_umma`; six tiles each, ping-pong / cooperative or
-  1-SM / 2-SM). A file records the lane it was measured on -- the device's default
+  module: the CUTLASS 2.x `mma.sync` lanes (`sm80_int8_mma`, `sm89_fp8_mma`) and
+  the native CUTLASS 3.x ones -- on sm90 / sm100 `sm90_int8_wgmma`,
+  `sm90_fp8_wgmma`, `sm100_int8_umma`, `sm100_fp8_umma` (six tiles each, ping-pong
+  / cooperative or 1-SM / 2-SM), and on sm120 `sm120_fp8_tma` (two ping-pong
+  tiles). A file records the lane it was measured on -- the device's default
   lane, so a Hopper or Blackwell build measures the native kernels -- and its entries
   name that lane's configs (`"lane"`, `"cluster"`, `"schedule"` for a native one).
   Resolution is per lane: an entry naming another lane's config (the `mma.sync` A/B arm
   reading a native file) is warned about once and skipped, and the shape heuristic
-  answers. The native lanes' heuristic is an unfitted half-wave rule until such a
-  file exists.
+  answers. The sm90 and sm100 lanes' heuristic is an unfitted half-wave rule until
+  such a file exists.
+- **A lane with a companion.** `sm120_fp8_tma` does not replace `sm89_fp8_mma`:
+  both issue one `mma.sync` in one K order, so they compute the same bits, and a
+  call is served by whichever is faster at its shape
+  ([quantization.md](quantization.md#gpu-support) has the rule and the
+  measurements). For the database that means one file for two lanes' tiles:
+  `selectable_configs` is the candidate set (ten variants), a build loads each
+  variant from its own lane's module and gates all ten bitwise against one
+  anchor, a region may name a tile of either lane, and `heuristic` resolves to
+  the combined rule. Two things a region cannot do: put a K that is not a whole
+  number of 32-element MMA steps on a TMA tile (the lanes round its remainder
+  differently; such an entry is warned about and skipped, and a build at such a
+  K measures the `mma.sync` tiles alone), or serve the `mma.sync` A/B arm with a
+  TMA tile (named, that lane is the 2.x kernels only).
 - **The engine.** `TuningConfig(strict=True)` raises on an uncovered int8
   must-tune point as on a GEMM one, `mode="prewarm"` measures it into the user
   tier before capture (one `budget_s` for both families), and the tuning report

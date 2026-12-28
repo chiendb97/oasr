@@ -106,7 +106,7 @@ def my_kernel(gA: cute.Tensor, gC: cute.Tensor):
     mi = thread_idx // n
     total_tiles = m * n
 
-    if cutlass.dynamic_expr(thread_idx < total_tiles):
+    if thread_idx < total_tiles:
         a_val = gA[(None, (mi, ni))].load()
         c_val = a_val + a_val
         gC[(None, (mi, ni))] = c_val
@@ -157,7 +157,7 @@ def double_kernel(gA: cute.Tensor, gC: cute.Tensor):
     total = m * n
     ni = thread_idx % n
     mi = thread_idx // n
-    if cutlass.dynamic_expr(thread_idx < total):
+    if thread_idx < total:
         val = gA[(None, (mi, ni))].load()
         gC[(None, (mi, ni))] = val + val
 
@@ -191,7 +191,7 @@ compiled(from_dlpack(x, assumed_align=16), from_dlpack(out, assumed_align=16))
 ## Key Imports
 
 ```python
-import cutlass                        # Top-level: types, Constexpr, dynamic_expr
+import cutlass                        # Top-level: types, Constexpr, range, const_expr
 import cutlass.cute as cute           # Core DSL: jit, kernel, layout ops, math
 from cutlass.cute.runtime import from_dlpack, make_ptr  # Tensor conversion
 from cutlass.cute import arch         # Thread/block indexing, sync, memory

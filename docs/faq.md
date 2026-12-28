@@ -110,7 +110,7 @@ kernel differs by generation:
 | Ada: L4, L40S, RTX 40 | 89 | yes | CUTLASS | CUTLASS | no |
 | Hopper: H100, H200 | 90 | yes, a native Hopper kernel | native Hopper kernel | native Hopper kernel | yes |
 | Blackwell: B200, GB200, B300 | 100, 103 | no, PyTorch SDPA | CUTLASS (native on B200) | native Blackwell kernel | no |
-| Blackwell: RTX 50, RTX PRO 6000 | 120 | yes | CUTLASS | CUTLASS | yes |
+| Blackwell: RTX 50, RTX PRO 6000 | 120 | yes | CUTLASS | CUTLASS, a native Blackwell kernel on large batches | yes |
 
 Without fused attention, masked attention runs through PyTorch SDPA with the
 mask materialized: correct, but slower on long inputs. Without tuning tables,

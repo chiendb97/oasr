@@ -105,7 +105,7 @@ class TestJitInfrastructure:
     def test_gen_all_modules(self):
         """Verify AOT gen_all_modules returns all expected specs."""
         from oasr.aot import gen_all_modules
-        from oasr.jit.scaled_mm import module_name
+        from oasr.jit.scaled_mm import gen_scaled_mm_fp8_modules, module_name
 
         specs = gen_all_modules()
         names = [s.name for s in specs]
@@ -147,9 +147,10 @@ class TestJitInfrastructure:
         # function of which architecture this box is.
         # Pin the *extras* by what they are instead of by how many there are.
         per_cell = ("fmha_", "gated_mlp_", "recurrent_step_")
-        # The fp8 scaled GEMM exists only where its lane does (sm89+), the int8
-        # convolution only where the int8 lane does (sm80+).
-        per_arch = {module_name("fp8"), "scaled_conv"}
+        # The fp8 scaled GEMM exists only where its lane does (sm89+) -- two
+        # modules on sm120, whose TMA lane serves beside the mma.sync one -- and
+        # the int8 convolution only where the int8 lane does (sm80+).
+        per_arch = {spec.name for spec in gen_scaled_mm_fp8_modules()} | {"scaled_conv"}
         extras = [n for n in names if n not in expected]
         unknown = [n for n in extras if not n.startswith(per_cell) and n not in per_arch]
         assert not unknown, f"unexpected AOT modules: {unknown}"
@@ -158,10 +159,22 @@ class TestJitInfrastructure:
     def test_the_fp8_scaled_gemm_is_registered_where_its_lane_serves_the_arch(self):
         from oasr.aot import gen_all_modules
         from oasr.jit.core import _get_target_sm
-        from oasr.jit.scaled_mm import lane_available, module_name
+        from oasr.jit.scaled_mm import (
+            gen_scaled_mm_fp8_modules,
+            lane_available,
+            module_name,
+            served_lanes,
+        )
 
         names = {s.name for s in gen_all_modules()}
-        assert (module_name("fp8") in names) == lane_available(_get_target_sm(), "fp8")
+        available = lane_available(_get_target_sm(), "fp8")
+        assert (module_name("fp8") in names) == available
+        # Every lane a call is served from, not only the default one: on sm120
+        # the TMA lane hands most shapes to its mma.sync companion, and a server
+        # whose JIT is disabled would fail on the first of them.
+        served = [spec.name for spec in gen_scaled_mm_fp8_modules()]
+        assert set(served) <= names
+        assert len(served) == (len(served_lanes(fmt="fp8")) if available else 0)
 
     def test_the_int8_convolution_is_registered_where_its_lane_serves_the_arch(self):
         from oasr.aot import gen_all_modules
@@ -1180,9 +1193,10 @@ class TestTargetArchitectures:
     * **sm_70** — the toolchain dropped ``compute_70`` (``nvcc
       --list-gpu-arch`` starts at ``compute_75``) and no ``CutlassArch<70>``
       exists. It is refused by name.
-    * **sm_103** — CUTLASS 4.6.1 has no *dense* FP16/BF16 GEMM collective for
-      ``arch::Sm103``; the SM100 dense builder's ``enable_if`` names ``Sm100``
-      alone, and the only ``sm103_*`` GEMM builder is block-scaled. So there is
+    * **sm_103** — CUTLASS (through 4.9.0) has no *dense* FP16/BF16 GEMM
+      collective for ``arch::Sm103``; the SM100 dense builder's ``enable_if``
+      names ``Sm100`` (and Rubin's ``Sm107``), never ``Sm103``, and the only
+      ``sm103_*`` GEMM builder is block-scaled. So there is
       no 103 *family* -- but a B300 still runs the SM100 collectives, so sm_103
       is a *raw capability served by family 100*, built as ``sm_100f``.
 
@@ -1317,10 +1331,11 @@ class TestTargetArchitectures:
 
         Two halves, both load-bearing:
 
-        * **The family.** CUTLASS 4.6.1 has no dense FP16/BF16 GEMM collective
-          for ``arch::Sm103`` -- the SM100 dense builder's ``enable_if`` names
-          ``Sm100`` alone and the only ``sm103_*`` GEMM builder is block-scaled
-          -- so 103 compiles the Sm100 collectives.
+        * **The family.** CUTLASS (through 4.9.0) has no dense FP16/BF16 GEMM
+          collective for ``arch::Sm103`` -- the SM100 dense builder's
+          ``enable_if`` names ``Sm100`` (and Rubin's ``Sm107``), never
+          ``Sm103``, and the only ``sm103_*`` GEMM builder is block-scaled --
+          so 103 compiles the Sm100 collectives.
         * **The target.** Those cannot be built as ``sm_103a``:
           ``CUTLASS_ARCH_MMA_SM100_ENABLED`` is gated on ``__CUDA_ARCH__ ==
           1000`` exactly, so at 1030 every tcgen05 atom is preprocessed out and

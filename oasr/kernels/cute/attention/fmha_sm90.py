@@ -542,9 +542,9 @@ class FmhaSm90(FmhaSm80):
             mKv = cute.make_tensor(mK.iterator, cute.select(mK.layout, mode=[2, 3, 1, 0]))
             mVv = cute.make_tensor(mV.iterator, cute.select(mV.layout, mode=[3, 2, 1, 0]))
 
-        q_layout = cutlass_utils.LayoutEnum.from_tensor(mQv)
-        k_layout = cutlass_utils.LayoutEnum.from_tensor(mKv)
-        v_layout = cutlass_utils.LayoutEnum.from_tensor(mVv)
+        q_layout = cutlass.tensor_utils.LayoutEnum.from_tensor(mQv)
+        k_layout = cutlass.tensor_utils.LayoutEnum.from_tensor(mKv)
+        v_layout = cutlass.tensor_utils.LayoutEnum.from_tensor(mVv)
 
         # ---- Tiled MMAs: one warpgroup computes 64 rows -----------------------
         tiled_mma_qk = sm90_utils.make_trivial_tiled_mma(
@@ -760,7 +760,7 @@ class FmhaSm90(FmhaSm80):
         wg_idx = warp_idx // 4
 
         # ---- Shared memory and pipelines --------------------------------------
-        smem = cutlass_utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(SharedStorage)
         sQ = storage.sQ.get_tensor(sQ_layout.outer, swizzle=sQ_layout.inner)
         sK = storage.sK.get_tensor(sK_layout.outer, swizzle=sK_layout.inner)
@@ -1521,7 +1521,7 @@ class FmhaSm90(FmhaSm80):
                 cute.arch.cp_async_bulk_wait_group(0, read=True)
             epilogue_barrier.arrive_and_wait()
             copy_atom_r2s = sm90_utils.sm90_get_smem_store_op(
-                cutlass_utils.LayoutEnum.ROW_MAJOR,
+                cutlass.tensor_utils.LayoutEnum.ROW_MAJOR,
                 elem_ty_d=self._dtype,
                 elem_ty_acc=cutlass.Float32,
             )
