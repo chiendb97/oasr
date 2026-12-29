@@ -80,16 +80,20 @@ dynamic dimension:
   does). Entries written by `oasr.autotune()` have **no** catch-all: a size above
   the largest measured one falls through to the next tier.
 - **Configs are explicit parameters** (`"configs": {id: {"tile": [...], "warp":
-  [...], "stages": 3, ...}}`), never an import-time sentinel; `"default"`,
-  `"torch"` and `"fused"` are the three sentinels. Every config's `"kind"`
-  names the [runner](#runners-backends-a-region-selects-among) that serves it.
+  [...], "stages": 3, ...}}`), never an import-time sentinel. The sentinels are
+  `"default"`, `"torch"` and `"fused"` in a GEMM file, `"default"` in a Conv1D
+  file, `"heuristic"` in an 8-bit GEMM file and `"auto"` in the attention,
+  recurrent and gated-MLP files. Every config's `"kind"` names the
+  [runner](#runners-backends-a-region-selects-among) that serves it.
 - `dt=half` serves fp16 and bf16 alike (measured in one, verified to carry to the
   other); a `dt=fp16`/`dt=bf16` entry wins over it for its own dtype.
 - Conv1D entries use exact `points` (`"1x3000"`) until they are re-measured as
   regions over `M = B * T_out`.
 
-**Validators.** *Hard* (schema, kernel family, arch family, MMA lane): a mismatch
-makes the file unusable and it is skipped with a warning. *Soft* (kernel
+**Validators.** *Hard* (schema, kernel family, arch family): a mismatch makes the
+file unusable and it is skipped with a warning. The MMA lane is recorded beside
+them but not compared: a config of a lane this process does not compile is passed
+over, with a warning, when a shape resolves to it. *Soft* (kernel
 implementation hash, SKU, nvcc, CUTLASS stamp, and each runner's library
 versions under `"runners"`): a mismatch keeps the file in service and marks it
 **stale** (`oasr tune status`) — a stale entry can only be slower than a fresh
@@ -140,7 +144,7 @@ names a tile, or the heuristic (an illustrative entry):
 - **The `"heuristic"` sentinel.** The family's untuned selector is a shape
   heuristic. For int8 it is the ladder `_INT8_LADDER`: the largest tile that fills
   enough of the GPU for its K, within 1 % (geomean) of the best of 25 tiles
-  measured over five architectures' shapes. Two refinements sit on it. Below
+  measured over five architectures' shapes. Two refinements sit on it. Up to
   M = 16 a *GEMV* variant (`gemv_r<rows>_c<cols>_w<warps>`,
   `include/oasr/scaled_mm/scaled_gemv.cuh`) comes first wherever the 16-row tile
   would light a small part of the GPU (`_gemv_pick`: always at M <= 2, then only
@@ -190,9 +194,9 @@ names a tile, or the heuristic (an illustrative entry):
   also compute the same bits as each other (one summation order, see
   [quantization.md](quantization.md#fp8)), so the bitwise numerics gate holds --
   among the tiles that may serve the signature's K, which are the ones a build
-  measures: at a K of part MMA steps that is one K depth
-  (`oasr.jit.scaled_mm.serves_shape`), and an entry naming another is warned
-  about and skipped.
+  measures: at a K of part MMA steps those are the tiles that place its
+  remainder alike (`oasr.jit.scaled_mm.serves_shape`), and an entry naming
+  another is warned about and skipped.
   The anchor itself is checked against an fp64 reference with an allowance of
   2^-9 of each output's summand magnitude, `sum_k |a_k b_k|`: Ada's and
   Hopper's fp8 tensor cores accumulate below fp32 precision, so a bound on the
@@ -200,7 +204,7 @@ names a tile, or the heuristic (an illustrative entry):
   H100.
   The shipped `sm120/scaled_mm_fp8.json` covers the Conformer widths, measured
   over both lanes' tiles (below): the widest GEMM (the FFN's `w_1`, N = 2048)
-  keeps the heuristic, whose pick from M = 3072 is the TMA tile and was the
+  keeps the heuristic, whose pick from M = 3009 is the TMA tile and was the
   fastest of the ten at every point measured there, and the 64x64 `mma.sync`
   tile takes the large-M regions of two narrower signatures.
 - **Lanes.** A *lane* is a kernel generation with its own config space and JIT
@@ -230,7 +234,7 @@ names a tile, or the heuristic (an illustrative entry):
   TMA tile (named, that lane is the 2.x kernels only).
 - **The engine.** `TuningConfig(strict=True)` raises on an uncovered int8
   must-tune point as on a GEMM one, `mode="prewarm"` measures it into the user
-  tier before capture (one `budget_s` for both families), and the tuning report
+  tier before capture (one `budget_s` for every family), and the tuning report
   ends with one line per quantized model: `scaled_mm: 96 quantized layer(s) over
   5 signature(s): 96 with a tuning entry (system=96), 0 on the shape heuristic`.
 
@@ -243,13 +247,14 @@ takes the C++ lane on the architectures where a sweep showed it faster (sm120;
 sm_90 it is the C++ lane (`CXX_PREFERRED_SM`), whose Hopper kernel takes its
 tile from a hand-fitted rule of the shape and the SM count
 (`oasr.jit.fmha.sm90_tile_for`). The CuTeDSL lane's own Hopper kernel runs
-there only when named, and a build does not measure it: a lane that is not the
-process's is unusable to a tuning entry (`attention_select.unusable_reason`).
+there only when named, and a build does not measure it: a CuTeDSL entry is
+usable only in a process whose lane is the CuTeDSL one
+(`attention_select.unusable_reason`).
 Neither lane is right everywhere, and neither is its default tile: on an RTX 5090
 the C++ lane's split-KV is 1.4-3.4x on a Whisper decode step, and inside the
 CuTeDSL lane a 32x16 tile is 1.8x the default 64x64 on the U2++ offline encoder;
-on an H100 a 64x64 Hopper tile is 1.2x the rule's 128x64 on the Paraformer
-encoder at batch 8. So the choice is per shape and joint over
+on an H100 a 64x64 Hopper tile is 1.2x the rule's 128x128 on the Qwen2-Audio
+encoder at batch 1. So the choice is per shape and joint over
 `(lane, configuration)`, and it is the `fmha` family of the database
 (`oasr/jit/attention_select.py`):
 
@@ -340,20 +345,17 @@ encoder at batch 8. So the choice is per shape and joint over
   `--allow-external` for all of them, `--allow-external fa3,cudnn` for some. The
   provenance records each external lane's status (`selectable`, `measured as a
   reference only`, or why it is unavailable) and census-weighted attention time
-  for `auto`, the table, the table with SDPA, and the table with every external
-  lane (`with_external`): what allowing them would buy, measured either way.
+  for `auto`, for the fastest selectable arm at each point (`tuned`), for that
+  with SDPA, and for that with every external lane (`with_external`): what
+  allowing them would buy, measured either way.
 - **The shipped sm_90 table** (`oasr/tune/db/sm90/fmha.json`) was built from
   H100 censuses of every architecture that reaches `fmha` -- U2++ offline and
   streaming, Whisper's decoder, Paraformer, Nemotron streaming and Qwen2-Audio --
   with the external lanes as references only. `sm90_tile_for` is right for all
   but one signature: the table moves Qwen2-Audio's batch-1 encoder to a 64x64
-  tile. Earlier tables also named a 64x64 tile for the Paraformer encoder and
-  a split for Qwen2-Audio's batch-1 decode step; the rule now counts its grid
-  in waves and runs a decode step on the Hopper kernel, and measured best as
-  it is for both. A shipped
-  table names only OASR's own lanes (a test holds it to that): a region naming an
-  optional library would describe a process other than the one most installs
-  run.
+  tile. A shipped table names only OASR's own lanes (a test holds it to that): a
+  region naming an optional library would describe a process other than the one
+  most installs run.
 
 ### External attention lanes
 
@@ -377,12 +379,14 @@ A lane serves a call only where it computes `fmha`'s semantics exactly:
 
 `fmha`'s causal and window diagonals are top-left; FlashAttention-3's and
 FlashInfer's are bottom-right, aligned to each row's valid length, and the two
-agree only on dense self-attention with no row lengths. cuDNN's single-query
-path is refused because it is not run-to-run reproducible on sm_90
-(`oasr.functionals.attention.sdpa`). Empty rows come back as zeros on all three,
-as on the fused lanes. Every refusal reads shapes, strides and which optional
-tensors were passed, never device data or capture state, and each lane writes
-into the caller's `out`, so all three capture into a CUDA graph.
+agree only on dense self-attention with no row lengths. All three refuse a window
+that moves in chunks or starts at an offset (`window_chunk`, `window_offset`).
+cuDNN's single-query path is refused because it is not run-to-run reproducible on
+sm_90 (`oasr.functionals.attention.sdpa`). Empty rows come back as zeros on
+`cudnn` and `fa3`, as on the fused lanes; FlashInfer takes no call that can have
+one. Every refusal reads shapes, strides and which optional tensors were passed,
+never device data or capture state, and each lane writes into the caller's `out`,
+so all three capture into a CUDA graph.
 
 Two costs a steady-state measurement cannot see:
 
@@ -404,7 +408,7 @@ one table of calls, its named refusals, graph replay and the tuned fall-back.
 
 ### Recurrent and gated-MLP paths (`recurrent`, `gated_mlp`)
 
-Two more layers chose their kernel by cut-offs timed once on an RTX 5090 --
+Two more layers choose their kernel by cut-offs timed once on an RTX 5090 --
 counted as extrapolations on any other card (`oasr/jit/measured.py`):
 
 - **An LSTM / RNN layer**: the scalar cohort kernel or the tensor-core path
@@ -415,7 +419,7 @@ counted as extrapolations on any other card (`oasr/jit/measured.py`):
 - **A gated MLP**: fuse only inside one m-tile (`rows <= 64`), on the C++ lane
   first, at the tile wave arithmetic picks from a hand-chosen candidate list.
 
-Each is now a family whose regions name a *path* (`oasr/jit/recurrent_select.py`,
+Each is a family whose regions name a *path* (`oasr/jit/recurrent_select.py`,
 `oasr/jit/mlp_select.py`, sharing `oasr/jit/selection.py`):
 
 ```json
@@ -442,7 +446,7 @@ Each is now a family whose regions name a *path* (`oasr/jit/recurrent_select.py`
   tile, tactic; `oasr.jit.mlp.routed_gated_mlp`, hence `oasr.gated_mlp`) consult
   the family first, memoised per `(epoch, shape)`; with no file the lookup returns
   at once. A covered shape never reaches the hand-timed tables, so it is not an
-  extrapolation; an uncovered one runs exactly as before. Not consulted when
+  extrapolation; an uncovered one takes the cut-offs above. Not consulted when
   `OASR_RECURRENT_CUTE` / `OASR_GATED_MLP_CUTE` is `0` or `1`, when a
   `*_BACKEND` names a lane, or when a caller passes `_tactic`.
 - **Census**: `oasr tune census --family recurrent|gated_mlp --ckpt-dir CKPT`
@@ -497,7 +501,7 @@ Qwen2-Audio) always feeds its window, so every length gives one shape.
 | `inductor-max` | `max-autotune-no-cudagraphs` with `--backends` (default `ATEN,TRITON,CUTLASS,CUTEDSL`): Triton GEMM templates with fused epilogues, plus whatever the CUTLASS and CuTeDSL generators offer on this architecture |
 
 All four arms go through [the benchmark protocol](#the-benchmark-protocol):
-graph-captured loops, rotated weight copies sized by the model's weight bytes
+graph-captured loops, rotated weight copies sized by the encoder's weight bytes
 (`--max-copy-mib` bounds them), and interleaved rounds. Inductor's own CUDA
 graphs stay off because the harness captures every arm itself. One compiled
 graph serves every weight copy, since parameters are graph inputs. Compiles skip
@@ -563,6 +567,13 @@ config's `"kind"` is owned by exactly one runner of its family.
 | `fmha` | `oasr_cute` | `cute`, `auto` | no | `oasr.fmha`'s tuned choice |
 | `fmha` | `oasr_cxx` | `cxx` (split, Hopper tile) | no | `oasr.fmha`'s tuned choice |
 | `fmha` | `sdpa`, `cudnn`, `fa3`, `flashinfer` | the runner's name | **yes** | `oasr.fmha` → `oasr.functionals.attention_external` (`sdpa`: torch's own pick) |
+| `recurrent` | `oasr_scalar` | `scalar`, `auto` | no | the tuned choice of `oasr.layers.LSTM` / `RNN` |
+| `recurrent` | `oasr_gemm` | `gemm` | no | the tuned choice of `oasr.lstm_gemm_layer` / `rnn_gemm_layer` |
+| `recurrent` | `oasr_cxx_step` | `cxx` | no | the tuned choice of `oasr.lstm_gemm_layer` |
+| `recurrent` | `oasr_cute_step` | `cute` | no | the tuned choice of `oasr.lstm_gemm_layer` |
+| `gated_mlp` | `oasr_cxx` | `cxx`, `auto` | no | the tuned choice of `oasr.jit.mlp.routed_gated_mlp` |
+| `gated_mlp` | `oasr_cute` | `cute` | no | the tuned choice of `oasr.jit.mlp.routed_gated_mlp` |
+| `gated_mlp` | `oasr_gemm` | `gemm` | no | the tuned choice of `oasr.jit.mlp.routed_gated_mlp` |
 
 **What a runner declares.** `RunnerTraits`: `capturable` (may serve a shape a
 captured graph reaches), `batch_invariant` (a runner-wide guarantee that rows do
@@ -601,9 +612,9 @@ register_runner(MyGemm())
 **Resolution.** A region naming a runner's config is served only if a runner of
 that family owns the kind, the runner is available, it serves the op, and
 `supports()` accepts the problem. Otherwise the lookup falls through to the next
-tier and says so once. One config of a runner this process lacks used to make
-the whole file unreadable; now it costs only its own regions. A refused shape is
-not a declared gap: the fall-through lands on an OASR kernel.
+tier and says so once. A config of a runner this process lacks costs only its own
+regions, not the whole file. A refused shape is not a declared gap: the
+fall-through lands on an OASR kernel.
 
 **Dispatch.** The GEMM dispatcher binds a runner choice once per shape, when it
 first plans it, into its memoised plan (`_PLAN_RUNNER`); the call path invokes
@@ -628,10 +639,7 @@ gate, partition and the file unchanged. They are never pruned by the cost model
 and never dropped by the compile budget. An arm whose issue time was not
 measured borrows the median of its `issue_class` (all OASR launchers share one)
 at that point, else over the signature's other points -- issue time is a host
-cost and barely moves with M. (It used to borrow zero when no arm of its class
-reached the last halving stage at a point, which priced cuBLAS at its GPU time
-alone beside launchers charged their issue time: an H100 build handed cuBLAS
-the large-M regions it had lost and kept it out of the small-M ones it won.)
+cost and barely moves with M.
 
 ## The cost model
 
@@ -655,8 +663,10 @@ SM.
 The runtime **model tier** ranks the compiled configs for an aligned
 `gemm`/`gemm_activation` shape no entry covers — 11% geomean regret against 124%
 for the default on held-out Conformer widths — and needs the arch's tuning file
-to ship a model (`oasr tune build` writes one). `OASR_TUNE_MODEL_FALLBACK=0`
-turns it off.
+to ship a model (`oasr tune build` writes one). A pick replaces the default only
+where the model predicts at least 1.05x over it, so never on sm_90 or sm_100,
+whose native CUTLASS 3.x default the model cannot price.
+`OASR_TUNE_MODEL_FALLBACK=0` turns it off.
 
 ## The census
 
@@ -671,16 +681,16 @@ recording (decode paths the probes do not reach).
 
 The census engine loads the checkpoint's own frontend. An `EngineConfig` that
 names none gets a default `fbank`, which `dataclasses.replace` would otherwise
-pass back in as an explicit choice. Whisper was once probed with 448 fbank frames
-this way. A fixed-window frontend (`whisper_logmel`, 3000 frames) is keyed at
-exactly its window, never rounded up to the graph granularity: the encoder
-rejects 3008.
+pass back in as an explicit choice. A fixed-window frontend (`whisper_logmel`,
+3000 frames) is keyed at exactly its window, never rounded up to the graph
+granularity: the encoder rejects 3008.
 
 ## Building on other architectures
 
-`oasr tune prebuild` compiles every JIT module a build loads, without a GPU, for
-the target named by `OASR_CUDA_ARCH_LIST`. The modules are compiled, never
-loaded, concurrently, with the job budget split by translation-unit count.
+`oasr tune prebuild` compiles every JIT module a GEMM or 8-bit GEMM build loads,
+without a GPU, for the target named by `OASR_CUDA_ARCH_LIST`. The modules are
+compiled, never loaded, concurrently, with the job budget split by
+translation-unit count.
 `JitSpec`'s cache key has no device in it, only the sources, headers, compile
 commands and tool versions. A GPU box sharing the JIT directory therefore finds
 every library, provided it runs the same toolchain and environment (the same
@@ -690,8 +700,8 @@ image, as `ci/modal_tune.py` uses for both stages):
 OASR_CUDA_ARCH_LIST=9.0 OASR_JIT_DIR=/shared/jit/sm90 oasr tune prebuild --census offline.json --jobs 32
 ```
 
-`ci/modal_tune.py` uses it to build a tuning file for every architecture the
-shipped DB lacks. Its first stage compiles on a CPU-only container sized per
+`ci/modal_tune.py` uses it to build a GEMM tuning file for each of sm80, sm89,
+sm90 and sm100. Its first stage compiles on a CPU-only container sized per
 CUTLASS lane. Its second stage measures on the GPU, spawned as soon as that
 architecture's own compile lands. It is a separate app from the test app, so a
 tuning run never rebuilds the test image. The GPU stage builds with `--thin` at
@@ -763,11 +773,12 @@ everywhere, delete -- the first's entry.
 
 Census points are always measured unless `--thin` is given. With it,
 `--max-points` caps them too (`build.thin_census`): the smallest and largest M
-stay, and each of `max_points - 2` equal log-M bins keeps its heaviest point. A
-dropped point's weight, calls and must-tune flag move to the next kept point
-above it, the one whose region serves it. That is for dense streaming censuses,
-which key every cohort width: one signature can carry 140 Ms a few percent
-apart.
+stay, half of the remaining slots cut the log-M span into equal bins, the other
+half cut the cumulative weight into equal bins, and each bin keeps its heaviest
+point (a slot left over goes to the heaviest of the rest). A dropped point's
+weight, calls and must-tune flag move to the next kept point above it, the one
+whose region serves it. That is for dense streaming censuses, which key every
+cohort width: one signature can carry 140 Ms a few percent apart.
 
 ## `oasr.autotune()`
 
@@ -801,9 +812,9 @@ with oasr.autotune(cache="oasr_tune.json"):
 - Ops that cannot be graph-captured are timed eagerly (`warmup`/`rep` apply only
   there).
 
-Supported ops: `gemm`, `gemm_activation`, `gemm_log_softmax`, `bmm`,
-`group_gemm` (each with a torch/cuBLAS candidate), `conv2d`, `conv2d_activation`,
-and the recurrent layers.
+Supported ops: `gemm`, `gemm_activation`, `gemm_log_softmax`, `bmm` (each with a
+torch/cuBLAS candidate), `group_gemm`, `conv1d`, `conv1d_activation`, `conv2d`,
+`conv2d_activation`, and the recurrent layers.
 
 ## Environment
 

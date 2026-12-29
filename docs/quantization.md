@@ -33,7 +33,7 @@ engine = ASREngine(EngineConfig(ckpt_dir=..., quantization="int8_w8a8"))  # or "
 ```
 
 ```bash
-oasr-server --ckpt-dir <dir> --quantization int8_w8a8 [--quantization-option ignore=GLOB,...]
+oasr-server --ckpt-dir <dir> --quantization int8_w8a8 [--quantization-option ignore=GLOB,...] \
     [--quantization-option module_types=linear,pointwise_conv]
 ```
 
@@ -71,15 +71,16 @@ reason neither is accepted without a `scheme`.
 serve, at the model's sample rate; the loader refuses another rate rather than
 resample.
 
-`ASREngine.quantization_info()` and the engine's startup log report what is
-served: schemes, layer count, the KV-cache format, and the kernel each layer
-runs.  The accuracy and engine benchmark families take `--quantization`.
+`ASREngine.quantization_info()` reports what is served: the schemes, the layer
+count, the kernels in use and the KV-cache format.  The engine's startup log
+counts the layers by scheme and kernel.  The accuracy and engine benchmark
+families take `--quantization`.
 
 ### Choosing a format
 
 * **int8** is the faster W8A8 on GeForce parts, which run fp8 with fp32
   accumulation at half their int8 rate.  With calibration (`smoothquant_*`) it
-  matches full precision on every gated architecture.
+  stays within 0.3 WER points of full precision on every gated architecture.
 * **fp8** needs no calibration to stay accurate (online `fp8_w8a8` is the better
   online scheme on the U2++ gate), and runs at the int8 rate or faster on
   datacenter parts.  It needs sm89 or newer.
@@ -121,8 +122,8 @@ gated values and the commands that produced them.
 | U2++ Conformer, fp16, offline | 4.08 | 4.14 | 4.00 | 4.03 | 3.97 (fp8: 4.06; + `conv2d`: 4.00) |
 | U2++ Conformer, fp16, streaming | 3.70 | | | 3.73 | 3.64 (fp8: 3.67; + `conv2d`: 3.76) |
 | Whisper-tiny, fp16 | 3.67 | 3.64 | 3.67 | 3.61 (+ `conv1d`: 3.70) | |
-| Nemotron, fp16, offline / streaming | 2.59 / 2.41 | | 2.67 (offline) | 2.44 / 2.38 | |
-| Qwen2-Audio-7B, bf16 | 5.58 | 5.88 | | 5.52 | |
+| Nemotron, fp16, offline / streaming | 2.62 / 2.41 | 2.50 (offline, with `ignore=*.feed_forward1.*`) | 2.67 (offline) | 2.44 / 2.38 | |
+| Qwen2-Audio-7B, bf16 | 5.58 | 5.88 | | 5.85 | |
 
 An fp8 KV cache measures 3.70 on Whisper-tiny and 5.44 on Qwen2-Audio-7B.
 
@@ -135,7 +136,7 @@ calibration audio ─► checkpoint frontend      apply_quantization: a QuantMet
 observers on GEMM inputs                       strict load (dtype-checked) ─► .to(dtype) ─► .to(device)
 algorithm: smoothquant | rtn                   bind: each layer picks its kernel once
 QuantMethod.quantize_weight  ◄── shared ──►    link: fused norms, GEMM chains (from the layout)
-save_native(format_version=2)                 forward: [norm | producer | quantize] ─► scaled GEMM
+save_native(quantization=spec)                forward: [norm | producer | quantize] ─► scaled GEMM
 ```
 
 | Module | Owns |
@@ -145,6 +146,7 @@ save_native(format_version=2)                 forward: [norm | producer | quanti
 | `oasr/quantization/methods/` | `QuantMethod`: storage, weight quantization, kernel binding, forward, torch reference |
 | `oasr/quantization/kernels/lanes.py` | `ScaledMMLane`: which kernel serves a scheme on this GPU |
 | `oasr/quantization/calibration/`, `algorithms/` | Observers and the calibration loop; `rtn`, `smoothquant`, `static_inputs`, `static_conv_inputs` |
+| `oasr/quantization/recipes.py` | The named recipes: a scheme and the algorithms that choose its numbers, in order |
 | `oasr/quantization/apply.py`, `export.py`, `cli.py` | Glue, report, `oasr quantize` |
 | `oasr/layers/_quantizable.py` | `QuantizableLayer` and its two halves, `QuantizableGemm` and `QuantizableConv`; `QuantizedActivation` |
 
@@ -190,8 +192,8 @@ full-precision export stays version 1.  Readers accept both.
 The WeNet U2++ Conformer (`$CKPT_DIR`) is the worked example: 12 encoder blocks
 (d = 256, 4 heads, FFN 2048, a causal convolution module) and a bidirectional
 attention-rescoring decoder of 3 + 3 layers.  For any model, the engine's
-startup report gives each quantized layer's scheme and kernel, and the norm or
-GEMM that quantizes its input.
+startup report counts the quantized layers by scheme and kernel, and names each
+norm or GEMM that quantizes another layer's input.
 
 ### What is quantized
 
@@ -208,7 +210,7 @@ fbank [B, T, 80]
     convs.0                      Conv2d 1→256, 3x3/2, ReLU    fp16     skipped: one input channel
     convs.1                      Conv2d 256→256, 3x3/2, ReLU  int8 ¹   static input scale, no s
     out.0                        Linear 4864→256              fp16 ²
-    out.1, pos_enc               LayerNorm, rel. positions    fp16
+    pos_enc                      rel. positions               fp16
 │
 ▼ encoder.encoders.0 … 11, each:
   ┌ norm_ff_macaron              LayerNorm                    fp16
@@ -234,7 +236,7 @@ fbank [B, T, 80]
   └ x = norm_final(x + ½ · ffn)                               fp16
 │
 ▼   encoder.after_norm           LayerNorm                    fp16
-├─► ctc                          Linear 256→5002              fp16     → CTC prefix beam search
+├─► ctc                          Linear 256→5008 ³            fp16     → CTC prefix beam search
 └─► decoder (attention rescoring, below)
 ```
 
@@ -257,12 +259,13 @@ decoder.{left,right}_decoder, 3 layers each                   weights  s is fold
   │ feed_forward.w_1             Linear 256→2048, ReLU        8-bit    norm3
   │ feed_forward.w_2             Linear 2048→256              8-bit    w_1's rows
   └ x += ffn
-    after_norm, output_layer     LayerNorm, Linear 256→5002   fp16
+    after_norm, output_layer     LayerNorm, Linear 256→5008 ³ fp16
 ```
 
 ¹ Only with `--module-types linear,pointwise_conv,conv2d`, and int8 only.
 `convs.0` has one input channel, which no 8-bit kernel serves.
 ² Pinned to batch-invariant kernels ([Numerics](#numerics)).
+³ The checkpoint's 5002 classes, padded to a multiple of 8.
 
 That is 96 quantized GEMMs in the encoder (8 per block) and 60 in the decoder
 (10 per layer), plus `convs.1` when asked.  Everything else runs in the served
@@ -315,7 +318,7 @@ x
 │       scaled_mm                       feed_forward_macaron.w_2     ── fp16 f
 ├ +½f ► add_layer_norm_residual_quant   norm_mha                     ══ int8 + scales
 │       scaled_mm                       self_attn.linear_qkv         ── fp16 q, k, v
-│       gemm, matmul, fmha              linear_pos, attention        ── fp16 a
+│       add, fmha                       attention                    ── fp16 a
 │       quantize_per_token              self_attn.linear_out         ══ int8 + scales
 │       scaled_mm                       self_attn.linear_out         ── fp16 o
 ├ +o ─► add_layer_norm_residual         norm_conv                    ── fp16
@@ -324,12 +327,18 @@ x
 │       scaled_mm                       conv_module.pointwise_conv1  ── fp16
 │       glu, depthwise, norm + swish    conv_module                  ── fp16
 │       quantize_per_token + smoother   conv_module.pointwise_conv2  ══ int8 + scales
-│       scaled_mm                       conv_module.pointwise_conv2  ── fp16 c
+│       scaled_mm                       conv_module.pointwise_conv2  ── fp16
+│       mask                            conv_module                  ── fp16 c
 ├ +c ─► add_layer_norm_residual_quant   norm_ff                      ══ int8 + scales
 │       scaled_mm_quant                 feed_forward.w_1             ══ int8 at w_2's scale
 │       scaled_mm                       feed_forward.w_2             ── fp16 f
 └ +½f ► add_layer_norm_residual         norm_final                   ── fp16 x'
 ```
+
+Offline, the `add` puts the rel-pos term into the queries and keys, from rows that
+`linear_pos` computed once per layer (up to 2048 frames); a streaming chunk runs
+`linear_pos` and a batched GEMM for that term.  The two masks run only in the
+padded offline forward.
 
 What is fused, and why there:
 
@@ -351,8 +360,9 @@ What is fused, and why there:
   `pointwise_conv1` (after the cache concatenation) and `pointwise_conv2` (its
   smoother applied in the same pass), with one `quantize_per_token` launch each.
 
-The rescoring decoder runs the same pieces.  `norm1`, `norm2` and `norm3` emit
-8-bit for their GEMMs.  Under the fused recipe, `w_1` quantizes for `w_2`.
+The rescoring decoder runs the same pieces, except that its residual adds are
+launches of their own.  `norm1`, `norm2` and `norm3` emit 8-bit for their GEMMs.
+Under the fused recipe, `w_1` quantizes for `w_2`.
 `src_attn.linear_k` / `linear_v` quantize the encoder output with their runtime
 smoother.  A streaming chunk runs the same block, and the attention KV cache and
 the CNN cache stay in the served dtype.
@@ -406,7 +416,7 @@ accumulates exactly, fp8 sums every output in the same order whatever the tile,
 so a row's result does not depend on the batch.  The quantizing epilogue of a
 GEMM chain stores 8-bit output through TMA, which needs `N % 16 == 0`; a
 producer with another N runs the GEMM and the quantize as two launches, with the
-same bits.  `ASREngine.quantization_info()` names the kernel each layer runs.
+same bits.  `ASREngine.quantization_info()` names the kernels in use.
 
 At a decode step or a streaming chunk (M <= 16) the tiled int8 kernel is
 latency-bound: its 16-row tiles number N / 64, each walking all of K, so a
@@ -487,7 +497,8 @@ architecture has one.
 | `mma_sync` | the CUTLASS 2.x `mma.sync` kernels only -- on Hopper and Blackwell, the A/B arm for what the native kernels buy |
 | `torch` | `torch._int_mm` / `torch._scaled_mm`, an A/B baseline never chosen automatically |
 
-Naming one requires it: what it cannot serve is refused.
+Naming one requires it: a GEMM it cannot serve is refused.  Under `torch`, which
+has no int8 convolution, a quantized convolution runs its torch reference.
 
 Every tile of a quantized GEMM computes the same bits, so tuning changes speed
 only.  Tile selection and the tuning database are in
@@ -532,8 +543,8 @@ Only a dense, aligned convolution is quantized: `groups == 1`,
 `in_channels % 16 == 0` and `out_channels % 8 == 0`.  Anything else is skipped,
 with the reason recorded in the spec's `producer["skipped"]`; the usual skips
 are the one-channel stems of the Conformer, Nemotron and Zipformer subsamplings
-and the depthwise convolutions.  An explicit target that names such a layer is
-refused.
+and the depthwise convolutions of the last two.  An explicit target that names
+such a layer is refused.
 
 A quantized convolution quantizes its input in a separate pass, which for a
 front-end convolution over a large input is much of its remaining cost; the
@@ -583,8 +594,8 @@ same fused producers and the same recipes (`fp8_w8a8_rtn`, `smoothquant_fp8_w8a8
   alone or in any batch.  The order alone does not settle a K that is not a
   whole number of 32-element MMA steps (an `in_features` that is a multiple of
   16 and not of 32): its remainder falls where the tile's K depth puts it, so
-  such a layer is served by one K depth at every batch size
-  ([GPU support](#gpu-support)).
+  such a layer is served, at every batch size, only by tiles that put it in the
+  same place ([GPU support](#gpu-support)).
 * **Its own kernels.**  An int8-only deployment never compiles them.
 * **Speed** depends on the part ([Choosing a format](#choosing-a-format)).
 * **No convolutions** ([Convolutions](#convolutions-and-module_types)).
@@ -615,9 +626,11 @@ for the storage layout.
 
 ## Numerics
 
-The kernels and the torch reference (`oasr.functionals.quant`) agree bit for
-bit.  `Q` is 127 for int8 and 448 for e4m3; int8 rounds half to even, e4m3 rounds
-to nearest even and saturates:
+The quantize kernels and their torch reference (`oasr.functionals.quant`) agree
+bit for bit.  The GEMM and its reference (`oasr.functionals.scaled_mm`) agree to
+within one output ulp, plus the rounding of the fp32 accumulator under fp8.  `Q`
+is 127 for int8 and 448 for e4m3; int8 rounds half to even, e4m3 rounds to
+nearest even and saturates:
 
 ```
 quantize, per token (row r):   x'       = x · smooth_inv          (runtime-smoothed layers only)
@@ -625,7 +638,7 @@ quantize, per token (row r):   x'       = x · smooth_inv          (runtime-smoo
                                q_j      = clamp(round(x'_j · (Q / amax)), -Q, Q)
                                scale[r] = amax / Q
 static quantize:               q        = clamp(round(x · (smooth_inv · (1 / input_scale))), -Q, Q)
-weights, per output channel:   the per-token rule, on the host in fp32
+weights, per output channel:   the per-token rule, in fp32
 GEMM:                          out = act(a_scale[m] · (weight_scale[n] · acc) + bias[n]),
                                      rounded once to the output dtype
 ```
@@ -652,8 +665,8 @@ parameters stay inside fp16.  The model declares where `X / s` is absorbed:
 | Fold | Producer change | Valid when |
 |---|---|---|
 | `norm_affine` | LayerNorm / RMSNorm `γ /= s`, `β /= s` | only commuting ops (zero mask, zero pad, a same-domain cache `cat`) sit between norm and GEMM |
-| `v_to_o` | V rows of the fused QKV projection `/= s` | attention is linear in V per channel; tied per KV head under GQA |
-| `producer_rows` | the previous GEMM's rows and bias `/= s` | the activation between is positively homogeneous (ReLU) |
+| `v_to_o` | V's rows and bias `/= s`, in a fused projection or a separate `v_proj` | attention is linear in V per channel; tied per KV head under GQA |
+| `producer_rows` | the previous GEMM's rows and bias `/= s` | the map between is positively homogeneous per channel: a ReLU, or the gated MLP's `act(gate) · up` |
 | `runtime` | none: `smooth_inv = 1/s` on the consumer, applied by the quantize step; the weight takes `W · s` when it is quantized | always |
 
 Smoothing leaves the full-precision model computing the same function (up to
@@ -661,27 +674,27 @@ rounding); only the quantized model sees the difference.  A channel calibration 
 keeps `s = 1`, so out-of-domain audio cannot make it dominate its token's
 scale.
 
-Each architecture with a real checkpoint declares its layout in
-`quantization_layout()`; Zipformer and the icefall transducer do not, so online
-quantization serves them and SmoothQuant refuses them by name.  What stays full
-precision:
+Five of the seven architectures declare their layout in `quantization_layout()`;
+Zipformer and the icefall transducer do not, so online quantization serves them
+and SmoothQuant refuses them by name.  What stays full precision:
 
 | Architecture | Kept full precision |
 |---|---|
-| U2++ Conformer (encoder and rescoring decoder) | the subsampling front-end, `linear_pos`, the CTC head, the decoder's `output_layer` |
+| U2++ Conformer (encoder and rescoring decoder) | the subsampling front-end (except `convs.1`, when `module_types` adds `conv2d`), `linear_pos`, the CTC head, the decoder's `output_layer` |
 | Whisper | the conv front-end (unless `module_types` adds `conv1d`), the tied output head |
-| Nemotron | the subsampling, `relative_k_proj`, the predictor, the joint, `prompt_projector` |
+| Nemotron | the subsampling (except its pointwise convolutions, when `module_types` adds `conv2d`), `relative_k_proj`, the predictor, the joint, `prompt_projector` |
 | Paraformer | `predictor.*`, `output_layer` |
-| Qwen2-Audio | `lm_head`, `multi_modal_projector`.  RMSNorm cannot emit 8-bit output yet, so the LM's fused producers do not arm |
+| Qwen2-Audio | the audio tower's conv front-end (unless `module_types` adds `conv1d`), `lm_head`, `multi_modal_projector`.  RMSNorm cannot emit 8-bit output yet, so the LM's fused producers do not arm |
 
 ### Calibration
 
 Calibration runs one unpadded utterance at a time through the checkpoint's own
 frontend, in fp32 with TF32 off, over a sorted and evenly strided selection of
-the manifest.  It drives the encoder, and each AED / speech-LLM decoder the way
-it decodes, so decoder layers are calibrated too.  `oasr quantize --calib-dtype
-bfloat16` keeps the fp32 master on the host and calibrates a bf16 copy on the
-device, for a model whose fp32 master does not fit (a 7B LM is 33.6 GB in fp32).
+the manifest.  It drives the encoder, and each AED, NAR or speech-LLM decoder the
+way it decodes, so decoder layers are calibrated too.  `oasr quantize
+--calib-dtype bfloat16` keeps the fp32 master on the host and calibrates a bf16
+copy on the device, for a model whose fp32 master does not fit (Qwen2-Audio-7B
+is 33.6 GB in fp32).
 The manifest hash, selection rule and α are recorded in the spec's `producer`,
 and `quantization_report.json` beside the checkpoint lists every layer's scale
 ranges.
@@ -692,8 +705,8 @@ ranges.
 |---|---|
 | a format (NVFP4; FP8 is the worked example) | a preset in `spec.py`, a `QuantMethod` (`register_quant_method`) or a format of an existing one, its lanes, its quantize kernel |
 | a backend (another kernel generation; the native sm90 / sm100 lanes are the worked example) | a `ScaledMMLane` + `register_lane`, its lane id, config space and module in `oasr/jit/scaled_mm.py`; methods pick it through `choose_lane` |
-| an algorithm (GPTQ, AWQ) | `algorithms/<name>.py` + `register_quant_algorithm`; reuse the observers and `quantize_weight` |
+| an algorithm (GPTQ, AWQ) | `algorithms/<name>.py` + `register_quant_algorithm`, its import in `algorithms/__init__.py`, and a recipe in `recipes.py` that names it; reuse the observers and `quantize_weight` |
 | an architecture | `quantization_layout()` on the model — data only; online RTN works without it |
-| a GEMM-bearing layer | mix in `QuantizableGemm`, implement `gemm_weight()`, branch on `quant_method` first |
+| a GEMM-bearing layer | mix in `QuantizableGemm`, override `gemm_weight()` unless the weight is already `[N, K]`, branch on `quant_method` first |
 | a convolution-bearing layer | mix in `QuantizableConv` (KRSC / KSC weight, `in_features` = input channels), branch on `quant_method` first |
 | a layer kind | a `quant_kind` in `QUANT_KINDS` (`oasr/layers/_quantizable.py`), a method whose `serves(layer)` accepts it, and — if its input scale must be static — an entry in `STATIC_INPUT_KINDS` |

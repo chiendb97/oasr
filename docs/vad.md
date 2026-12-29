@@ -47,7 +47,8 @@ oasr-server ... --vad-mode endpoint --vad-option min_silence_ms=1500
 ```python
 from oasr.engine import ASREngine, EngineConfig, DecodingOptions
 
-engine = ASREngine(EngineConfig(ckpt_dir=..., vad={"mode": "observe"}))
+engine = ASREngine(EngineConfig(ckpt_dir=..., service_mode="offline",
+                                vad={"mode": "observe"}))
 rid = engine.add_request(wav, streaming=False,
                          decoding=DecodingOptions(vad_events=True))
 out = engine.run()[0]
@@ -62,10 +63,13 @@ for s in out.segments or ():
 | `off` (default) | — | — | n/a; nothing runs |
 | `observe` | labels the audio | events + segments | yes |
 | `endpoint` | **refused** | ends the **request** on silence | yes |
-| `segment` | cuts at speech boundaries | closes the **turn** on silence | no |
+| `segment` | cuts at speech boundaries | closes the **turn** on silence | no, except on a stream at real time (below) |
 
 `off` leaves every transcript byte-identical. `endpoint` is refused offline
 because an offline request already has exactly one utterance boundary: its end.
+Offline `observe` labels the audio with the decode family's own detector, for
+the requests that set `vad_events`; an offline engine refuses a waveform
+detector in any mode but `segment`.
 
 `endpoint` and `segment` both act on silence but are not variants of each
 other. `endpoint` stops recognising and hands the client its result — Google's
@@ -73,6 +77,13 @@ other. `endpoint` stops recognising and hands the client its result — Google's
 encoder, and keeps going on the same connection; the client sees one transcript
 that keeps growing, with the turn structure reported as speech events and
 segments.
+
+**`endpoint` with `silero` or `energy` needs audio that arrives at real time.**
+A waveform detector judges audio as it is fed, ahead of the encoder, and the
+stream ends in the tick an endpoint is decided, whatever the encoder has still
+to read. A recording sent all at once therefore comes back cut short, or empty.
+The same holds for a request that sets `single_utterance`. An ASR-derived
+detector reads the encoder's own output, so its endpoint cannot run ahead.
 
 ### What `segment` does to a stream
 
@@ -120,9 +131,10 @@ to be reached incrementally. `silero` and `energy` declare both; an ASR-derived
 backend is refused at engine construction naming the gap, as is a backend with
 weights when `--vad-model-dir` is unset.
 
-Two combinations are refused rather than degraded in this mode: `n_best > 1`
-(alternatives of separate turns do not compose into alternatives of the stream)
-and `overlap_partial_readback`.
+Two combinations are refused rather than degraded in streaming `segment`:
+`n_best > 1` (alternatives of separate turns do not compose into alternatives of
+the stream) and `overlap_partial_readback`. Offline, a request that was cut
+comes back with one hypothesis.
 
 ## Detectors
 
@@ -137,7 +149,15 @@ configured" is a first-class configuration rather than a degraded one** — and
 nearly free, since `ctc_blank` reads a column of the log-probs the fused head
 already produced. A decoder-derived signal is also the one that survives
 background noise, where an acoustic detector stays hot and silence never
-registers.
+registers. `llm` declares none, and a transducer under beam search or a Whisper
+checkpoint without `<|nospeech|>` cannot feed its own: with those, an engine
+that sets a mode and no `backend` refuses to start.
+
+A **streaming transducer** starts with its own detector but gets nothing from
+it: the engine hands the detector the encoder's hidden states instead of the
+emission frames it reads, logs `voice activity step failed` every tick, and
+reports no events, segments or endpoints. Give a streaming transducer `silero`
+or `energy`. Offline, `transducer_blank` works.
 
 The two families are complementary rather than alternative, which is why both
 exist: a cheap pre-ASR detector decides what to encode (`vad.mode="segment"`),
@@ -148,14 +168,15 @@ and an ASR-derived one decides when a turn ended (`vad.mode="endpoint"`).
 | `silero` | waveform | presegment, stream, posthoc | Silero VAD v5 (MIT, 309 633 params); needs `--vad-model-dir` |
 | `energy` | waveform | presegment, stream, posthoc | peak-relative log energy; dependency-free baseline |
 | `ctc_blank` | CTC log-probs | stream, posthoc | 1 − P(blank) per encoder frame |
-| `transducer_blank` | greedy emission frames | stream, posthoc | greedy decoding only |
+| `transducer_blank` | greedy emission frames | stream, posthoc | greedy decoding only; reports nothing on a stream (above) |
 | `cif_alpha` | Paraformer CIF α | posthoc | token rate, boxcar-smoothed |
-| `aed_no_speech` | Whisper prefill logits at `<\|startoftranscript\|>` | posthoc | `<\|nospeech\|>`; one frame per decoding window |
+| `aed_no_speech` | Whisper prefill logits at `<\|startoftranscript\|>` | posthoc | `<\|nospeech\|>`; one frame per decoding window, published as `no_speech_prob` rather than as segments |
 
 The roles say where a detector may be used: `presegment` runs before the
 encoder (required by `vad.mode="segment"`), `stream` reaches a verdict
-incrementally chunk by chunk (required by `segment` and `endpoint` in
-streaming), and `posthoc` only labels audio the ASR has already processed.
+incrementally chunk by chunk (required by every mode in streaming), and
+`posthoc` only labels audio the ASR has already processed (required by offline
+`observe`).
 
 ### `energy` and `silero`
 
@@ -183,27 +204,30 @@ in the dependency set, and the weights are remapped at construction. A plain
 `torch.save` of either the upstream tensors or the converted ones works too.
 
 **Placement.** Waveform detectors run on the **host** by default — the audio
-arrives there. ASR-derived detectors run beside the tensors they read, on the
-engine's device. `vad.device` overrides both. On CUDA a waveform detector runs
-on a stream of its own, at high priority: it shares the GPU with the encoder,
-and Silero's recurrence is a chain of one small kernel per 32 ms frame, each of
-which would otherwise queue behind the encoder's. Offline `segment` mode is
-where CUDA pays most: the detector is batched across requests (below), so its
-GPU time is a small fraction of the encoder's, while on the host it caps the
-fast models' throughput.
+arrives there — and `vad.device` (`--vad-device`) moves them. ASR-derived
+detectors run where the tensor they read is: on the engine's device, or on the
+host for the transducer's emission frames. On CUDA a waveform detector runs on a stream of
+its own, at high priority: it shares the GPU with the encoder, and Silero's
+recurrence is a chain of one small kernel per 32 ms frame, each of which would
+otherwise queue behind the encoder's. Offline `segment` mode is where CUDA pays
+most: the detector is batched across requests (below), so its GPU time is a
+small fraction of the encoder's, while on the host it caps the fast models'
+throughput.
 
 **When it runs.** Offline, a request the detector has to see is classified in
 batches: on the admitting thread when the engine is idle (a lone request pays
 no hand-off), otherwise by a thread of the detector's own, which takes
-everything admitted since its last call as one call. The next engine step fans
-each request out at its spans. A held request counts as waiting, an abort
-reaches it, and a detector failure comes back as an error output with
-`error_stage="vad"`. Silero lays a batch out flat and packs its recurrence, so
-utterances of different lengths cost neither padding nor one call each. In
-streaming, a detector that gates the encoder (`segment`) runs at the top of
-the tick, because the gate needs its verdict before the forward; any other
-runs behind the forward, while the encoder is on the GPU, and its events and
-endpoint still land in the same tick.
+everything admitted since its last call, up to four times `max_batch_size`
+requests, as one batch. The next engine step fans each request out at its
+spans. A held request counts as waiting, an abort reaches it, and a detector
+failure comes back as an error output with `error_stage="vad"`. Silero lays a
+batch out flat, so its convolutions see only real frames, and runs its
+recurrence once over the padded batch, so utterances of different lengths do
+not cost one call each. In streaming, a detector that gates the encoder
+(`segment`) runs at the top of the tick, because the gate needs its verdict
+before the forward; any other waveform detector runs behind the forward, while
+the encoder is on the GPU, and an ASR-derived one after the decode. Events and
+endpoints land in the same tick either way.
 
 ### ASR-derived detectors and the silence floor
 
@@ -255,9 +279,10 @@ audio.
 | `mode` | `"off"` | `off` / `observe` / `endpoint` / `segment` |
 | `backend` | `None` | registry kind; `None` = the decode family's own detector |
 | `model_dir` | `None` | checkpoint directory for a detector with weights |
-| `device` | `None` | host for waveform kinds, the engine's device for ASR-derived |
+| `device` | `None` | where a waveform detector runs; `None` is the host. An ASR-derived one runs where the tensor it reads is |
 | `sample_rate` | the model's | rate the waveform detectors see; the engine does not resample |
 | `frame_ms` / `hop_ms` | 25 / 10 | analysis geometry for detectors whose framing is configurable (`energy`); one with a trained window declares its own and ignores these |
+| `min_audio_s` | `None` | offline `segment`: a request no longer than this decodes whole, without running the detector, unless it is longer than the piece the encoder takes. `None` always runs it |
 
 **Segmentation** — unset values come from the preset.
 
@@ -265,13 +290,14 @@ audio.
 |---|---|
 | `preset` | `turn` or `segment`; `None` picks from the service mode |
 | `threshold` | probability at or above which a frame enters speech |
-| `neg_threshold` | probability below which a frame leaves speech; `None` derives `threshold - 0.15`, and the gap is what stops a trace hovering at the threshold from chattering |
-| `min_speech_ms` | drop speech runs shorter than this; in streaming it also delays the `speech_started` event by that much, though the timestamp still marks the true onset |
+| `neg_threshold` | probability below which a frame leaves speech; `None` derives `threshold - 0.15` (never below 0.01), and the gap is what stops a trace hovering at the threshold from chattering |
+| `min_speech_ms` | drop speech runs shorter than this; in streaming it also delays the `speech_started` event by that much, though the timestamp is still that of the onset, less `speech_pad_ms` |
 | `min_silence_ms` | silence shorter than this does not end a run |
-| `speech_pad_ms` | padding on each side of an emitted segment; inert in `observe` and `endpoint`, where the encoder sees every sample anyway, and load-bearing in `segment`, where audio is dropped |
-| `max_speech_s` | cut a run this long even without a silence. The segmenter cuts at the current frame, and offline those touching pieces are merged back and the result is cut again in the longest pause in reach, so no piece the encoder sees is longer than this. Pinned to `window - 2 * speech_pad` for a fixed-window frontend — see `segment` above |
+| `speech_pad_ms` | padding on each side of a reported segment; the event times carry it too. It changes what the encoder sees only in `segment`, where audio is dropped |
+| `max_speech_s` | cut a run this long even without a silence. The segmenter cuts at the current frame, and offline those touching pieces are merged back and the result is cut again in the longest pause in reach, so no piece the encoder sees is longer than this. In `segment` mode, capped at `window - 2 * speech_pad` for a fixed-window frontend — see `segment` above |
 
-**Endpointing** (streaming only)
+**Endpointing** (streaming only: `mode="endpoint"`, or a request that sets
+`single_utterance`)
 
 | Field | Default | Meaning |
 |---|---|---|
@@ -307,8 +333,9 @@ the endpointer fires when any rule does.
 | 2 | true | 1.0 | 0 | the ordinary end of a turn |
 | 3 | false | 0 | 20.0 | hard cap |
 
-Replace the set with `vad.endpoint_rules`, or override just the ordinary case
-per request with `endpoint_silence_ms`.
+Replace the set with `vad.endpoint_rules` (from Python: `--vad-option` carries
+one scalar per key), or override just the ordinary case per request with
+`endpoint_silence_ms`.
 
 Rule 2's 1.0 s is deliberately longer than the ~500 ms hosted APIs converge on:
 those pair the timer with a *turn-confidence* signal, so their silence
@@ -318,30 +345,32 @@ open-source consensus for one is 1.0–2.4 s.
 
 Trailing silence is counted robustly: a frame resets the counter only if the
 window ending at it is genuinely active (`activity_window_ms`,
-`activity_threshold`), so one spurious non-blank frame in a pause does not cost
-a whole endpoint.
+`activity_threshold`), so one spurious active frame from a waveform detector
+does not cost a whole endpoint. An ASR-derived detector widens every emission
+before the test sees it (0.1 s on each side for `ctc_blank`, 0.2 s for
+`transducer_blank`), so there one stray token in a pause does restart the count.
 
 ## What clients see
 
 | Surface | Field / event |
 |---|---|
 | gRPC `StreamingRecognitionConfig` | `single_utterance`, `enable_voice_activity_events` |
-| gRPC `SpeechEventType` | `END_OF_SINGLE_UTTERANCE`, `SPEECH_ACTIVITY_BEGIN`, `SPEECH_ACTIVITY_END`, `SPEECH_ACTIVITY_TIMEOUT`, with `speech_event_offset` |
+| gRPC `SpeechEventType` | `END_OF_SINGLE_UTTERANCE`, `SPEECH_ACTIVITY_BEGIN`, `SPEECH_ACTIVITY_END`, with `speech_event_offset`; `SPEECH_ACTIVITY_TIMEOUT` is declared and never sent |
 | `/v1/realtime` | `turn_detection: {"type": "server_vad", "silence_duration_ms": ...}` in `session.update`; `input_audio_buffer.speech_started` / `.speech_stopped` / `.committed` |
-| `/v1/audio/transcriptions` | `chunking_strategy`; per-segment rows and `no_speech_prob` in `verbose_json` |
+| `/v1/audio/transcriptions`, `/v1/audio/translations` | `chunking_strategy`; per-segment rows and `no_speech_prob` in `verbose_json` (for Whisper only the `no_speech_prob`) |
 | `RequestOutput` | `segments`, `speech_events`, `no_speech_prob`, `endpoint_reason` |
 
-Event offsets are **audio** milliseconds, never wall clock, so a jittery uplink
+Event offsets are **audio** time, never wall clock, so a jittery uplink
 cannot move a reported boundary.
 
-The segmenter's own knobs are engine-level, so the per-request fields that name
-them — gRPC `voice_activity_timeout`, `chunking_strategy`'s `threshold` /
-`prefix_padding_ms` / `silence_duration_ms` — are **rejected** rather than
-ignored, pointing at the `--vad-option` that sets them. `/v1/realtime` is the
-exception, because every OpenAI client sends `turn_detection.threshold` and
-`prefix_padding_ms` with its defaults: they are accepted there and not applied,
-and the session object the server sends back (`session.updated`) lists only
-what is in effect.
+The segmentation knobs and the two timeouts are engine-level, so the per-request
+fields that name them — gRPC `voice_activity_timeout`, `chunking_strategy`'s
+`threshold` / `prefix_padding_ms` / `silence_duration_ms` — are **rejected**
+rather than ignored, pointing at the `--vad-option` that sets them.
+`/v1/realtime` is the exception, because every OpenAI client sends
+`turn_detection.threshold` and `prefix_padding_ms` with its defaults: they are
+accepted there and not applied, and the session object the server sends back
+(`session.updated`) lists only what is in effect.
 
 Per-request options are *selective*: they change what is decoded or name a
 response field, so a family or an engine that cannot honour one **rejects the
@@ -350,18 +379,18 @@ request** rather than returning a response with the field quietly missing.
 | Option | Meaning |
 |---|---|
 | `single_utterance` | stop at the first turn boundary (streaming only) |
-| `vad_events` | emit transitions and fill `segments` |
-| `endpoint_silence_ms` | override the trailing silence that ends a turn |
+| `vad_events` | emit transitions and fill `segments`. Offline, only an `observe` engine fills them: a `segment` engine cuts the audio and returns `segments=None` |
+| `endpoint_silence_ms` | override the trailing silence that ends a turn (streaming only, 100 to 60000). It acts under `mode="endpoint"` or with `single_utterance`; an `observe` or `segment` engine accepts it alone and ignores it |
 
 ## Metrics
 
 | Metric | Says |
 |---|---|
-| `oasr_engine_endpoints_total{reason}` | turns the endpointer closed, by the rule that fired — a turn that ended because the audio ran out is deliberately not counted |
-| `oasr_engine_vad_segments_total` | segments produced |
+| `oasr_engine_endpoints_total` | turns the endpointer closed — a turn that ended because the audio ran out is deliberately not counted. The rule that fired is on the request (`endpoint_reason`), not on the metric |
+| `oasr_engine_vad_segments_total` | pieces `segment` mode cut requests into: offline spans, or turns closed on a stream |
 | `oasr_engine_audio_seconds_skipped_total` | encoder work segmentation avoided |
 | `oasr_engine_stage_host_seconds{stage="streaming.vad"}` | per-tick cost |
-| `oasr_engine_stage_host_seconds{stage="offline.vad"}` | per detector call in offline `segment` mode (one call per batch of requests) |
+| `oasr_engine_stage_host_seconds{stage="offline.vad"}` | per batch of requests the detector classified in offline `segment` mode |
 
 ## Adding a detector
 
@@ -372,10 +401,15 @@ request** rather than returning a response with the field quietly missing.
 2. `register_vad(VadSpec(...))`. Set `consumes`, `modes` and — if the signal is
    sparse — `min_silence_floor_ms` deliberately: the registry enforces the
    first two against each other, and the third is what stops a preset being
-   applied to a trace that cannot support it.
-3. A detector with weights declares its own `framing` and sets `needs_weights`;
-   one whose grid is the encoder's leaves `framing` as `None` and is told
-   `seconds_per_frame` by the engine.
+   applied to a trace that cannot support it. From a script, `import
+   oasr.vad.detectors` before the call: the built-in detectors load only into an
+   empty registry, so one registered ahead of them hides them all. A plugin on
+   the `oasr.vad` entry-point group loads after them and needs no such import.
+3. A waveform detector declares its `framing`, on the `VadSpec` and as the
+   detector's own property; one with weights also sets `needs_weights`, and one
+   that carries state between chunks sets `stateful`. One whose grid is the
+   encoder's leaves `framing` as `None` and is told `seconds_per_frame` by the
+   engine.
 
 Nothing else changes: no `EngineConfig` field, no engine edit, no serving
 change.

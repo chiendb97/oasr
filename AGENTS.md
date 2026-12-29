@@ -952,7 +952,7 @@ fails on one the code reads and the table lacks.
 | `OASR_GEMM_COMPILE_SET` | Which GEMM configs the JIT compiles: `tuned` (default: the ones the tuning tables, the untuned default and the coverage basis name) or `all` (the whole tuning space) |
 | `OASR_GEMM_STREAMK` | `0` skips compiling the Stream-K GEMM variants |
 | `OASR_GEMM_SPLITK_PARALLEL` | `0` skips compiling the parallel split-K GEMM variants |
-| `OASR_DISABLE_JIT` | `1` forbids compiling: a kernel module that is neither precompiled (`OASR_AOT_DIR`) nor in the JIT cache raises `JitDisabledError` naming it, instead of starting a compiler. For an image whose kernels were built ahead of time (`python -m oasr.aot`) |
+| `OASR_DISABLE_JIT` | `1` forbids compiling: a kernel module that is neither precompiled (`OASR_AOT_DIR`) nor in the JIT cache gives way to another backend that computes the same function, or, where there is none, raises `JitDisabledError` naming it. For an image whose kernels were built ahead of time (`python -m oasr.aot`) |
 | `OASR_USE_K2` | `1` builds the k2-backed WFST decoder (needs `pip install k2` + `K2_SOURCE_DIR`) |
 
 **Where things are kept**
@@ -963,13 +963,13 @@ fails on one the code reads and the table lacks.
 | `OASR_AOT_DIR` | Where precompiled kernel modules are looked for before the JIT cache: one or more directories written by `python -m oasr.aot` (a provider, or a directory of them), separated like `PATH`. Read-only. A module is loaded from one only when its sources, flags and architecture are this process's |
 | `OASR_JIT_CACHE_DIR` | The older name of `OASR_JIT_DIR`, read when that is unset |
 | `OASR_TUNE_USER_DB` | The user tier of the tuning database (default `~/.cache/oasr/tune`): a path moves it, `off` disables it. The test suite disables it, so a developer's own tuning never changes what a test observes |
-| `OASR_RS_BIN` | Path to an `oasr-server` executable, for `bench_service.py` |
+| `OASR_RS_BIN` | Path to an `oasr-server` executable, for `bench_service.py` and asrbench |
 
 **Which lane or back-end runs**
 
 | Variable | Purpose |
 |---|---|
-| `OASR_ATTN_BACKEND` | `auto` (default: the `fmha` tuning file's lane and tile for a covered shape, else the CuTeDSL kernel -- except a single-query decode step on sm120, which takes the C++ lane, the one that splits its keys) / `cxx` (the C++ CUTLASS/CuTe kernel) / `cute` (the CuTeDSL one) / `sdpa` (force fallback). Naming one **requires** it: a shape it cannot serve raises rather than falling back, and the tuning file is not consulted. Aliases: `cpp`/`cutlass`→`cxx`, `cutedsl`→`cute`. The library lanes (`cudnn`, `fa3`, `flashinfer`) are not process-wide: name one per call (`fmha(backend=...)`) or let a tuning file built with `oasr tune build --allow-external` pick it per shape |
+| `OASR_ATTN_BACKEND` | `auto` (default: the `fmha` tuning file's lane and tile for a covered shape, else the C++ kernel on sm90 and the CuTeDSL one elsewhere -- except a single-query decode step on sm120, which takes the C++ lane, the one that splits its keys) / `cxx` (the C++ CUTLASS/CuTe kernel) / `cute` (the CuTeDSL one) / `sdpa` (force fallback). Naming one **requires** it: a shape it cannot serve raises rather than falling back, and the tuning file is not consulted. Aliases: `cpp`/`cutlass`→`cxx`, `cutedsl`→`cute`. The library lanes (`cudnn`, `fa3`, `flashinfer`) are not process-wide: name one per call (`fmha(backend=...)`) or let a tuning file built with `oasr tune build --allow-external` pick it per shape |
 | `OASR_LAYERS_BACKEND` | `oasr` (default) or `torch` (parity oracles, and the "is this the kernels' fault" A/B). There is no `auto`. |
 | `OASR_FEATURE_BACKEND` | `torch` forces the reference feature frontend (A/B, parity oracle) |
 | `OASR_GATED_MLP_CUTE` | `auto` (default: the `gated_mlp` tuning file's path and tile for a covered shape, else the one-m-tile band) / `1` (take the fused gated MLP wherever it fits) / `0` (never). `1` / `0` bypass the tuning file |

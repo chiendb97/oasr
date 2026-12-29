@@ -6,9 +6,12 @@ HuggingFace Hub repo id (downloaded via `snapshot_download`) and resolves it to
 a registered model
 architecture plus a **complete bundle** — weights, model config, tokenizer
 spec, feature spec, and decoding defaults all travel together, so the engine
-never sniffs paths or applies engine-side defaults that fight the checkpoint.
+applies no default of its own that fights the checkpoint. A `units.txt` or
+`words.txt` it finds in the directory is read only when the bundle has no
+tokenizer spec.
 
 ```python
+import torch
 import oasr
 model, config = oasr.from_pretrained("/path/to/ckpt_dir")
 
@@ -49,15 +52,15 @@ oasr-server --ckpt-dir whisper-large-v3-turbo      # pulls on the way, if it has
 
 A name is what `--ckpt-dir`, `from_pretrained`, `oasr-convert` and
 `oasr quantize` all take. A repository id that is in the catalogue gets the
-same pin and the same file list: `--ckpt-dir nvidia/nemotron-3.5-asr-streaming-0.6b`
-used to download the whole repository at its default branch, a 2.3 GiB `.nemo`
-archive included that nothing here reads. `oasr pull --revision` and
-`--all-files` (and `revision=` / `allow_patterns=` in Python) override either.
+same pin and the same file list, so `--ckpt-dir nvidia/nemotron-3.5-asr-streaming-0.6b`
+leaves out that repository's 2.3 GiB `.nemo` archive, which nothing here reads.
+`oasr pull --revision` and `--all-files` (and `revision=` / `allow_patterns=` in
+Python) override either.
 An entry also carries the architecture a directory cannot state for itself, so
-the icefall transducer releases load without `--architecture transducer`.
+the icefall transducer releases load by name with nothing else said. The same
+files given as a local path need it [named](#resolution-precedence).
 
-Any other repository id is downloaded as it always was: whole, at its default
-branch.
+Any other repository id is downloaded whole, at its default branch.
 
 Where a checkpoint is looked for, in order:
 
@@ -67,26 +70,32 @@ Where a checkpoint is looked for, in order:
 
 A string that is none of these is **refused without asking the Hub**:
 `./models/whispr`, `/srv/x`, `a/b/c`, `final.pt`, and `models/whispr` when a
-`models` directory sits right there. It used to be sent as a repository id,
-which named a directory on your machine to a third party and came back as
-"repository not found".
+`models` directory sits right there. Sent as a repository id, it would name a
+directory on your machine to a third party and come back as "repository not
+found".
 
 The licence column is what the publisher's repository says, verbatim, or "not
 stated". It is there so a converted bundle can say where it came from; it is
 not legal advice, and a repository that states no licence grants none here.
 
 Adding an entry means running it. `tests/models/test_catalog.py` loads every
-entry whose checkpoint is present the way the catalogue says to, and holds its
-pins equal to the ones CI downloads by (`ci/modal_assets.py`).
+entry whose checkpoint is present the way the catalogue says to (but the 7B
+speech LLM, which has a suite of its own), and holds the catalogue's pins equal
+to the ones CI downloads by (`ci/modal_assets.py`).
 
 ## Resolution precedence
 
 1. **Native format** — the directory contains `oasr_config.json` → loaded
-   directly (safetensors, no conversion, no third-party deps).
+   directly (safetensors, no conversion, no third-party deps). An
+   `architecture=` that names another architecture raises.
 2. **Explicit override** — `from_pretrained(dir, architecture="transducer")`
    picks that converter, no sniffing.  Required for icefall
    pruned-transducer dirs (they sniff as `zipformer`, and hybrid checkpoints
-   carry both branches).
+   carry both branches).  `EngineConfig` has the same field, and `oasr-convert`
+   and `oasr quantize` take `--architecture`.  `oasr-server` has no such flag: put
+   `{"architecture": "transducer"}` in a JSON file and pass it as
+   `--engine-config`, or convert the directory first, since a native checkpoint
+   states its own.
 3. **Converter detection** — every registered `CheckpointConverter.detect()`
    inspects the directory for its own format markers, and the claims are
    **ranked** by `detect_specificity`:
@@ -98,23 +107,22 @@ pins equal to the ones CI downloads by (`ci/modal_assets.py`).
    | `DETECT_ASSET_LAYOUT` (10) | filename / asset conventions only (`exp/` layout, `epoch-*.pt`, `tokens.txt` beside the weights) — the default for a converter that declares nothing | `zipformer`, `transducer` |
 
    The highest-specificity claim wins; a **tie** at the top raises, listing the
-   candidates (pass `architecture=`).  **Zero** claims also raises now — the old
-   `"conformer"` fallback guessed WeNet for anything unrecognized and then failed
-   deep inside weight loading with a shape error, so the guess is refused where the
-   information is actually missing.
+   candidates (pass `architecture=`).  **Zero** claims raises too: a guessed
+   architecture would fail deep inside weight loading with a shape error, so it is
+   refused where the information is actually missing.
 
    Ranking exists so each `detect()` can state **only positive markers**. Several
-   formats share filenames — a FunASR dir carries a `model.pt`, a WeNet dir a
-   `final.pt`, both of which satisfy icefall's asset rule — and the previous answer
-   was `return False` guards *inside `IcefallConverter.detect`* naming WeNet's and
-   FunASR's markers. That put one format's knowledge in another's converter, so a
-   7th format meant editing an unrelated file. **When adding a converter, declare
-   `detect_specificity` and never add a negative guard for another format.**
+   formats share filenames — a FunASR dir carries a `model.pt`, which satisfies
+   icefall's asset rule — and a `return False` guard *inside
+   `IcefallConverter.detect`* naming FunASR's markers would put one format's
+   knowledge in another's converter, so a new format would mean editing an
+   unrelated file. **When adding a converter, declare `detect_specificity` and
+   never add a negative guard for another format.**
 
 ## Converter contract
 
 A `CheckpointConverter` (registered together with its model via
-`register_model(name, model_cls, config_cls, converter=...)`) implements
+`register_model(name, model_cls=..., config_cls=..., converter=...)`) implements
 `detect` / `build_config` / `build_aux` / `load_state_dict`, and `convert()`
 returns a `ConvertedCheckpoint` bundle:
 
@@ -126,37 +134,45 @@ returns a `ConvertedCheckpoint` bundle:
 | `state_dict` | source-format weights (name mapping happens in `Model.load_weights`) |
 | `tokenizer` | `TokenizerSpec` — kind + asset files + options (see `docs/tokenizers.md`) |
 | `features` | `FeatureSpec` — feature kind, sample rate, mels, LFR, window, normalize, `audio_scale` |
-| `decoding` | `DecodingDefaults` — default decode family, blank/sos/eos ids |
+| `decoding` | `DecodingDefaults` — default decode family, blank/unk/sos/eos ids |
+| `source_format` | which reader made the bundle (`"wenet"`, `"icefall"`, `"native"`, …) |
+| `quantization` | `QuantizationSpec` of a quantized native bundle, else `None` |
+| `provenance` | a native bundle's `provenance` section, else `None` |
 
-Legacy 4-method converters keep working through an adapter that fills the
-metadata via the historical path-sniffing behaviour.
+`convert()` is optional. A converter without it goes through an adapter that takes
+a `units.txt` / `words.txt` as the tokenizer, leaves the decoding ids at their
+defaults and emits no feature spec, so the engine's own `FeatureConfig` serves.
 
 ### Weight-load accounting
 
 `Model.load_weights` returns a `LoadReport{mapped, dropped, missing}`.  The
-registry warns about drops per the converter's declaration:
+registry accounts for drops per the converter's declaration:
 `expected_unused_prefixes` are silently fine (e.g. icefall's pruned-RNNT
 `simple_am_proj` / `simple_lm_proj` training heads), while
 `capability_drop_hints` produce a **named warning** describing the capability
 being lost (e.g. dropping a U2++ `decoder.*` branch would lose
-`ctc_aed_rescoring`).  Silent weight drops are a bug by policy.
+`ctc_aed_rescoring`).  A drop under `required_prefixes` **fails the load** with the
+converter's reason, because the model would compute something else without it
+(WeNet's `encoder.global_cmvn.*`).  Any other drop is a warning that lists the
+first few names.  Silent weight drops are a bug by policy.
 
 A model tensor the checkpoint does not fill (`missing`, beyond the computed
 buffers a model declares) **fails the load**: the model would otherwise run with
-it at its initial value.  That is how a WeNet Conformer with a misbuilt norm and
-an icefall transducer sniffed as Zipformer-CTC (with a random CTC head) both used
-to serve garbage after a warning.  The error carries whichever drop hints fired,
-which usually say what the directory really is — for the transducer, to pass
-`--architecture transducer`.  Every real checkpoint of every architecture fills
-its model exactly.
+it at its initial value and serve garbage, as an icefall transducer sniffed as
+Zipformer-CTC would with a random CTC head.  The error carries whichever drop
+hints fired, which usually say what the directory really is — for the transducer,
+to load it with `architecture='transducer'`.  (The hint also spells that
+`--architecture transducer`, a flag `oasr-server` does not have: see
+[above](#resolution-precedence).)  Every real checkpoint of every architecture
+fills its model exactly.
 
 ## Built-in converters
 
 | Ecosystem | Detect marker | Architecture | Notes |
 |---|---|---|---|
 | WeNet | `train.yaml` | `conformer` | U2/U2++ dirs with a `(bi)transformer` decoder keep the AED branch → `capabilities={"ctc","ctc_aed_rescoring"}`; an encoder, model class or `encoder_conf` value the Conformer does not implement is refused (see [models](models.md#conformer-wenet-u2u2)) |
-| icefall | `tokens.txt`/`bpe.model` + `epoch-*.pt`/`pretrained.pt` | `zipformer` (CTC) | config shape-inferred from the checkpoint; weights from `checkpoint_name` if present, else `pretrained.pt` / `model.pt` / `checkpoint.pt` / `cpu_jit.pt`, else the highest-numbered `epoch-<N>.pt`, else a lone `*.pt` (several other `.pt` files are refused, not resolved by name order); in the directory or its `exp/` |
-| icefall pruned-transducer | **not auto-detected** — `architecture="transducer"` | `transducer` | `encoder_type ∈ {conformer, zipformer}`; config inferred from `decoder.*`/`joiner.*` |
+| icefall | any one of `tokens.txt`, `bpe.model`, `epoch-*.pt`, `pretrained.pt`, `model.pt`, `checkpoint.pt`, `cpu_jit.pt` | `zipformer` (CTC) | config shape-inferred from the checkpoint; weights from `checkpoint_name` if present, else `pretrained.pt` / `model.pt` / `checkpoint.pt` / `cpu_jit.pt`, else the highest-numbered `epoch-<N>.pt`, else a lone `*.pt` (several other `.pt` files are refused, not resolved by name order); in the directory or its `exp/` |
+| icefall pruned-transducer | **not auto-detected** — `architecture="transducer"` | `transducer` | a Zipformer encoder, its config shape-inferred; predictor and joiner dims from `decoder.*`/`joiner.*` |
 | HF Whisper | `config.json: model_type=whisper` | `whisper` | emits `whisper` tokenizer + `whisper_logmel` features (`audio_scale=1.0`) |
 | HF Qwen2-Audio | `config.json: model_type=qwen2_audio` | `speech_llm` | fills omitted `text_config` fields from Qwen2 defaults; sharded safetensors |
 | FunASR Paraformer | `config.yaml: model: Paraformer` | `paraformer` | parses `am.mvn` CMVN into synthetic state-dict buffers; `funasr_char` tokenizer; LFR 7/6 features |
@@ -171,7 +187,7 @@ materializes any supported directory as a round-trippable native bundle:
 
 ```
 dst/
-├── oasr_config.json      # format_version 1: architecture + model config +
+├── oasr_config.json      # format_version 1: architecture + model config + aux +
 │                         # tokenizer/feature/decoding specs (2: + quantization),
 │                         # and where it came from (provenance)
 ├── model.safetensors     # post-load_weights state dict — loads via strict
@@ -188,17 +204,19 @@ Properties worth knowing:
 - The model's own state-dict `_metadata` is stamped at load so version-gated
   `_load_from_state_dict` remaps don't re-fire on native round-trips.
 - A **quantized** bundle (`oasr quantize`) is `format_version: 2` and carries a
-  `quantization` section — which layers are quantized, by which scheme, and the
-  provenance — with int8 `weight` and fp32 `weight_scale` tensors.  A
+  `quantization` section — which layers are quantized, by which scheme, and what
+  produced it — with int8 or fp8 `weight` and fp32 `weight_scale` tensors, plus
+  `smooth_inv` and `input_scale` where the scheme has them.  A
   full-precision export stays version 1; readers accept both.  The load sequence
   that keeps quantized tensors out of fp slots is
   `oasr.models.registry.materialize_model` ([quantization.md](quantization.md)).
 - `oasr_config.json` carries a **`provenance`** section: the OASR version that
-  wrote the bundle and its `source` — the
-  repository, commit and stated licence for a catalogue entry or a Hub cache
-  snapshot, or the source directory's *name* (never its path) for one of your
-  own. A bundle converted or quantized again keeps its first source. A bundle
-  written before the section existed has none; nothing requires it to load.
+  wrote the bundle and its `source` — the repository, commit and stated licence
+  for a catalogue entry, the repository and commit (`license` is `null`) for any
+  other Hub repository or cache snapshot, or the source directory's *name* (never
+  its path) for one of your own. A bundle converted or quantized again keeps its
+  first source. A bundle written before the section existed has none; nothing
+  requires it to load.
 
   ```json
   "provenance": {

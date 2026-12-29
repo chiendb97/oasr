@@ -1,13 +1,15 @@
 # OASR Serving — Rust frontend
 
 The `rust/` Cargo workspace builds the OASR serving core, which exposes the
-engine over both HTTP and gRPC.  The API surface is shaped after **Google Cloud
-Speech-to-Text v1** so existing tooling (REST conventions, `grpcurl`,
-OpenAPI-style clients) feels familiar.
+engine over both HTTP and gRPC.  `/v1/audio/*` and `/v1/realtime` are shaped
+after **OpenAI's audio API**, the gRPC service and `POST /v1/speech:recognize`
+after **Google Cloud Speech-to-Text v1**, so existing tooling (OpenAI's client
+libraries, `grpcurl`, OpenAPI-style clients) feels familiar.
 
 `pip install` compiles the core into the `oasr._core` PyO3 extension module (via
 setuptools-rust) and installs the `oasr-server` console script that runs it
-(`oasr/_server_cli.py`, which just forwards `sys.argv` into `oasr._core.serve`),
+(`oasr/_server_cli.py`, which sends Python's log records to the server's log,
+checks the JIT's toolchain and forwards `sys.argv` into `oasr._core.serve`),
 so the front-end ships with the wheel — no separate build step.  The same code
 also builds as a standalone binary (`rust/crates/oasr-server`) for `cargo`-only
 workflows; both share the `oasr-serve` crate.
@@ -21,24 +23,25 @@ Rust — then costs time in proportion to the audio: a 10 s request served about
 startup whenever it runs one.
 
 The `oasr` Python package is a **runtime dependency** of the front-end: it must
-be importable by the active interpreter.  There is no Python serving process —
-the former ZMQ worker was replaced by the in-process PyO3 engine.
+be importable by the active interpreter.  There is no Python serving process.
 
 The engine runs **in-process** via PyO3 — one Python `ASREngine` per
-`oasr-server` process.  Multi-GPU scale is one process per GPU, not
-multiplexing inside one process; `--gpus` starts and routes to them from one
-command ([Multi-GPU topology](#multi-gpu-topology)).
+`oasr-server` process, or `--engine-workers` of them on its one GPU.  Multi-GPU
+scale is one process per GPU, not multiplexing inside one process; `--gpus`
+starts and routes to them from one command
+([Multi-GPU topology](#multi-gpu-topology)).
 
 ## Workspace layout
 
 | Crate | Role |
 |---|---|
-| `oasr-wire` | Shared event/command types (`Cmd`, `Event`, `ErrorCode`, `ModelInfo`, `DecodingParams`). Pure Rust — no codec, no IPC. |
-| `oasr-engine-client` | PyO3-backed driver: the `PyEngine` wrapper, the `EngineDispatcher` thread that owns the GIL and drives `engine.step()`, and the `EngineClient` / `EnginePool` async facades. Exposes `auto-initialize` / `extension-module` features forwarding to pyo3. |
-| `oasr-asr` | Audio decode (WAV via `hound`, raw PCM) to f32 mono `bytes::Bytes`, plus sample-rate conversion (`resample.rs`, windowed-sinc via `rubato`). |
-| `oasr-server-http` | axum routes (Google STT v1-shaped REST). |
-| `oasr-server-grpc` | tonic `oasr.speech.v1.Speech` service plus the standard `grpc.health.v1.Health` service. Proto in `rust/proto/oasr_speech_v1.proto`. |
-| `oasr-serve` | Mode-agnostic serving core: `Cli` + `run(cli, argv, relaunch)` — builds the engine, the tokio runtime, and both listeners; with `--gpus`, the launcher instead (`src/launcher/`: replica processes, the per-request router, merged metrics). Shared by the binary and the extension module. |
+| `oasr-wire` | Shared event/command types (`Cmd`, `Event`, `ErrorCode`, `ModelInfo`, `DecodingParams`), and what both front-ends share: the API-key check, the request ids and the rule for logging a transcript. Pure Rust — no codec, no IPC. |
+| `oasr-metrics` | Every metric's name, kind, unit, help text and buckets, declared once, and the Prometheus recorder. |
+| `oasr-engine-client` | PyO3-backed driver: the `PyEngine` wrapper, the dispatcher thread that owns the GIL and drives `engine.step()`, and the `EngineClient` / `EnginePool` async facades. Exposes `auto-initialize` / `extension-module` features forwarding to pyo3. |
+| `oasr-asr` | Audio decode to f32 mono `bytes::Bytes` (WAV via `hound`, raw PCM and G.711, other containers via `symphonia`, Opus via libopus), plus sample-rate conversion (`resample.rs`, windowed-sinc via `rubato`), the `encoding` parser both front-ends share, the decode pool and the audio budget. |
+| `oasr-server-http` | axum routes: the OpenAI-compatible uploads, the `/v1/realtime` WebSocket, the Google STT v1-shaped REST route, the probes and `/metrics`. |
+| `oasr-server-grpc` | tonic `oasr.speech.v1.Speech` service. Proto in `rust/proto/oasr_speech_v1.proto`. |
+| `oasr-serve` | Mode-agnostic serving core: `Cli` + `run(cli, argv, relaunch)` — builds the engine, the tokio runtime, and both listeners, the standard `grpc.health.v1.Health` service on the gRPC one; with `--gpus`, the launcher instead (`src/launcher/`: replica processes, the per-request router, merged metrics). Shared by the binary and the extension module. |
 | `oasr-server` | Standalone binary: thin `main.rs` → `oasr_serve::run`; pulls `oasr-engine-client` with `auto-initialize`. |
 | `oasr-core` | cdylib `oasr._core` PyO3 module: `#[pymodule]` exposing `serve(argv)` → `oasr_serve::run` under `allow_threads`; pulls `oasr-engine-client` with `extension-module`. Built by setuptools-rust. |
 
@@ -73,8 +76,9 @@ oasr transcribe meeting.mp3
 ```
 
 `--ckpt-dir` takes the same sources as `EngineConfig.ckpt_dir`: a directory in
-any supported checkpoint format, or a HuggingFace Hub repo id (downloaded on
-first use — see `docs/checkpoints.md`).
+any supported checkpoint format, a catalogue name (`oasr models --available`
+lists them), or a HuggingFace Hub repo id.  The last two are downloaded on first
+use — see `docs/checkpoints.md`.
 
 `oasr-server --help` lists every flag.  `--service-mode` pins the engine to
 either `offline` or `streaming` for its entire lifecycle.  The default, `auto`,
@@ -82,9 +86,9 @@ lets the checkpoint choose when it is loaded: `streaming` when its encoder and
 the decode family can stream, `offline` otherwise (Whisper, Paraformer, a
 speech-LLM, attention rescoring).  The log line `--service-mode auto resolved`
 and `GET /v1/models` say which.  A `streaming` engine
-rejects the unary `Recognize` with `FAILED_PRECONDITION`; an `offline` engine
-serves **both** RPCs — see [Streaming text out of an offline
-engine](#streaming-text-out-of-an-offline-engine).
+rejects the unary `Recognize` with `FAILED_PRECONDITION`, and an HTTP upload
+with `400`; an `offline` engine serves **both** RPCs — see [Streaming text out
+of an offline engine](#streaming-text-out-of-an-offline-engine).
 
 > Building the workspace with `cargo build --release` instead produces the same
 > server as the `rust/target/release/oasr-server` binary; substitute that path
@@ -154,7 +158,7 @@ An existing **OpenAI client** works too — see
 
 | Surface | Path / Service | Notes |
 |---|---|---|
-| HTTP | `POST /v1/audio/transcriptions` | **OpenAI-compatible** multipart upload. Any supported container; `json` / `text` / `srt` / `vtt` / `verbose_json`; `stream=true` for SSE. |
+| HTTP | `POST /v1/audio/transcriptions` | **OpenAI-compatible** multipart upload (offline mode). Any supported container; `json` / `text` / `srt` / `vtt` / `verbose_json`; `stream=true` for SSE. |
 | HTTP | `POST /v1/audio/translations` | The same, forcing `task=translate` (Whisper-family checkpoints). |
 | HTTP | `GET /v1/realtime` | **WebSocket** streaming transcription. Binary PCM frames or base64; OpenAI realtime-transcription event names. |
 | HTTP | `POST /v1/speech:recognize` | Google-STT-shaped unary recognition (offline mode). Raw body, config in the query string — the lowest-overhead HTTP path. |
@@ -164,29 +168,33 @@ An existing **OpenAI client** works too — see
 | HTTP | `GET /readyz` | Readiness. 200 while an engine can be sent a request; 503 with the reason while it loads and when it is dead, wedged or stalled. See [When the engine fails](#when-the-engine-fails). |
 | HTTP | `GET /metrics` | Prometheus exposition. |
 | gRPC | `oasr.speech.v1.Speech/Recognize` | Synchronous unary (offline mode). |
-| gRPC | `oasr.speech.v1.Speech/StreamingRecognize` | Bidi streaming. In `streaming` mode audio is fed to the engine chunk by chunk; in `offline` mode audio is buffered until half-close and the **text** streams back (token streaming for AR families). |
+| gRPC | `oasr.speech.v1.Speech/StreamingRecognize` | Bidi streaming. In `streaming` mode audio is fed to the engine chunk by chunk; in `offline` mode audio is buffered until half-close and the **text** streams back (token by token from a speech-LLM, one final from the other families). |
 | gRPC | `grpc.health.v1.Health/Check` and `Watch` | Standard gRPC health checking. |
 
 ### Request ids
 
-Every response carries `x-request-id`, on both ports: a transcript, an error, a
-refusal for the key and a `404` alike. Over gRPC it is in the call's metadata
-and comes back in the response's.
+Once the engine has loaded, every response carries `x-request-id`, on both
+ports: a transcript, an error, a refusal for the key and a `404` alike. The
+`503` a loading server answers with has none. Over gRPC it is in the call's
+metadata and comes back in the response's.
 
 - **Send one and it comes back.** An id of up to 128 visible ASCII characters
   without spaces is repeated as sent. Anything else is replaced, because the id
   is written to the log and to a header and must not be able to end either.
 - **Send none and one is made**: 32 hexadecimal digits.
-- **Every log line of the request has it**, as `request_id`. That is how a
-  caller's "this request failed" is found in the server's log.
+- **The log lines the front-end writes for the request have it**, as
+  `request_id`. That is how a caller's "this request failed" is found in the
+  server's log. A realtime session is the exception: the id comes back on the
+  upgrade response, but the session's log lines have only the `rid` of each turn.
 - **With `--gpus`** the id is settled by the launcher and sent on to the
   replica it picks, so the same id finds the request in both logs.
 
 It names the request as the transport saw it. The engine keeps an id of its own
 for each decode (`rid` in the log, and `request_id` in the bodies that have
-one): a realtime session has one per turn, a long file one per window. A log
-line written while a request is served carries both. `oasr.client` puts the
-header's id on the error it raises (`OASRClientError.request_id`).
+one): a realtime session has one per turn, a long file one per window. The
+front-end's line that reports a result carries both, outside a realtime session;
+the dispatcher's lines carry `rid` alone. `oasr.client` puts the header's id on
+the error it raises (`OASRClientError.request_id`).
 
 **Two request shapes, one engine.** The OpenAI-shaped routes exist because
 every ASR client library, LLM app framework and "swap the endpoint" migration
@@ -221,16 +229,16 @@ print(client.audio.transcriptions.create(model="whisper-1", file=open("a.mp3", "
 |---|---|
 | `file` | **Required.** The audio, in any [supported container](#audio-formats). |
 | `model` | Accepted and ignored unless `--served-model-name` is set, in which case an unknown name is `404`. One process serves one model. |
-| `language` | Source language. BCP-47 (`en-US`) or ISO-639 (`en`); reduced to the primary subtag. Honored by families with a language control (Whisper); **rejected** by families without one, rather than ignored. Left out, a multilingual Whisper detects it and `verbose_json` says which. |
+| `language` | Source language. BCP-47 (`en-US`) or ISO-639 (`en`); reduced to the primary subtag. Honored by models with a language control (Whisper, and a Nemotron checkpoint with a language prompt); **rejected** by models without one, rather than ignored. Left out, a multilingual Whisper detects it and `verbose_json` says which. |
 | `prompt` | Text the decoder is conditioned on: spellings, names and style for Whisper (its last 223 tokens), the user turn for the speech-LLM family. **Rejected** by a model that cannot condition on one. |
 | `response_format` | `json` (default) · `text` · `srt` · `vtt` · `verbose_json`. |
 | `temperature` | `0` (default) is greedy; `> 0` samples (AR families). |
 | `timestamp_granularities[]` | `segment` and `word`, with `response_format=verbose_json`. `word` fills a `words` array; `segment` cuts `segments` into phrases. Both need a model that times words. |
-| `chunking_strategy` | `"auto"` or a `server_vad` object: segments from detected speech (see [Voice activity](#voice-activity)). |
+| `chunking_strategy` | `"auto"` or a `server_vad` object, with `response_format=verbose_json`: segments from detected speech, on a server in `--vad-mode observe` (see [Voice activity](#voice-activity)). |
 | `stream` | `true` streams the transcript as SSE (`json` / `text` formats only). Read in any letter case; anything that is not a boolean is `400`. |
 | `include[]` | **Rejected** (400, `param: "include"`) for any value: no decode family returns token log-probabilities or other optional fields, and a caller that asked would look for them. An empty value is ignored. |
 | `known_speaker_names[]`, `known_speaker_references[]` | **Rejected**: this server does not diarize. |
-| anything else | **Rejected** (400, `param` naming the field). A field this route does not know was read and dropped; a client that sent one could not tell. |
+| anything else | **Rejected** (400, `param` naming the field): a client could not tell that a field had been dropped. |
 
 What a model can act on is listed by `GET /v1/models` (`info.request_options`,
 `info.word_timings`), so a client can ask before it sends.
@@ -260,10 +268,10 @@ different things.
 **Segments and subtitles.** With a model that times words, `srt` and `vtt` are
 cut from the word timings, and so are the `segments` of a `verbose_json` request
 that asks for `timestamp_granularities[]=segment`. A cue ends at a pause of
-0.6 s, at the end of a sentence, at 7 s or at 84 characters, whichever comes
-first; it is shown on at most two lines of 42 characters, starts where its
-first word does, and never overlaps the next. Its text is a slice of `text`, so
-the cues joined are the transcript.
+0.6 s, at the end of a sentence once it has three words, at 7 s or at 84
+characters, whichever comes first; it is shown on at most two lines of 42
+characters, starts where its first word does, and never overlaps the next. Its
+text is a slice of `text`, so the cues joined are the transcript.
 
 A model that does not time words (`info.word_timings` in `GET /v1/models` has
 no `offline`) answers `srt` / `vtt` with one cue over the whole file, and
@@ -271,12 +279,16 @@ no `offline`) answers `srt` / `vtt` with one cue over the whole file, and
 not a segmentation.
 
 `verbose_json` without a granularity carries one segment spanning the
-utterance, or one per detected speech span under `chunking_strategy`, each with
-the words said in it. `language` is the language the transcript was decoded in:
-the one the request named, or the one Whisper detected. `avg_logprob` and
-`compression_ratio` are omitted rather than filled with plausible numbers. `end`
-is the last token's alignment when the family has one, the audio's duration
-otherwise. `request_id` and `finish_reason` are OASR extensions.
+utterance. Under `chunking_strategy`, a server in `--vad-mode observe` returns
+one per detected speech span instead, each with the words said in it. Whisper
+finds no spans: it keeps the one segment and adds the file's `no_speech_prob`. A
+server in `--vad-mode segment` accepts the field and still returns the one, and
+one without a VAD mode refuses it. `language` is the language the transcript was
+decoded in: the one the request named, or the one Whisper detected.
+`avg_logprob` and `compression_ratio` are omitted rather than filled with
+plausible numbers. `end` is the last token's alignment when the family has one,
+the audio's duration otherwise. `request_id` and `finish_reason` are OASR
+extensions.
 
 ### `POST /v1/audio/translations`
 
@@ -286,9 +298,7 @@ words.
 
 This needs a checkpoint whose decode family has a task control — Whisper today.
 Anything else answers `400` naming the limitation instead of transcribing and
-calling the result a translation. Before OASR had a per-request `task`, the
-transcribe-vs-translate choice was frozen in the checkpoint's
-`forced_decoder_ids` at conversion time, which is why this route did not exist.
+calling the result a translation.
 
 ### `stream=true` (server-sent events)
 
@@ -322,9 +332,9 @@ activity; without it they behave exactly as before. Full detail in
 
 | Surface | What appears |
 |---|---|
-| `POST /v1/audio/transcriptions` | `chunking_strategy` (`"auto"` or a `server_vad` object); real per-segment rows and `no_speech_prob` in `verbose_json` |
+| `POST /v1/audio/transcriptions`, `/v1/audio/translations` | `chunking_strategy` (`"auto"` or a `server_vad` object): under `--vad-mode observe`, one row per speech span in `verbose_json`, with its `no_speech_prob`; for Whisper, one `no_speech_prob` for the file |
 | `GET /v1/realtime` | `turn_detection` in `session.update`; `input_audio_buffer.speech_started` / `.speech_stopped` / `.committed` |
-| gRPC `StreamingRecognize` | `single_utterance` is honoured, `enable_voice_activity_events` emits `SPEECH_ACTIVITY_BEGIN` / `_END`, and `END_OF_SINGLE_UTTERANCE` is finally sent |
+| gRPC `StreamingRecognize` | `single_utterance` is honoured, `enable_voice_activity_events` emits `SPEECH_ACTIVITY_BEGIN` / `_END`, and `END_OF_SINGLE_UTTERANCE` is sent |
 
 `--vad-mode segment --vad-backend energy` works in streaming as well as offline,
 and needs no new wire field: a turn boundary is already a `speech_stopped` event
@@ -334,14 +344,22 @@ accumulating interims needs no change either. What the mode adds server-side is
 that the silence between turns is not encoded and the encoder cache is reset
 across it.
 
-Two things are rejected rather than ignored, and deliberately so. Per-session
-`turn_detection.threshold` / `prefix_padding_ms` and per-request
-`chunking_strategy` thresholds are **engine-level** settings here — a client
-setting one and seeing no change would reasonably conclude it had tuned
-something, so the request fails naming `--vad-option` instead. And
-`turn_detection.type: "semantic_vad"` is refused because deciding a turn is over
-from *what was said* needs a model trained to predict end-of-utterance, which
-this engine does not have.
+**A turn that ends on silence needs audio at real time when the detector is
+`silero` or `energy`.** Those judge audio as it arrives, ahead of the encoder, and
+the turn ends as soon as they decide. Audio pushed faster, such as a recording
+sent over `/v1/realtime` at once, ends before the encoder has read it, and its
+`completed` event carries a cut or empty transcript. The model's own detector
+(no `--vad-backend`) does not run ahead.
+
+Two things are rejected rather than ignored, and deliberately so. Per-request
+`chunking_strategy` thresholds and gRPC's `voice_activity_timeout` are
+**engine-level** settings here — a client setting one and seeing no change
+would reasonably conclude it had tuned something, so the request fails naming
+`--vad-option` instead. And `turn_detection.type: "semantic_vad"` is refused
+because deciding a turn is over from *what was said* needs a model trained to
+predict end-of-utterance, which this engine does not have. A realtime session's
+`threshold` / `prefix_padding_ms` are engine-level too, but accepted and not
+applied ([below](#get-v1realtime-websocket)).
 
 Event offsets are **audio** milliseconds, not wall clock, so transmission jitter
 cannot move a reported boundary.
@@ -358,14 +376,14 @@ Client → server:
 
 | Message | Meaning |
 |---|---|
-| `{"type":"session.update","session":{…}}` | Configure. Three spellings are read (below); a key that is not understood is **refused**, not ignored. Between turns it applies at once; during a turn, from the next one. |
+| `{"type":"session.update","session":{…}}` | Configure. Three spellings are read (below); a key that is not understood is **refused**, not ignored. Between turns it applies at once; during a turn, from the next one, except that a change of audio format is an `error` and ends the session. |
 | `{"type":"input_audio_buffer.append","audio":"<base64>"}` | One audio chunk. The first of a turn opens it. |
 | *a binary frame* | The same chunk without base64 — a third fewer bytes and no JSON parse. An OASR extension. |
 | `{"type":"input_audio_buffer.commit"}` | End of the turn. With nothing to commit, the answer is an `error` whose `code` is `input_audio_buffer_commit_empty` (and whose `error.event_id` is the commit's own), and the session goes on. |
 | `{"type":"input_audio_buffer.clear"}` | Discard the turn in progress. |
 
-Server → client. Every event carries an `event_id`; every event about a turn
-carries its `item_id`:
+Server → client. Every event carries an `event_id`; every event about a turn,
+`cleared` and `error` apart, carries its `item_id`:
 
 | Message | Meaning |
 |---|---|
@@ -398,10 +416,11 @@ one transcribes each turn when it is committed.
 **Where a session starts.** A client that connects as OpenAI's do —
 `?intent=transcription` in the URL, or the `OpenAI-Beta` header — starts from
 OpenAI's default format, 16-bit PCM at 24 kHz, because such a client may send
-audio before it configures anything. With the header it also gets the beta
-event names (`transcription_session.created` / `.updated`). Any other
-connection starts from the model's own rate. Either way, `session.created`
-says which.
+audio before it configures anything. With the header the first event also has
+its beta name, `transcription_session.created`; a client that configures with
+`transcription_session.update` is answered by `transcription_session.updated`.
+Any other connection starts from the model's own rate. Either way, the first
+event says which.
 
 Checked message for message against LiveKit's and Pipecat's OpenAI
 speech-to-text clients: both send the nested shape at 24 kHz, LiveKit with
@@ -438,8 +457,8 @@ oasr-server --ckpt-dir ... --cors-allow-origin '*'          # local demo
 
 Whether an inference endpoint should be callable from any page is an operator's
 decision, so it is never a default. `examples/web` is a working browser client
-against these two endpoints; it used to ship a 731-line FastAPI relay because
-neither existed.
+of this route and `/v1/audio/transcriptions`; its `server.py` relays the API
+calls from the page's own origin, so it needs no CORS.
 
 ## Audio formats
 
@@ -471,8 +490,10 @@ nothing here decodes, rather than producing something wrong.
 bounds the *encoded* request body on both surfaces. `--max-audio-seconds`
 (default 4 h) bounds the *decoded* waveform — once compressed containers are
 accepted the two stop being related, since a few MiB of MP3 is hours of audio
-and the allocation happens before anything could notice. Exceeding it is `413`,
-never a truncated transcript.
+and the allocation happens before anything could notice. Exceeding it is refused
+(`413` on the OpenAI routes, `400` on `speech:recognize`, `INVALID_ARGUMENT`
+over gRPC, an `error` event on a realtime session), never a truncated
+transcript. A live stream to a `streaming` engine is not held to it.
 
 **Decoding runs off the async workers.** Decoding and resampling a whole clip
 is CPU work for as long as the clip is -- seconds for an hour of compressed
@@ -487,9 +508,11 @@ and the throughput path pays nothing for the pool. A mono 16-bit or float WAV at
 the model's rate counts as raw PCM: its header is read, and its data chunk is
 converted in the same single pass rather than sample by sample. The waveform stays one `Vec<f32>`
 from the decoder to the engine hand-off: the decoder fills it, the resampler
-reads it, and it becomes the request's bytes without a copy, so a decode's peak
-is the waveform at the source rate plus the waveform at the model's rate. The
-streaming surfaces decode each chunk inline, which is a chunk's worth of work.
+reads it, and it becomes the request's bytes without a copy. So the peak of a
+WAV or raw-PCM decode is the waveform at the source rate plus the waveform at
+the model's rate; a compressed container is converted packet by packet, and only
+its waveform at the model's rate is held. The streaming surfaces decode each
+chunk inline, which is a chunk's worth of work.
 
 ## HTTP — the Google-shaped surface
 
@@ -518,10 +541,12 @@ curl -sS -X POST \
 Query parameters: `encoding` (required), `sample_rate` (defaults to the model's
 own rate; ignored when the body carries a container header), `priority` (lower
 is sooner; `0`, the default, is the most urgent class and a negative value counts
-as `0`), `max_alternatives`, plus the per-request decoding options
-(autoregressive decode families only — AED / speech-LLM; CTC ignores them): `max_new_tokens`,
-`temperature` (0 = greedy), `top_k`, `top_p`, `prompt` (Whisper's text prompt, the
-speech-LLM's user turn), `task` and `language`.  `max_alternatives > 1` makes the engine
+as `0`), `max_alternatives`, `enable_word_time_offsets` (word timings; refused by
+a model that cannot time words), plus the per-request decoding options:
+`max_new_tokens`, `temperature` (0 = greedy), `top_k` and `top_p` (autoregressive
+decode families only — AED / speech-LLM; the others ignore them), `prompt`
+(Whisper's text prompt, the speech-LLM's user turn), `task` and `language` (each
+refused by a model without that control).  `max_alternatives > 1` makes the engine
 detokenize that many n-best hypotheses (beam decode families), so every returned
 alternative carries a real transcript.
 
@@ -534,7 +559,7 @@ gRPC surfaces cannot disagree — they share one parser):
 | `LINEAR16` | Little-endian 16-bit signed PCM, mono. |
 | `LINEAR32F` | Little-endian 32-bit float PCM, mono *(OASR extension)*. |
 | `MULAW` / `ALAW` | ITU-T G.711, one byte per sample — what telephony sends. |
-| `WAV`, `FLAC`, `MP3`, `M4A`, `AIFF`, `CAF`, `OGG` | The container in the body; its embedded rate wins over `sample_rate`. |
+| `WAV`, `FLAC`, `MP3`, `M4A`, `AIFF`, `CAF`, `OGG`, `WEBM` | The container in the body; its embedded rate wins over `sample_rate`. `CAF`, `OGG` and `WEBM` are not in the proto enum: over gRPC, send them as `AUTO`. |
 | `OGG_OPUS`, `WEBM_OPUS` | Opus in the named container (the codec is read from the container either way). |
 | `AMR`, `AMR_WB`, `SPEEX_WITH_HEADER_BYTE` | `UNIMPLEMENTED` — see [Audio formats](#audio-formats). |
 
@@ -578,7 +603,7 @@ Two things worth knowing:
   Upsampling cannot invent the band above 4 kHz that the source never carried.
   The honest fix is an 8 kHz model variant, which the feature-frontend registry
   already anticipates.  For scale: the same 8 kHz bytes submitted *without*
-  conversion — what happened before this existed — decoded to
+  conversion decoded to
   `LAURE HO OFRESS WILL NOT CUT TWOS FROM NORTH THE SECOND HER UNCLE` in place
   of `PRINTING IN THE ONLY SENSE WITH WHICH WE ARE AT PRESENT CONCERNED …`.
 - **A WAV body's header wins.**  It is the only rate signal for `encoding=WAV`,
@@ -608,8 +633,12 @@ Success response (`200`):
 `confidence` is the hypothesis's softmax-normalized posterior among the
 returned n-best scores (`0.0` when the decode family emits a single
 hypothesis — Google's "unset when unavailable" convention).
-`resultEndTimeS` (end time of the last decoded token, seconds) appears only
-for decode families with token alignments (Paraformer CIF).
+`resultEndTimeS` (end time of the last decoded token, seconds) appears when the
+decode aligned its tokens: always for Paraformer, and for the other families
+that time words when the request set `enable_word_time_offsets`.  That option
+also puts `words` (`word`, `startTimeS`, `endTimeS`, `confidence`) on the first
+alternative.  `finishReason` (`stop` or `length`) appears when the decode family
+reports one.
 
 Error responses use the canonical Google error envelope:
 
@@ -619,23 +648,27 @@ Error responses use the canonical Google error envelope:
 
 | HTTP status | `status` field | When |
 |---|---|---|
-| 400 | `INVALID_ARGUMENT` | missing/empty body, missing `encoding`, undecodable audio bytes, out-of-range decoding options, audio longer than a fixed-window frontend allows |
+| 400 | `INVALID_ARGUMENT` | missing/empty body, missing `encoding`, undecodable audio bytes, audio over `--max-audio-mib` or `--max-audio-seconds`, out-of-range decoding options, an option the model cannot act on, audio longer than a fixed-window frontend allows under `--long-form false` |
 | 400 | `FAILED_PRECONDITION` | server is in `streaming` mode |
 | 404 | `NOT_FOUND` | unknown request id (internal bug) |
 | 501 | `UNIMPLEMENTED` | unsupported encoding |
 | 503 | `RESOURCE_EXHAUSTED` | over-capacity, retry with backoff |
-| 503 | `UNAVAILABLE` | dispatcher shutting down or engine lost |
+| 503 | `UNAVAILABLE` | dispatcher shutting down or engine lost; or the decoded audio does not fit `--max-buffered-audio-mib` (`Retry-After: 1`) |
 | 500 | `INTERNAL` | the engine failed the request (`finish_reason="error"`, see [engine.md § Failure isolation](engine.md#failure-isolation)), or otherwise |
+
+Three answers come from outside the route's handler and do not use this
+envelope: a missing or wrong API key (`401`) and an upload that does not fit
+`--max-buffered-audio-mib` as it arrives (`503`, `Retry-After: 1`) use OpenAI's,
+and a request past `--request-timeout-secs` is a `408` with an empty body.
 
 **A request the engine failed is a 500, not an empty transcript.** The engine
 answers a failed request with a terminal output whose `finish_reason` is
 `"error"` and whose text is whatever it had, usually nothing. The unary routes
 (this one, `/v1/audio/transcriptions` and `/translations`) and gRPC `Recognize`
-(`INTERNAL`) turn that into an error status. They used to return it as a 200
-with an empty transcript and count it as a success. A streamed transcription
-(`stream=true`) ends with its `error` event instead of `transcript.text.done`.
-The realtime WebSocket and gRPC `StreamingRecognize` keep the reason in-band,
-in their final's `finish_reason`.
+(`INTERNAL`) turn that into an error status. A streamed transcription
+(`stream=true`) ends with its `error` event instead of `transcript.text.done`, a
+realtime turn with an `error` event instead of `completed`, and gRPC
+`StreamingRecognize` with `INTERNAL` instead of a final.
 
 **Rejections are per-request.** Decoding options are range-checked at the mapping
 layer (`oasr_wire::DecodingParams::validated`, shared by HTTP and gRPC) and the
@@ -647,10 +680,10 @@ a 400 while every request coalesced with it is served normally. Bounds:
 `prompt` ≤ 4096 bytes.
 
 Two engine-side rejections also surface here as 400s rather than as wrong output:
-audio exceeding a fixed-window frontend's capacity (`whisper_logmel`: the 30 s
-Whisper window, shared by Qwen2-Audio — longer audio used to be silently
-truncated), and a per-request `streaming` flag that disagrees with the engine's
-mode.
+under `--long-form false`, audio exceeding a fixed-window frontend's capacity
+(`whisper_logmel`: the 30 s Whisper window, shared by Qwen2-Audio — by default
+longer audio is cut in its pauses and decoded window by window), and a
+per-request `streaming` flag that disagrees with the engine's mode.
 
 ### `GET /v1/models`
 
@@ -673,6 +706,7 @@ mode.
         "decode_method": "ctc",
         "capabilities": ["ctc", "ctc_aed_rescoring"],
         "sample_rate": 16000,
+        "quantization": null,
         "request_options": [],
         "word_timings": ["offline", "streaming"]
       }
@@ -683,13 +717,14 @@ mode.
 
 One entry per name this process answers to: the checkpoint, plus any
 `--served-model-name` aliases. The checkpoint's `id` is its public name: a Hub
-repository id as given, or the last component of a directory. The path on the
+repository id or a catalogue name as given, the repository id for a Hub snapshot
+directory, or the last component of any other directory. The path on the
 server is never sent, since every client can read this route. `object: "list"` and the per-row `object` /
 `owned_by` are what an OpenAI client expects; `info` is the OASR extension
 carrying what the engine actually loaded.
 
-`service_mode` / `decode_method` / `capabilities` / `sample_rate` are read back
-**from the
+`service_mode` / `decode_method` / `capabilities` / `sample_rate` /
+`quantization` / `request_options` / `word_timings` are read back **from the
 engine**, not from the CLI flags: `--engine-config` JSON wins on the Python side
 and several decode families are offline-only (`aed`, `llm`, `paraformer`,
 `ctc_aed_rescoring`), so the engine is the authority on what this process can
@@ -701,19 +736,20 @@ CTC *kernel* selector (`ctc_cuda` / `ctc_wfst`) — `decode_method` is the famil
 and that this model acts on (`language`, `task`, `prompt`); one that is not
 listed is refused, not ignored. `word_timings` lists the modes in which it can
 time words (`offline`, `streaming`), which is also what decides whether
-subtitles and `verbose_json` segments are cut into phrases.
+subtitles and `verbose_json` segments are cut into phrases. `quantization` names
+the scheme the weights are served in (`int8_w8a8`); `null` is full precision.
 
 ## gRPC
 
 Service: `oasr.speech.v1.Speech` in `rust/proto/oasr_speech_v1.proto`.
-Messages mirror Google's v1 schema; `tokens` (CTC token IDs), `requestId`,
-and the `RecognitionConfig` decoding extensions (`max_new_tokens`,
-`temperature`, `top_k`, `top_p`, `prompt`, `task` — per-request
-`DecodingOptions` for the AR decode families) are OASR extensions in the
-reserved field-number range.  `max_alternatives` is honored (n-best transcripts
+Messages mirror Google's v1 schema; `tokens` (token IDs), `finish_reason`,
+`request_id`, `priority` and the `RecognitionConfig` decoding extensions
+(`max_new_tokens`, `temperature`, `top_k`, `top_p`, `prompt`, `task` —
+per-request `DecodingOptions` for the AR decode families) are OASR extensions in
+the reserved field-number range.  `max_alternatives` is honored (n-best transcripts
 on beam decode families), `confidence` carries the softmax-normalized n-best
-posterior, and `result_end_time` is set when the decode family produces
-token alignments.
+posterior, and `result_end_time` is set when the decode aligned its tokens:
+always for Paraformer, elsewhere with `enable_word_time_offsets`.
 
 `enable_word_time_offsets` is honored — Google's own field name and shape.  The
 **top** alternative carries `WordInfo{start_time, end_time, word, confidence}`;
@@ -725,19 +761,18 @@ single-hypothesis decode — which is every request that did not ask for n-best.
 A family that cannot align rejects the request; see
 [decoding.md § Word timings](decoding.md#word-timings).
 
-`language_code` is **no longer accepted-and-ignored**: it now selects the
-language token on families that have one (Whisper), reduced from BCP-47 to its
-primary subtag (`en-US` → `en`). A family with no language control rejects a set
+`language_code` selects the language on models that take one (Whisper's language
+token, Nemotron's language prompt), reduced from BCP-47 to its primary subtag
+(`en-US` → `en`). A model with no language control rejects a set
 value rather than transcribing in the checkpoint's own language while the client
-believes otherwise. `model` and `audio_channel_count` remain accepted and
+believes otherwise. `model` and `audio_channel_count` are accepted and
 ignored. `single_utterance` is honoured on a server started with `--vad-mode`
 (see [Voice activity](#voice-activity)) and rejected with `INVALID_ARGUMENT`
 on one without it, as is `enable_voice_activity_events`.
 
 `StreamingRecognize` requires a **headerless PCM** encoding, for the same reason
-the realtime WebSocket does. Previously `encoding=WAV` on a stream silently
-mapped to raw f32, so the client's 44-byte RIFF header was decoded as eleven
-samples of noise at the front of every stream; it is now `INVALID_ARGUMENT`.
+the realtime WebSocket does. A container (`WAV`, `FLAC`, `AUTO`, …) is
+`INVALID_ARGUMENT`.
 
 ### `Recognize` (unary, offline mode)
 
@@ -745,7 +780,7 @@ samples of noise at the front of every stream; it is now `INVALID_ARGUMENT`.
 B64=$(base64 -w0 audio.wav)
 grpcurl -plaintext -import-path rust/proto -proto oasr_speech_v1.proto \
         -d "$(jq -n --arg b64 "$B64" \
-              '{config:{encoding:"WAV",sampleRateHertz:16000,languageCode:"en-US"},
+              '{config:{encoding:"WAV",sampleRateHertz:16000},
                 audio:{content:$b64}}')" \
         127.0.0.1:50051 oasr.speech.v1.Speech/Recognize
 ```
@@ -754,21 +789,23 @@ grpcurl -plaintext -import-path rust/proto -proto oasr_speech_v1.proto \
 
 The first inbound message **must** carry `streaming_config.config`;
 subsequent messages carry `audio_content` (raw PCM bytes in the declared
-encoding).  Set `streaming_config.interim_results=false` to suppress
-partials.  Each response message contains one `StreamingRecognitionResult`
-with `is_final=true` on the terminal frame.
+encoding).  Set `streaming_config.interim_results=true` to receive partials;
+unset, only the final is sent.  Each transcript message contains one
+`StreamingRecognitionResult`, with `is_final=true` on the terminal frame; a
+voice-activity event is a message of its own, without results.
 
 `sampleRateHertz` is validated at *open*, before any audio is admitted, and a
 non-model rate builds one resampler for the life of the stream (see
 [Sample rates](#sample-rates)).  Two consequences for a resampling stream: an
 outbound chunk is not the same duration as the inbound one that produced it (the
-filter holds up to ~64 ms back), and a chunk that splits a sample across the
+filter takes blocks of 1024 input samples, so it holds up to 128 ms back at
+8 kHz and 23 ms at 44.1 kHz), and a chunk that splits a sample across the
 message boundary is still `INVALID_ARGUMENT` — frame your chunks on whole
 samples.
 
 ```bash
 python scripts/grpc_stream.py --addr 127.0.0.1:50051 \
-    --wav tests/fixtures/hello.wav --chunk-ms 640
+    --wav /path/to/audio.wav --chunk-ms 640
 ```
 
 The script sends no language.  For a checkpoint with a language control, such as
@@ -779,8 +816,8 @@ Whisper, name one with `--language-code en-US`; any other checkpoint refuses it.
 Four decode families are offline-only — `aed`, `llm`, `paraformer` and
 `ctc_aed_rescoring` — because they cannot start before the utterance is complete
 (and `whisper_logmel` normalizes over a fixed 30 s window).  That is a constraint
-on **audio in**, not on **text out**: the autoregressive families emit one partial
-per request per engine tick, which is the normal token-streaming UX for an LLM
+on **audio in**, not on **text out**: the speech-LLM emits one partial per
+request per engine tick, which is the normal token-streaming UX for an LLM
 ASR client.
 
 So `StreamingRecognize` is served in `offline` mode too, with a different
@@ -795,9 +832,10 @@ Two consequences to plan for:
   dispatcher holds the GIL per tick, and one partial is emitted per tick, so it is
   a *user-visible latency knob* here rather than only an internal bound.  Measured
   cadence on a real 7B: `.artifacts/serving_perf.md` §4.
-* **One-shot families are unaffected.**  A CTC / Paraformer / rescoring engine
-  produces a single final through the same path (`interim_results` simply yields
-  nothing extra) — verified against a WeNet Conformer: exactly one response.
+* **The other families send one final.**  An AED (Whisper), CTC, transducer,
+  Paraformer or rescoring engine produces a single final through the same path
+  (`interim_results` simply yields nothing extra) — verified against a WeNet
+  Conformer: exactly one response.
 
 Half-close is the submit trigger; a client that never half-closes gets no result,
 exactly like a unary client that never finishes its request body.  A client that
@@ -829,7 +867,7 @@ grpcurl -plaintext -d '{"service":"oasr.speech.v1.Speech"}' \
 
 gRPC status mapping mirrors HTTP: `RESOURCE_EXHAUSTED`, `NOT_FOUND`,
 `INVALID_ARGUMENT`, `UNIMPLEMENTED`, `FAILED_PRECONDITION`, `UNAVAILABLE`,
-`INTERNAL`.
+`DEADLINE_EXCEEDED`, `UNAUTHENTICATED`, `INTERNAL`.
 
 ## Multi-GPU topology
 
@@ -991,6 +1029,9 @@ OASR_API_KEY=change-me oasr-server --ckpt-dir /path/to/ckpt \
   not its `model` field, so two checkpoints behind one port would answer for
   each other. Serve a second model from a second launcher. `/v1/models` is
   answered by any replica, and its `info` describes that replica.
+- **A set cannot change what the launcher owns.** `http-bind`, `grpc-bind`,
+  `api-key` and `log-format` are refused in a set too: they are the server's,
+  not a replica's.
 
 The set syntax is new in this release and may change before 1.0.
 
@@ -1020,21 +1061,24 @@ Measured deltas for each lever, on a specific box, are in
 ### Tuning knobs (exposed on `oasr-server`)
 
 Beyond `--max-batch-size` / `--chunk-size` / `--preferred-batch-sizes` /
-`--schedule-policy` / `--max-offline-pad-ratio`, the server now forwards the full
-`EngineConfig` tuning surface: `--max-batch-frames`, `--length-bucket-ratio`,
-`--max-wait-time`, `--streaming-cohort-admit`, `--partial-decode-interval`,
-`--overlap-partial-readback`, `--max-pinned-audio-seconds` /
-`--max-pinned-audio-total-seconds`,
+`--schedule-policy` / `--max-offline-pad-ratio`, the server has flags for these
+`EngineConfig` tuning knobs: `--max-batch-frames`, `--length-bucket-ratio`,
+`--max-wait-time`, `--streaming-cohort-admit`, `--streaming-feature-lookahead`,
+`--recycle-streaming-history`, `--partial-decode-interval`,
+`--overlap-partial-readback`, `--offline-collate-prefetch`, `--overlap-admit`,
+`--max-pinned-audio-seconds` / `--max-pinned-audio-total-seconds`,
 `--enable-sequence-packing` / `--max-packed-frames`,
 and the default-off `--use-ctc-cuda-graphs` / `--use-feature-cuda-graphs`
 (**keep them off** — both measured to regress; `.artifacts/engine_perf.md` §1).
-`oasr-server --help` lists them all.
+`oasr-server --help` lists them all, and a field without a flag of its own goes
+in the `--engine-config` JSON.
 
 **Offline CUDA-graph shapes.** In offline mode the server captures the offline
 encoder's graphs before it reports ready, and never while it serves
 (`--offline-graph-capture startup`, the default there). The shapes are
-`--offline-graph-batch-sizes` (default powers of two and the widths half-way
-between, `1, 2, 3, 4, 6, 8, … 48, 64`, or up to `--max-batch-size` if smaller)
+`--offline-graph-batch-sizes` (default `--preferred-batch-sizes` when that is
+set, else powers of two and the widths half-way between,
+`1, 2, 3, 4, 6, 8, … 48, 64`, or up to `--max-batch-size` if smaller)
 times the lengths: `--offline-graph-frame-buckets`
 (feature frames, 100 per second at a 10 ms hop), or by default every 64 frames
 up to 35 s of audio (`offline_graph_prewarm_seconds` in `--engine-config`, and
@@ -1098,12 +1142,14 @@ full-precision checkpoint; `kv_cache` stands alone. A checkpoint written by
 sent at all. A `quantization`
 object in `--engine-config` JSON wins over both flags.
 
-> **Known limitation.** The front-end configures `tracing`, not Python's
-> `logging`, so **no engine-side INFO line reaches the server's output** — the
-> VRAM derivation, the streaming-cache ceiling and the long-form messages are all
-> invisible. Only Python *warnings* surface. To see a derivation, construct the
-> engine from Python with `logging.basicConfig(level=logging.INFO)`. Details and
-> the outside-in workaround: `.artifacts/serving_perf.md` §5.
+> **Engine log lines.** The `oasr-server` command sends the engine's own log
+> lines — the VRAM derivation, the streaming-cache ceiling, the long-form
+> messages — to the server's log, at the `--log-level` and in the `--log-format`
+> given on the command line. Set as variables, `OASR_LOG_LEVEL` and
+> `OASR_LOG_FORMAT` change the server's own lines only. The standalone Rust binary
+> configures `tracing`, not Python's `logging`, so there only Python *warnings*
+> surface: to see a derivation, construct the engine from Python with
+> `logging.basicConfig(level=logging.INFO)`.
 
 Multi-paradigm serving: `--decode-method` selects among the checkpoint's
 advertised capabilities (e.g. `ctc_aed_rescoring` on a U2++ hybrid, `llm` on
@@ -1114,20 +1160,23 @@ incremental AR families additionally take `--max-new-tokens`,
 `--decode-admit-window-ms` (coalesce near-simultaneous arrivals into one decode
 batch), `--max-decode-slots` (in-flight AR request cap), and `--llm-prompt`
 (deployment-wide speech-LLM user prompt; per-request `prompt` decoding options
-override it).  LLM decode emits token-streaming partials over the same
-`Event::Partial` wire streaming CTC uses.
+override it).  The options that belong to one family go through
+`--decode-option key=value` ([decoding.md § Per-family
+options](decoding.md#per-family-options)).  LLM decode emits token-streaming
+partials over the same `Event::Partial` wire streaming CTC uses.
 
-**`--decode-admit-window-ms` is the knob that buys AR throughput.** An AR decoder
-step is weight-read bound, so its cost barely depends on how many rows it carries:
-total decoder forwards is the *sum over groups* of each group's step count, and
-groups cannot be merged after the fact (both decoder surfaces keep a shared scalar
-generation offset — per-row offsets are the prerequisite, shared with paged decoder
-KV). **So requests that arrive together are much cheaper than the same requests
-arriving apart.**
+**`--decode-admit-window-ms` trades first-token latency for AR throughput.** An
+AR decoder step is weight-read bound, so its cost barely depends on how many rows
+it carries: total decoder forwards is the *sum over groups* of each group's step
+count. Under greedy decoding, requests that arrive apart still share those steps:
+a batch prefilled while another generates joins its group (see
+[decoding.md](decoding.md#groups-merge-so-arrival-order-stops-mattering)). What
+they do not share is the encoder and prefill pass, and with dense decoder KV each
+join copies both caches.
 
 The window holds a thin waiting queue until it reaches `max_batch_size` or expires,
-recovering most of that loss. It costs up to one window of first-token latency for
-an *isolated* request, so it is **off by default** — turn it on for
+which saves those passes and copies. It costs up to one window of first-token
+latency for an *isolated* request, so it is **off by default** — turn it on for
 throughput-oriented deployments, leave it off when time-to-first-token dominates.
 
 **`--max-tick-ms` is the knob that bounds latency, not `--decode-steps-per-tick`.**
@@ -1139,21 +1188,23 @@ sharply for a throughput cost inside run-to-run noise.
 
 The residual p99 is the **prefill** tick (audio tower + projector + one LM forward
 over the whole prompt), which the decode deadline deliberately does not bound; a
-tick that spends its decode budget will not also prefill, so the two never stack.
+tick that spends its decode budget leaves the prefill to a later one. After eight
+such ticks in a row it prefills anyway, so long generations cannot starve
+admission.
 
 Measurements for both knobs: `.artifacts/engine_perf.md` §3.
 
 ## The dispatcher
 
 `oasr-engine-client::dispatcher` is the GIL-owning thread. It drains commands
-from the tokio mpsc channel, replays them into Python (`add_request` /
-`feed_chunk` / `cancel`), runs `engine.step()`, and pushes the resulting events
-back through per-request channels. HTTP and gRPC handlers stay on tokio and never
-touch the GIL.
+from the tokio mpsc channel, replays them into Python
+(`add_requests_batch_checked` / `feed_chunk` / `abort_request`), runs
+`engine.step()`, and pushes the resulting events back through per-request
+channels. HTTP and gRPC handlers stay on tokio and never touch the GIL.
 
 **Admission coalescing.** Contiguous `CreateOffline` / `CreateStreaming`
-envelopes are batched into one `add_requests_batch` Python call, which turns
-shallow service batches into deep ones under `asyncio.gather`-style bursts.
+envelopes are batched into one `add_requests_batch_checked` Python call, which
+turns shallow service batches into deep ones under `asyncio.gather`-style bursts.
 `--admit-window-ms` waits at most that long after the first envelope for
 siblings, and `--admit-gap-us` (default 500) closes it early once no admission
 has arrived for that long: a burst of clients lands within a few hundred
@@ -1167,8 +1218,8 @@ at once. `--admit-threshold` stops
 coalescing once that many have drained.
 `FeedChunk` / `Cancel` / `Ping` flush the admit batch first, to preserve
 `CreateStreaming → FeedChunk` ordering — and a `Cancel` or `FeedChunk` in hand,
-or landing mid-window, **ends** the wait, since the window used to tax the two
-most latency-sensitive commands for its full duration.
+or landing mid-window, **ends** the wait, so the window does not tax the two
+most latency-sensitive commands.
 
 **Requests still in the front-end.** An offline request spends time in the
 front-end before it reaches the engine: its body uploads, it waits for a decode
@@ -1180,11 +1231,10 @@ has been submitted or refused. Before each tick, the dispatcher passes its
 worker's share of that count (the count over the workers, rounded up) to
 `ASREngine.set_upstream_waiting` whenever it changes. The offline executor adds
 it to the requests waiting behind a forward when it decides whether to defer a
-CUDA-graph capture
-([`docs/engine.md`](engine.md) § `offline_graph_defer_when_backlogged`). Without
-it, the first request of a burst reached an idle engine alone and its shape was
-captured, holding the GIL that the rest of the burst needed for its own
-admission.
+CUDA-graph capture (`offline_graph_defer_when_backlogged` in
+[engine.md §6](engine.md#6-configuration-options)). Without it, the first request
+of a burst reached an idle engine alone and its shape was captured, holding the
+GIL that the rest of the burst needed for its own admission.
 
 **Tick pacing has two waits**, both a bounded `recv` (an arriving command wakes
 them in microseconds) rather than a sleep:
@@ -1204,20 +1254,21 @@ its per-tick step budget costs far more than 1 ms even when it emits nothing.
 
 `benchmarks/bench_service.py` is a load generator for `oasr-server`.  It
 auto-spawns the server unless `--server-url` is given, resolving it via
-`$OASR_RS_BIN`, then the `oasr-server` console script on `PATH`, then
-`rust/target/release/oasr-server`.
+`$OASR_RS_BIN`, then the `oasr-server` console script on `PATH`.  To measure a
+server built with cargo, set `OASR_RS_BIN=rust/target/release/oasr-server`.
 
 ```bash
 # Offline (HTTP + gRPC unary) — must launch the server in offline mode
+# A run measures one subroutine: --subroutine offline is the HTTP one
 python benchmarks/bench_service.py \
     --ckpt-dir /path/to/ckpt --audio-dir /path/to/wavs \
-    --subroutines offline grpc_offline \
+    --subroutine grpc_offline \
     --max-batch-size 64 --num-utterances 200 --concurrency 8
 
 # Streaming (gRPC bidi) — must launch the server in streaming mode
 python benchmarks/bench_service.py \
     --ckpt-dir /path/to/ckpt --audio-dir /path/to/wavs \
-    --subroutines grpc_streaming \
+    --subroutine grpc_streaming \
     --max-batch-size 64 --num-utterances 200 --concurrency 8 \
     --chunk-ms 640
 ```
@@ -1250,7 +1301,7 @@ buckets — is declared once, in
 [`rust/crates/oasr-metrics`](../rust/crates/oasr-metrics/src/lib.rs), and
 `oasr_metrics::install_recorder` is the only thing that builds the exporter.
 
-A ready-made Grafana dashboard covering everything below ships at
+A ready-made Grafana dashboard of the main series below ships at
 [`docker/monitoring/grafana/oasr-overview.json`](../docker/monitoring/grafana/oasr-overview.json), with
 a Prometheus scrape config and a compose file that provisions both next to it.
 **[`docker/monitoring/README.md`](../docker/monitoring/README.md) has the setup steps** — scraping,
@@ -1277,15 +1328,16 @@ since one listener fronts the whole pool.
 `mode` is `offline` or `streaming`; `outcome` is `ok`, `error` or `cancelled`.
 **A client hanging up is `cancelled`, not `error`** — on a realtime surface
 disconnects are normal, and counting them as failures makes an error-rate alert
-useless. A draining server (`UNAVAILABLE`) stays `error`, because that one is
-the server's problem to see.
+useless. Over gRPC a draining server (`UNAVAILABLE`) stays `error`, because that
+one is the server's problem to see; an HTTP request or realtime turn that the
+drain cuts off is `cancelled`.
 
 ### The SLIs
 
 | Metric | Type | What it tells you |
 |---|---|---|
 | `oasr_request_duration_seconds{api,mode,outcome}` | histogram | End-to-end request wall time. The number an SLO is written against. |
-| `oasr_audio_seconds_total{api,mode}` | counter | Audio the front-end accepted — counted **before** the submit, so audio a saturated engine refuses still reaches the denominator. **RTFx** is `rate(oasr_audio_seconds_total) / rate(oasr_request_duration_seconds_sum)`. |
+| `oasr_audio_seconds_total{api,mode}` | counter | Audio the front-end accepted — counted **before** the submit, so audio a saturated engine refuses still reaches the numerator. **RTFx** is `rate(oasr_audio_seconds_total) / rate(oasr_request_duration_seconds_sum)`. |
 | `oasr_request_audio_seconds{api,mode}` | histogram | Audio duration of one request — the utterance-length distribution the latency histogram has to be read against. |
 | `oasr_time_to_first_partial_seconds{api}` | histogram | The streaming SLI: **first inbound audio byte** to first partial transcript. Not from the socket opening — a client may hold a realtime session open and stay silent, and timing that would report the caller's behaviour as the server's latency. |
 | `oasr_time_to_final_seconds{api}` | histogram | The other streaming SLI: the **last audio** a stream, or one turn of a realtime session, sent to its final transcript. What a caller waits after it stops talking, which the request duration cannot say for a stream. |
@@ -1312,7 +1364,7 @@ the server's problem to see.
 | `oasr_dispatch_{admit,extract,route}_seconds` | histogram | The tick's sub-stages; `route` runs with the GIL released. |
 | `oasr_engine_{running,waiting}` | gauge | Engine-reported queue depth. `running` includes parked AR generations. |
 | `oasr_engine_outputs_total` | counter | `RequestOutput`s returned by `step()`. |
-| `oasr_requests_{admitted,rejected,busy}_total` | counter | Accepted / rejected at admission (invalid options, mode mismatch) / refused at `--max-concurrent-requests`. |
+| `oasr_requests_{admitted,rejected,busy}_total` | counter | Accepted / rejected at admission (invalid options, mode mismatch) / refused at the worker's cap (`--max-concurrent-requests`, and for a stream `--max-waiting-streams`). |
 | `oasr_engine_step_failures_total` | counter | Steps that raised, or that failed every request they finished for an engine reason. Three in a row make the engine *wedged*: `/readyz` and the gRPC health check go NotServing and it is sent nothing. |
 | `oasr_requests_cancelled_total` | counter | Requests aborted before completion — almost always a client disconnect. A rising count next to a flat `oasr_engine_outputs_total` means clients are giving up before the engine answers. |
 | `oasr_requests_failed_total{stage}` | counter | Requests the engine finished with an error, labelled by the stage that failed (`offline_prep`, `vad`, `offline_forward`, `offline_oom`, `prefill_oom`, `decode_step`, `decode_oom`, `streaming_forward`, `streaming_features`, `streaming_allocate`, `streaming_turn`, `streaming_finalize`). Distinct from `oasr_engine_step_failures_total`: this one means the executor *contained* the failure to the requests responsible and kept ticking, so a rising count here with a flat step-failure count is isolation working, not an outage. |
@@ -1321,13 +1373,13 @@ the server's problem to see.
 ### Engine internals
 
 Recorded inside Python (`oasr/engine/metrics.py`) and drained by the dispatcher
-every 250 ms, inside the GIL scope the tick already holds. Counters cross as
-**absolute totals** and are replayed with `Counter::absolute`, so a missed drain
-loses nothing and a repeated one double-counts nothing.
+every 250 ms, in a GIL scope of its own after the tick's events are routed.
+Counters cross as **absolute totals** and are replayed with `Counter::absolute`,
+so a missed drain loses nothing and a repeated one double-counts nothing.
 
 | Metric | Type | What it tells you |
 |---|---|---|
-| `oasr_engine_stage_host_seconds{stage}` | histogram | **Host** wall time per engine stage — see the warning below. `stage` is one of `offline.{collate,encode,prefill,decode,advance}` or `streaming.{schedule,allocate,features,encode,decode,finalize}`. |
+| `oasr_engine_stage_host_seconds{stage}` | histogram | **Host** wall time per engine stage — see the warning below. `stage` is one of `offline.{vad,collate,encode,prefill,decode,finalize,advance}` or `streaming.{schedule,allocate,features,encode,decode,vad,finalize}`. |
 | `oasr_engine_batch_size{mode}` | histogram | Rows in one executed batch. |
 | `oasr_engine_batch_padding_ratio` | histogram | Fraction of a padded offline batch that is padding — whether the bucketing policy is working, which is otherwise pure guesswork. Derived from host-side waveform lengths so the collate path gains no device-to-host sync. |
 | `oasr_engine_offline_{valid,batched,encoded}_frames_total` | counter | Offline encoder work in feature frames, at three points: the real audio, what the micro-batch spanned (rows × its longest row), and what the encoder ran after padding to a captured graph shape (the valid frames alone when packed). `rate(…batched…) / rate(…valid…)` is what mixing lengths in one batch costs, and `rate(…encoded…) / rate(…batched…)` what bucketing costs. Frame-weighted, unlike the histogram above, so the ratios hold over any window and any number of replicas. |
@@ -1343,7 +1395,10 @@ loses nothing and a repeated one double-counts nothing.
 | `oasr_engine_decode_slots_{in_use,capacity}` | gauge | AR decode slots. A capacity of `0` means no ceiling applies — the family is one-shot and parks nothing. |
 | `oasr_engine_tokens_generated_total` | counter | Tokens on finished outputs, counted once per request. |
 | `oasr_engine_search_overflow_total` | counter | Finished results whose decoder search hit a capacity limit it could not recover from, so the transcript **may be missing or have wrong words** (`RequestOutput.search_overflow`; each is also logged). Only the WFST decoder has such limits, and it re-decodes an overflowed lane offline and restarts an overrun stream before counting here. A steady rate means its capacity is too small for the traffic. |
-| `oasr_engine_audio_seconds_total` | counter | Audio admitted to the engine. Distinct from the front-end's `oasr_audio_seconds_total`, which the in-process Python API never touches; the gap between them is rejection at admission. |
+| `oasr_engine_audio_seconds_total` | counter | Audio admitted to the engine. Distinct from the front-end's `oasr_audio_seconds_total`, which the in-process Python API never touches; the gap between them is rejection at admission, and offline under `--vad-mode segment` also the audio the detector removed. |
+| `oasr_engine_vad_segments_total` | counter | Pieces `--vad-mode segment` cut audio into: the windows of an offline request, or the turns closed on a live stream. |
+| `oasr_engine_audio_seconds_skipped_total` | counter | Audio that `--vad-mode segment` removed before the encoder. |
+| `oasr_engine_endpoints_total` | counter | Turns the voice-activity endpointer ended (gRPC `single_utterance`, realtime `server_vad`). A turn that ended because its audio did is not counted. |
 | `oasr_engine_metric_samples_dropped_total` | counter | Non-zero means a histogram above is showing a **truncated** distribution — the collector buffered more samples between two drains than it may hold. Exported so the cap is visible instead of passing for a complete one. |
 | `oasr_gpu_{memory_used_bytes,memory_total_bytes}` | gauge | Device memory, sampled once a second. Device-wide, not this process's. |
 | `oasr_gpu_utilization_ratio` | gauge | NVML's fraction of its sampling window in which any kernel was resident — a **saturation hint, not SM occupancy**. A kernel using one SM of 170 reads as `1.0`. |
@@ -1384,7 +1439,7 @@ overhead: `.artifacts/monitoring_overhead.md`.
 `OASR_METRICS=0` binds the engine-side collector to a no-op if you want it gone
 anyway. The front-end and dispatcher metrics have no switch: the dispatcher's
 handles are resolved once at thread start, so its per-tick cost is a direct
-atomic update — *cheaper* than the macro call it replaced.
+atomic update — *cheaper* than a macro call.
 
 `--trace-dispatch` additionally logs rolling 2 s means of the tick sub-stages at
 INFO; the histograms above are the ones to alert on.
@@ -1414,6 +1469,11 @@ wrong default is worse than none.
 # Error rate. Cancellations excluded — a client hanging up is not a server fault.
 sum(rate(oasr_request_duration_seconds_count{outcome="error"}[5m]))
   / sum(rate(oasr_request_duration_seconds_count[5m]))            > 0.01
+
+# Requests the engine failed, on every route. The error rate above misses some of
+# them: a gRPC stream the engine failed is counted `ok`, a realtime turn `cancelled`,
+# and an upload answered with `stream=true` is not in the histogram at all.
+sum(rate(oasr_requests_failed_total[5m]))                         > 0
 
 # Streaming SLI: time to first partial.
 histogram_quantile(0.99,
@@ -1453,11 +1513,13 @@ sessions a replica holds (`--max-batch-size`): its sessions are open whether
 or not anyone is waiting.
 
 **A counter at zero and a counter that is absent are different things**, and
-which one you get depends on the scope it comes from. Dispatcher and
-request-scope handles are resolved once at startup, and resolving a handle
-registers the series, so `oasr_engine_step_failures_total … 0` is in the very
-first scrape. Engine-scope metrics drained from Python appear only once they
-have a value — on a healthy server `oasr_engine_metric_samples_dropped_total`
+which one you get depends on the scope it comes from. The dispatcher's per-tick
+handles are resolved once at startup, and resolving a handle registers the
+series, so `oasr_engine_step_failures_total … 0` is in the very first scrape.
+The `oasr_requests_*_total` counters appear with their first event, and
+request-scope series with the first request on their `api`. Engine-scope metrics
+drained from Python appear only once they have a value — on a healthy server
+`oasr_engine_metric_samples_dropped_total`
 and `oasr_engine_kv_exhausted_total` are **missing entirely**. Two of the rules
 above are therefore over absent series: they return *no data* rather than `0`
 and simply never fire, which is the behaviour you want but is indistinguishable
@@ -1498,9 +1560,10 @@ With a key set:
   restarts the server has to be able to ask whether it is up. `/metrics` and
   `/v1/models` ask for the key.
 
-`oasr transcribe`, `OASRClient(api_key=...)` and the examples read
-`OASR_API_KEY` and send it. Under `--gpus` the replicas check the key on what
-the launcher forwards, and the launcher asks for it on its own `/metrics`.
+`oasr transcribe` and `OASRClient` read `OASR_API_KEY` and send it;
+`OASRClient(api_key=...)` names another. Under `--gpus` the replicas check the
+key on what the launcher forwards, and the launcher asks for it on its own
+`/metrics`.
 
 Without a key, a server bound beyond the loopback logs a warning at start-up
 and answers anyone who can reach it. That is a legitimate way to run it --
@@ -1514,19 +1577,21 @@ deployment whose logs are as private as its audio.
 
 ## Limits, timeouts and shutdown
 
-Every bound below is explicit and logged at startup (`"serving limits"`), because
-the defaults that bit hardest were the ones nobody had written down.
+Every bound below is explicit, and the main ones are logged at startup
+(`"serving limits"`), because the defaults that bit hardest were the ones nobody
+had written down.
 
 | Flag | Default | What it bounds |
 |---|---|---|
 | `--max-audio-mib` | `256` | Largest audio payload per request. Drives **both** the HTTP body cap (including the multipart routes) and gRPC's `max_decoding_message_size`. One number, because tonic's undeclared 4 MiB default against HTTP's 256 MiB meant the same ~2-minute clip was accepted on REST and rejected on the surface this doc recommends for offline throughput — and axum's own 2 MiB multipart default would have reintroduced exactly that asymmetry on the upload routes. |
-| `--max-buffered-audio-mib` | `4096` | Most audio the server holds **at once**, across every request: uploads being received plus decoded waveforms waiting for the engine. The two limits above bound one request; without this one their product was the bound (256 requests of 256 MiB uploaded and 0.9 GiB decoded each). An upload reserves its `Content-Length` before its body is read, and a request that does not fit is answered `503` with `Retry-After: 1` (gRPC: `RESOURCE_EXHAUSTED`) rather than read, decoded and then refused. A compressed upload's waveform is reserved from an estimate and corrected once decoded. One request larger than the whole budget is still served, alone. `0` disables. |
-| `--max-audio-seconds` | `14400` (4 h) | Longest **decoded** waveform. A separate bound because a compressed container breaks the relationship between body bytes and audio seconds: a few MiB of MP3 is hours of waveform, allocated before anything could notice. Exceeding it is `413`, never a truncated transcript. `0` disables. |
-| `--max-concurrent-decodes` | the CPU count | Unary requests decoding and resampling their audio at once, shared by both listeners; the rest wait for a slot. Decodes run on tokio's blocking pool rather than the async workers, so the bound is on CPU and on resident waveforms -- each decode holds its audio at the source and the model rate until it finishes. Short raw PCM (or mono 16-bit / float WAV) at the model's rate bypasses the pool (see above). A decoder that panics on some input fails that request with `500` / `INTERNAL`. Minimum `1`. |
+| `--max-buffered-audio-mib` | `4096` | Most audio the server holds **at once**, across every request: uploads being received plus decoded waveforms waiting for the engine. `--max-audio-mib` and `--max-audio-seconds` bound one request; without this one their product was the bound (256 requests of 256 MiB uploaded and 0.9 GiB decoded each). An upload reserves its `Content-Length` before its body is read, and a request that does not fit is answered `503` with `Retry-After: 1` (gRPC: `RESOURCE_EXHAUSTED`) rather than read, decoded and then refused. A compressed upload's waveform is reserved from an estimate and corrected once decoded. One request larger than the whole budget is still served, alone. Audio that an offline engine's `/v1/realtime` sessions and gRPC streams buffer until their commit or half-close is not counted. `0` disables. |
+| `--max-audio-seconds` | `14400` (4 h) | Longest **decoded** waveform. A separate bound because a compressed container breaks the relationship between body bytes and audio seconds: a few MiB of MP3 is hours of waveform, allocated before anything could notice. Exceeding it is refused (see [Audio formats](#audio-formats)), never a truncated transcript. `0` disables. |
+| `--max-concurrent-decodes` | the CPU count | Unary requests decoding and resampling their audio at once, shared by both listeners; the rest wait for a slot. Decodes run on tokio's blocking pool rather than the async workers, so the bound is on CPU and on resident waveforms -- a decode holds its audio at the model's rate, and a WAV or raw-PCM one at the source rate too, until it finishes. Short raw PCM (or mono 16-bit / float WAV) at the model's rate bypasses the pool (see above). A decoder that panics on some input fails that request with `500` / `INTERNAL`. Minimum `1`. |
 | `--served-model-name` | *(unset)* | Names the OpenAI surface's `model` field must match. Unset accepts any name — what makes a client hardcoded to `whisper-1` work after a base-URL change. Set, an unknown name is `404`. Repeatable. |
 | `--cors-allow-origin` | *(unset)* | Origins allowed to call the HTTP API from a browser; `*` allows any. No CORS layer is installed when unset. Repeatable. |
 | `--request-timeout-secs` | `300` | Deadline for one **unary** request (HTTP `speech:recognize` and the OpenAI upload routes, gRPC `Recognize`), covering time queued for an in-flight permit. HTTP answers `408`, gRPC `DEADLINE_EXCEEDED`; a client's shorter `grpc-timeout` wins. A `stream=true` upload has sent its headers by then, so it ends with an `error` event instead, and the engine request is cancelled. `0` disables. |
 | `--stream-idle-timeout-secs` | `300` | Aborts a streaming RPC or `/v1/realtime` session that goes this long with no inbound message (the config, audio before half-close / commit) or no decode event (after). `0` disables. Deliberately *not* a blanket deadline — that would cut off healthy long-lived streams; a live stream can only be bounded by inactivity. |
+| `--max-concurrent-requests` | `256` | Requests one engine worker holds at once, waiting or running. Past it a new one is refused with `503` / `RESOURCE_EXHAUSTED`. |
 | `--max-inflight-connections` | `4 x --max-concurrent-requests` | Requests the **process** handles at once, one budget for both listeners; the rest queue (and are eventually cut off by the timeout). A unary request takes a permit for its life, which on HTTP lasts until its response has been sent, so a `stream=true` upload holds it until its last event; a `/v1/realtime` session or a gRPC `StreamingRecognize` holds one for its whole life and is refused when none is free (`503` / `RESOURCE_EXHAUSTED`), because a stream parked for a permit would sit outside every other bound. On HTTP the permit is taken before the body is read, so it also bounds resident bodies; on gRPC tonic has already read the message (`--max-audio-mib`) when the handler takes it. `/healthz`, `/readyz`, `/metrics` and the gRPC health service are **exempt** — a saturated server must still answer its own probes. `0` disables. |
 | `--max-waiting-streams` | `16` | Streaming only: live streams a worker accepts beyond its slots (`--max-batch-size`) before refusing new ones with `503` / `RESOURCE_EXHAUSTED`. A stream past the slots waits for one to free while its audio keeps arriving, so it falls behind real time with nothing telling the client; a refusal lets a load balancer place it elsewhere. The worker's cap is `min(--max-concurrent-requests, slots + this)`. |
 | `--shutdown-grace-secs` | `10` | How long in-flight work — requests, RPCs and realtime sessions — gets to finish after SIGTERM/SIGINT before what is left is cut. |
@@ -1547,8 +1612,7 @@ buffers several times the admissible work, each up to `--max-audio-mib`.
 2. In-flight requests, RPCs and realtime sessions get up to `--shutdown-grace-secs`
    to finish, with the engines still running.  A realtime session is waited for
    separately: once upgraded, a WebSocket is no longer a request the HTTP
-   listener's graceful shutdown can see, which is how sessions used to be cut
-   mid-utterance at the signal.
+   listener's graceful shutdown can see.
 3. At the deadline, each realtime session still open gets an `error` event and a
    `1001 going away` close (the code a client takes as "reconnect elsewhere"),
    and its engine request is cancelled.
@@ -1607,7 +1671,7 @@ or is abandoned while the command channel is full, leaves nothing behind either.
   `max_batch_size`.  Excess load returns HTTP 503 /
   gRPC `RESOURCE_EXHAUSTED` — clients should back off and retry.
 - Watch `oasr_dispatch_tick_seconds` p99. If it is far above your latency budget
-  on an AR decode family, lower `--decode-steps-per-tick`.
+  on an AR decode family, lower `--max-tick-ms`.
 - For local development, a single process pinned to one GPU keeps things
   simple; multi-GPU scale is `--gpus` (see
   [Multi-GPU topology](#multi-gpu-topology)).

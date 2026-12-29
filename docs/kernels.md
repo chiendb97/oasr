@@ -29,23 +29,23 @@ Python functional API (oasr/functionals/<family>.py)  — @oasr_api decorated
 
 | Path | Contents |
 |---|---|
-| `include/oasr/common/` | Shared types (`types.h`), scalar/vector dtype conversion (`vec_dtypes.h`), warp/block reduction (`reduction.h`), SM dispatch (`arch_dispatch.h`), per-SM hardware facts (`arch_facts.h`), epilogue functors, math utilities, and the split-K / Stream-K workspaces (`workspace_cache.h`, `graph_safe_workspace.h`); plus the Ampere-class CuTe toolkit the three CuTe families share (`cute_sm80.h`) and its CuTe-free tile rules (`tile_rules.h`) — see [The C++ CuTe families](#the-c-cute-families) |
+| `include/oasr/common/` | Shared types (`types.h`), scalar/vector dtype conversion (`vec_dtypes.h`), block-size and pointer-alignment helpers (`utils.h`), warp/block reduction (`reduction.h`), SM dispatch (`arch_dispatch.h`), per-SM hardware facts (`arch_facts.h`), epilogue functors, math utilities, and the split-K / Stream-K workspaces (`workspace_cache.h`, `graph_safe_workspace.h`); plus the Ampere-class CuTe toolkit the three CuTe families share (`cute_sm80.h`) and its CuTe-free tile rules (`tile_rules.h`) — see [The C++ CuTe families](#the-c-cute-families) |
 | `include/oasr/activation.cuh` | Vectorized exact GELU, sigmoid, tanh, ReLU, GLU, Swish, and Swoosh activations; sigmoid, tanh, ReLU, Swish and both Swooshes also consume regular padded row strides such as channel chunks without a copy |
 | `include/oasr/norm.cuh` | LayerNorm, RMSNorm, fused add+LayerNorm/RMSNorm (with optional residual passthrough), LayerNorm with a per-token 8-bit output, BatchNorm1d, GroupNorm, BiasNorm, CMVN, fused norm+activation |
-| `include/oasr/conv/` | `conv1d.cuh` (depthwise with asymmetric padding and optional FSMN mask/residual fusion, its varlen form over packed segments, depthwise fused with SiLU, causal); `grouped_conv2d.cuh` (grouped, depthwise and small-channel Conv2D); dense BTC Conv1D is the height-one specialization of the `conv2d.cuh` CUTLASS facade, and a pointwise Conv1D is a GEMM (`oasr.layers.PointwiseConv1d`) |
+| `include/oasr/conv/` | `conv1d.cuh` (depthwise with asymmetric padding and optional FSMN mask/residual fusion, its varlen form over packed segments, depthwise fused with SiLU, causal); `grouped_conv2d.cuh` (grouped, depthwise and small-channel Conv2D); the CUTLASS implicit GEMM of dense Conv2D (`conv2d_cutlass_template{,_sm90}.h`, `cutlass_conv2d_configs.h`) and its dispatching entry point `conv2d.cuh`. Dense BTC Conv1D is the height-one specialization of the same template, and a pointwise Conv1D is a GEMM (`oasr.layers.PointwiseConv1d`) |
 | `include/oasr/pooling.cuh` | BTC AvgPool1D and MaxPool1D; vectorized 2×2 specialization, generic padding/ceil/count semantics, and a flat narrow-channel path for one-channel traces |
 | `include/oasr/slot_state.cuh` | The batched gather / scatter of slot-cached streaming state: every declared state's active slots in one launch (per 48 states), each tensor as `[outer, rows, inner]` around its slot axis, descriptors passed by value as a `__grid_constant__` parameter block so a captured graph bakes them in |
 | `include/oasr/recurrent/` | LSTM and tanh/ReLU RNN inference: fused GEMV/cohort kernels (`recurrent.cuh`), CUTLASS 2.x recurrent GEMM and state epilogues (`recurrent_cutlass.cuh`) with Stream-K/Split-K candidates, the CUTLASS 3.x TMA warp-specialized path for SM90/SM100 (`recurrent_cutlass_sm90.cuh`), and the CuTe fused recurrent step (`recurrent_step_*.h`) |
 | `include/oasr/attention/` | The CuTe fused multi-head attention (`fmha_*.h`, `cutlass_fmha_configs.h`) |
 | `include/oasr/mlp/` | The CuTe fused gated MLP (`gated_mlp_*.h`, `cutlass_gated_mlp_configs.h`) |
 | `include/oasr/gemm/` | `gemm_cutlass_template.h` and `cutlass_gemm_configs.h` (the GEMM and grouped-GEMM kernels, instantiated once per config from `csrc/templates/`), `bmm.cuh`, and the dispatching entry points `gemm.cuh`, `group_gemm.cuh` and `gemm_log_softmax.cuh`: each names a tile per architecture, and instantiates one architecture when pinned or all of them when portable (see [Pinned and portable](#pinned-and-portable-modules)) |
-| `include/oasr/quant/`, `include/oasr/scaled_mm/` | Per-token and static 8-bit activation quantization, int8 and fp8 e4m3 (`quantize.cuh`'s `QuantTraits`; pinned numerics, bit-exact with the torch twins) and the 8-bit scaled GEMM: CUTLASS 2.x int8 `mma.sync` (int32 accumulator) or Ada e4m3 `mma.sync` (fp32, fast accumulation, one summation order for every tile) with an Sm80 EVT epilogue that dequantizes (per-token × per-channel), adds the bias and applies the activation — in the three-header layout, one JIT module per format. On sm90 / sm100 the native lanes (`*_sm90.h`): CUTLASS 3.x collective builders over TMA and wgmma (ping-pong or cooperative warpgroups) or tcgen05 (1-SM / 2-SM, a double-buffered tensor-memory accumulator), with the same epilogue as an Sm90 EVT tree whose activation is a runtime argument (one kernel per tile and output dtype, not five) and whose activation-scale leaf is a dynamic per-token / per-tensor broadcast; one JIT module per format and lane, int8 on sm100 built for `sm_100a` (`sm_100f` has no tcgen05 `kind::i8`). On sm120 the same template builds an fp8 lane (TMA and ping-pong warpgroups around `mma.sync`, CUTLASS's sm120 builder being fp8 only), which serves *beside* the e4m3 `mma.sync` lane rather than instead of it: one instruction in one K order, so the same bits, and each call takes the faster of the two at its shape. The element functors both generations share are `scaled_mm_functors.h`; the launcher checks, `csrc/scaled_mm_launcher.h`. The int8 `mma.sync` lane, and on sm90 the native int8 lane, also builds small-M *GEMV* variants (`scaled_gemv.cuh`: a CTA per few output channels, K split across its warps, `dp4a` into an exact int32 and the tiled epilogue's own functors, so the same bits) for decode-step M. See [quantization.md](quantization.md#gpu-support) |
+| `include/oasr/quant/`, `include/oasr/scaled_mm/` | Per-token and static 8-bit activation quantization, int8 and fp8 e4m3 (`quantize.cuh`'s `QuantTraits`; pinned numerics, bit-exact with the torch twins) and the 8-bit scaled GEMM: CUTLASS 2.x int8 `mma.sync` (int32 accumulator) or Ada e4m3 `mma.sync` (fp32, fast accumulation, one summation order for every tile) with an Sm80 EVT epilogue that dequantizes (per-token × per-channel), adds the bias and applies the activation — in the three-header layout, one JIT module per format. On sm90 / sm100 the native lanes (`*_sm90.h`): CUTLASS 3.x collective builders over TMA and wgmma (ping-pong or cooperative warpgroups) or tcgen05 (1-SM / 2-SM, a double-buffered tensor-memory accumulator), with the same epilogue as an Sm90 EVT tree whose activation is a runtime argument (one kernel per tile and output dtype, not five) and whose activation-scale leaf is a dynamic per-token / per-tensor broadcast; one JIT module per format and lane, int8 on sm100 built for `sm_100a` (`sm_100f` has no tcgen05 `kind::i8`). On sm120 the same template builds an fp8 lane (TMA and ping-pong warpgroups around `mma.sync`, CUTLASS's sm120 builder being fp8 only), which serves *beside* the e4m3 `mma.sync` lane rather than instead of it: one instruction in one K order, so the same bits at a K of whole 32-element MMA steps, and there each call takes the faster of the two at its shape (any other K stays on the `mma.sync` lane). The element functors both generations share are `scaled_mm_functors.h`; the launcher checks, `csrc/scaled_mm_launcher.h`. The int8 `mma.sync` lane, and on sm90 the native int8 lane, also builds small-M *GEMV* variants (`scaled_gemv.cuh`: a CTA per few output channels, K split across its warps, `dp4a` into an exact int32 and the tiled epilogue's own functors, so the same bits) for decode-step M. See [quantization.md](quantization.md#gpu-support) |
 | `include/oasr/scaled_conv/` | The int8 implicit-GEMM forward convolution of a quantized `Conv2d` / `Conv1d` (NHWC int8 input, KRSC int8 filter, exact int32 accumulator): CUTLASS 2.x has no EVT convolution, so it is `DefaultConv2dFpropWithBroadcast` with `ScaledConvOutputOp` -- the per-channel `input_scale * weight_scale` as the broadcast vector, the bias as a zero-stride source, the activation fused. JIT module `scaled_conv` (`oasr/jit/scaled_conv.py`), functional `oasr.scaled_conv2d` / `scaled_conv1d`. See [quantization.md](quantization.md#convolutions-and-module_types) |
 | `include/oasr/kv_quant/` | The quantize-and-scatter that writes an fp8 KV cache, one power-of-two scale per `(token, kv-head)` (`kv_quant.cuh`); the attention kernels that read it are the [FP8 KV variants](#fp8-kv-variants-fmha_kv8h) |
-| `include/oasr/transducer/` | The fused transducer decodes: greedy over a stateless predictor (`greedy_decode.cuh`; one utterance per thread-block cluster on sm_90+, `greedy_cluster.cuh`), greedy over an LSTM predictor (`lstm_greedy.cuh`), modified beam search (`beam_decode.cuh`), and one frame of that search after the joiner (`beam_topk.cuh`) |
+| `include/oasr/transducer/` | The fused transducer decodes: greedy over a stateless predictor (`greedy_decode.cuh`; one utterance per thread-block cluster on sm_90+, `greedy_cluster.cuh`), greedy over an LSTM predictor (`lstm_greedy.cuh`), the `(logit, token)` argmax key those two exchange (`greedy_key.cuh`), modified beam search (`beam_decode.cuh`), and one frame of that search after the joiner (`beam_topk.cuh`) |
 | `include/oasr/{softmax,topk,fft,features}.cuh`, `sort/` | The remaining families |
 | `include/oasr/ctc_decoder.cuh`, `include/oasr/wfst/` | GPU decoder kernels |
-| `csrc/<family>.cu` | TVM-FFI launcher |
+| `csrc/<family>.cu` | TVM-FFI launcher. Two export their functions themselves, with no binding file: `cudnn_conv2d_kernel_launcher.cu` (the cuDNN convolutions) and `gemm_ws_cache.cu` (the workspace cache's counters, built into the `gemm` module) |
 | `csrc/<family>_jit_binding.cu` | JIT binding exports |
 | `csrc/tvm_ffi_utils.h` | DLPack dtype dispatch, validation macros (`CHECK_CONTIGUOUS_INPUT`, `CHECK_LAST_DIM_CONTIGUOUS_INPUT`, `CHECK_VECTOR_ALIGNED`, `FLATTENED_ROWS`), the operand checks of the GEMM and convolution launchers (`CheckGemmOperands`, `CheckBmmOperands`, `CheckGroupGemmOperands`, `CheckConv2dOperands`), `OptionalDataPtr` |
 | `csrc/templates/` | Jinja2 templates (`.cu.jinja`) for config-specific instantiations: `{gemm,bmm,group_gemm,conv2d,scaled_mm}_cutlass_template{,_sm90}`, `scaled_conv2d_cutlass_template`, `scaled_gemv_template`, `bmm_general_template`, and the CuTe families' `fmha{,_split,_kv8,_decode}_template`, `gated_mlp_template` and `recurrent_step_template` |
@@ -57,10 +57,11 @@ Python functional API (oasr/functionals/<family>.py)  — @oasr_api decorated
 | `csrc/streaming/` | The streaming step loop's feature-ring append (`feature_ring.cc`, bound as `_C.streaming`): one call per tick for every ready stream, instead of a Python-to-ATen crossing per slice.  `oasr/engine/input_processor.py` keeps the Python reference (`OASR_STREAMING_NATIVE=0`) |
 | `csrc/tokenizers/` | The rendering half of the `symbol_table` tokenizer kind (`token_pieces`), which the word grouping calls once per finished hypothesis |
 
-Two launcher/binding pairs do not live at the `csrc/` root: the GPU CTC
-decoder's (`csrc/decoder/ctc/`, JIT generator `oasr/jit/ctc_decoder.py`) and the
-GPU WFST decoder's (`csrc/decoder/wfst/`, `oasr/jit/wfst_decoder.py`). Everything
-else follows the flat convention.
+Three launcher/binding pairs do not live at the `csrc/` root: the GPU CTC
+decoder's (`csrc/decoder/ctc/`, JIT generator `oasr/jit/ctc_decoder.py`), the
+GPU WFST decoder's (`csrc/decoder/wfst/`, `oasr/jit/wfst_decoder.py`) and that
+decoder's test-only CPU reference (`csrc/tests/wfst/`, the same generator
+module). Everything else follows the flat convention.
 
 ### The three-header CUTLASS pattern
 
@@ -96,7 +97,7 @@ by an arch-free kernel shell, and the dispatch is `*_launch_template.h` — see
 | Kernel family | Mode | Config source | Source generation |
 |---|---|---|---|
 | GEMM, BMM, GroupGEMM | **jinja** | `cutlass_gemm_configs.h` | Jinja renders `.cu` with baked-in config |
-| Dense Conv1D / Conv2D | **jinja** | `cutlass_conv2d_configs.h` | Jinja renders `.cu` with baked-in config; each tactic exports strict BTC/KSC Conv1D and NHWC/KRSC Conv2D entry points. SM75–89 and SM120 use the CUTLASS 2.x implicit GEMM; SM90/SM100 use the 3.x `conv::CollectiveBuilder` — see [Conv2D on SM90/SM100](#conv2d-on-sm90--sm100) for why that config is *not* a copy of the GEMM one. A Conv2D with fewer than 8 input channels runs on cuDNN instead (`csrc/cudnn_conv2d_kernel_launcher.cu`), or on sm_90, for the shapes they serve, on the small-channel kernels below |
+| Dense Conv1D / Conv2D | **jinja** | `cutlass_conv2d_configs.h` | Jinja renders `.cu` with baked-in config; each tactic exports strict BTC/KSC Conv1D and NHWC/KRSC Conv2D entry points. SM75–89 and SM120 use the CUTLASS 2.x implicit GEMM; SM90/SM100 use the 3.x `conv::CollectiveBuilder` — see [Conv2D on SM90/SM100](#conv2d-on-sm90--sm100) for why that config is *not* a copy of the GEMM one. A Conv2D with fewer than 8 input channels runs on cuDNN instead (`csrc/cudnn_conv2d_kernel_launcher.cu`), or on sm_90, for the shapes they serve, on the small-channel kernels below. A Conv1D whose input or output channels are not a multiple of 8 runs on cuDNN |
 | Depthwise / causal Conv1D | **direct** | `conv1d.cuh` | Depthwise launchers pick the vector or scalar path; the causal kernel is scalar |
 | Grouped / depthwise Conv2D | **direct** | `grouped_conv2d.cuh` | NHWC 3×3/7×7 specializations; bias and optional activation share the convolution launch. Padding may be `(before, after)` on either axis, and `lengths` makes the rows of `x[n]` past `lengths[n]` read as zero: a causal stem's masked, padded copy of a 256-channel activation is then never written. It also holds the subsampling stems' dense kernels (at most nine input taps, chosen over cuDNN on sm_90 by `_small_channel_eligible`): `smallChannelConv2d3x3Kernel` for the one-channel 3×3 window every in-tree front end opens with (U2++, Nemotron, Zipformer) -- input rows staged in shared memory, taps in registers, grid-stride tiles, an interior path with no bounds test; it writes at up to 1.8 TB/s on H100, 0.29–0.47× of cuDNN's time on U2++'s 1→256 -- and `smallChannelConv2dKernel` for any other window. Both accumulate in one order, bit-identical to the generic grouped kernel |
 | Norm | **direct** | `norm.cuh` | The launcher picks the vector or scalar path; a row-wise norm sizes its block from the hidden size |
@@ -105,6 +106,8 @@ by an arch-free kernel shell, and the dispatch is `*_launch_template.h` — see
 | Slot state | **direct** | `slot_state.cuh` | One warp per work item (a 4 KiB chunk of a wide row, or several narrow rows); the vector width per state is the widest that divides its addresses and strides |
 | Recurrent | **direct + CUTLASS** | `recurrent/recurrent.cuh` + `recurrent/recurrent_cutlass{,_sm90}.cuh` | fused low-latency GEMV at small batch, shared-weight batch warps for cohorts, sequence-wide input projection, state epilogues, autotuned Stream-K/Split-K for wide states, and TMA warp-specialized collectives on SM90/SM100 |
 | Fused attention, gated MLP, recurrent step (C++ CuTe) | **jinja (per variant)** | `cutlass_{fmha,gated_mlp,recurrent_step}_configs.h` + the CuTe-free tile headers | Jinja renders one `.cu` per variant of a *cell*; the tile is derived (attention) or chosen from a compiled table (MLP, recurrent step) — see [The C++ CuTe families](#the-c-cute-families) |
+| 8-bit GEMM and convolution | **jinja** | `cutlass_scaled_mm_configs{,_sm90}.h`, `cutlass_scaled_conv_configs.h` | Jinja renders one `.cu` per production tile, plus the int8 GEMM's small-M GEMV variants — see [quantization.md](quantization.md) |
+| GEMM + log-softmax, softmax, top-k, FFT, features, 8-bit quantize, fp8 KV store, CTC and WFST decoders, transducer decodes | **direct** | their `.cuh` | Static sources under `csrc/`; the GEMM + log-softmax one runs the architecture's [default tile](#one-default-configuration-per-architecture) |
 
 ### Pinned and portable modules
 
@@ -147,14 +150,17 @@ A binary runs only where it lists a target. `a`-suffixed targets (`sm_90a`,
 `sm_120a`) are not forward compatible and a newer generation does not run an
 older one's code, so a portable build names every generation it must serve:
 `OASR_CUDA_ARCH_LIST="8.0 9.0a 12.0a"`. A launch on a GPU the binary has no
-image for raises with CUDA's own message (`no kernel image is available`).
+image for raises. A GEMM passes on CUDA's own message (`no kernel image is
+available`); a dense Conv2D says only `operation not supported`, and a GEMM with
+log-softmax `unknown error`.
 
-Nothing on the serving path builds the portable mode, so it is kept alive by
-its tests: `tests/kernels/test_aot.py` builds each portable module and runs it
-against a reference on the test GPU, and the `aot` workflow compiles them for
-several architectures at once on every change to the kernel sources. That is
-not hypothetical care: the grouped GEMM's Hopper and Blackwell branches did not
-compile for months, and nothing noticed, because nothing built them.
+Nothing on the serving path builds the portable mode, so it is kept alive by its
+tests: `tests/kernels/test_aot.py` builds each portable module and runs it
+against a reference on the test GPU (`tests/decoders/test_wfst.py` the WFST
+decoder's), and the `aot` workflow compiles them for several architectures at
+once on every change to the kernel sources. That is not hypothetical care: the
+grouped GEMM's Hopper and Blackwell branches did not compile for months, and
+nothing noticed, because nothing built them.
 
 `CUDA_ARCHITECTURES` (`CMAKE_CUDA_ARCHITECTURES`) configures the CMake graph,
 which builds `oasr/_C.so` and compiles no kernel. The kernels' architectures
@@ -177,15 +183,16 @@ OASR_GEMM_DEFAULT_WGMMA(90, 128, 64, 64, 1, 1, 1, 3, 0)      // sm, tile m/n/k, 
 | Python | `oasr/jit/default_configs.py` parses the same lines | `oasr.jit.gemm.GEMM_DEFAULT`, `oasr.jit.conv.CONV2D_DEFAULT` |
 
 So three kernels that used to be chosen in three places are one: the variant a
-shape with no tuning entry runs, the kernel a portable module runs, and the
-GEMM inside the fused `gemm_log_softmax` launcher. They were not: the headers
-ran a `16x128x64` tile and Python a `128x128x64` one. On the CUTLASS 2.x
-architectures a default must stay in the
-[batch-invariant](#batch-invariant-gemm-batch_invarianttrue) class (one 64-wide K
-tile, not sliced), which also makes the choice of default invisible in the
+shape runs when neither a tuning entry nor the cost model names another
+([Shape-aware backend selection](#shape-aware-backend-selection)), the kernel a
+portable module runs, and the GEMM inside the fused `gemm_log_softmax` launcher.
+They were not: the headers ran a `16x128x64` tile and Python a `128x128x64` one.
+On the CUTLASS 2.x architectures a default must stay in the
+[batch-invariant](#batch-invariant-gemm-batch_invarianttrue) class (one 64-wide
+K tile, not sliced), which also makes the choice of default invisible in the
 output: every member of the class gives a row the same bits.
 
-**How a line is chosen.** `scripts/gemm_default_config.py rank` reads the
+**How a GEMM line is chosen.** `scripts/gemm_default_config.py rank` reads the
 tuner's measurements for an architecture and scores every candidate by its
 geometric-mean slowdown against the best kernel of each cell of the shape
 census, cuBLAS included. A cell a candidate was not measured in counts as that
@@ -195,13 +202,16 @@ over the cells all of them were measured in, which is where a large problem
 counts for more than a small one. `... measure` takes named candidates and
 measures each on every cell of a list on the GPU at hand, with the tuner's
 protocol. The table's header says which architectures were measured and which
-inherit a neighbour's line.
+inherit a neighbour's line. The Conv2D lines were not measured this way. An
+untuned dense Conv2D on a CUTLASS 2.x architecture starts from its line and
+takes the narrowest compiled N tile that still covers its output channels
+(`oasr.jit.conv.select_default_conv2d_config`): less work, the same bits.
 
 `tests/kernels/test_default_configs.py` holds the arrangement: no dispatching
 header spells a tile, every line is a variant the architecture's generator
 emits (the module that is compiled must contain the default it is asked for by
-name), and on a GPU the portable `gemm` and the pinned default variant give the
-same bits.
+name), and on a GPU whose default is a CUTLASS 2.x kernel the portable `gemm`
+and the pinned default variant give the same bits.
 
 ### When a backend cannot be had
 
@@ -222,7 +232,9 @@ these sources, and `OASR_DISABLE_JIT` forbids compiling. A backend that
 *fails* (a compile error, a launch that faults, a wrong shape) is never stepped
 past: that would turn a defect into a slowdown and a green test run. With the
 JIT enabled nothing here engages, so a development machine and the test suite
-see every failure as one.
+see every failure as one. The gated MLP and the recurrent step do not follow
+this rule yet: when a lane fails to build or load, for any reason and with the
+JIT enabled too, their arbiters log a warning and try the next one.
 
 Each step keeps three promises:
 
@@ -233,12 +245,13 @@ Each step keeps three promises:
   compiled where compiling is forbidden either. When nothing is left the error
   names every backend and why it was passed over.
 - **Correctness.** A stand-in computes the same function. A portable GEMM runs
-  the default configuration for every shape -- what is lost is the shape-aware
-  choice of tile, and the split-K and cuBLAS routes a tuning entry may name
-  still run, since they need no module. A lane steps down only to a lane that
-  serves the call's masks and layout. A caller that *named* a backend
-  (`OASR_ATTN_BACKEND=cute`, `backend="cxx"`) is not stepped past: naming one
-  requires it.
+  the default configuration, unsplit, for every shape -- what is lost is the
+  shape-aware choice of tile, split-K and Stream-K included; the cuBLAS route a
+  tuning entry may name still runs, since it needs no module. A lane steps down
+  only to a lane that serves the call's masks and layout. A caller that *named*
+  an attention lane (`OASR_ATTN_BACKEND=cute`, `backend="cxx"`) is not stepped
+  past: naming one requires it. A named gated-MLP or recurrent-step lane that
+  cannot be had gives way to the unfused path.
 
 A step is remembered, because the caller above a refusal asks again on every
 call. A module that was refused is not looked for again while compiling stays
@@ -248,11 +261,12 @@ from then on. Without that, a stepped-down attention call cost three times the
 call it was for, most of it spent being refused.
 
 Not every entry point steps down. Packed attention (`fmha_varlen`), the FP8-KV
-attention kernels, `bmm` and the CUDA-core families (normalisation,
-activations, Conv1d, the CTC decoder, ...) have no stand-in: where their module
-cannot be had they are refused by name, as before. A CUDA-core module has no
-tile to lose, so there is nothing a portable build of it would trade away --
-only the WFST decoder has one so far.
+attention kernels, `bmm`, the 8-bit GEMM and convolution, the cuDNN convolutions
+and the CUDA-core families (normalisation, activations, Conv1d, the CTC decoder,
+...) have no stand-in: where their module cannot be had they are refused by
+name, as before. A CUDA-core module has no tile to lose, so there is nothing a
+portable build of it would trade away -- only the WFST decoder and, inside the
+portable `conv2d` module, the grouped Conv2D have one so far.
 
 Nothing is silent (rule 3). The first step in a family is logged once at
 WARNING; `oasr.jit.fallback.fallbacks()` lists every one for the process;
@@ -284,8 +298,14 @@ a single unbuildable variant fails the whole JIT module:
 
 The tile ladders themselves are **unmeasured**: they span the M range at two N
 widths. They are also sized against build cost — each 3.x conv translation unit
-peaks near 3.7 GB in `cicc`, and `run_ninja` only bounds parallelism when
-`MAX_JOBS` is set.
+peaks near 3.7 GB in `cicc`, and a build on first use only bounds its
+parallelism when `MAX_JOBS` is set (`python -m oasr.aot` and
+`oasr tune prebuild` take `--jobs`).
+
+On sm_90 `oasr.layers.Conv2d` does not run these kernels: a dense convolution
+that is not pointwise and has eight or more input channels goes to cuDNN through
+`F.conv2d`, which measured faster on H100 (`CONV2D_CUDNN_SMS` in
+`oasr/layers/_backend.py`). `oasr.conv2d` and the dense Conv1D still run them.
 
 ### Recurrent execution paths
 
@@ -318,12 +338,15 @@ because applying tanh/ReLU to an intermediate K partition is incorrect.
 launch reads `initial_h` while other CTAs of it already store `final_h`, so an
 in-place call (`final_h=initial_h`) returns half-updated state: on an RTX 5090
 the scalar LSTM and RNN, the tensor-core LSTM and the fused step all did. Every
-recurrent launcher therefore refuses an output that shares storage with an input
-(`oasr::StorageOverlaps` in `csrc/tvm_ffi_utils.h`, exact for row-strided
-views, so two column halves of one buffer are fine). Outputs may share storage
-with each other: the single-timestep cell ring *is* `final_c`. The CuTeDSL step
-checks nothing on the host, so the fused path leaves it for the decomposed one
-when the state overlaps.
+recurrent launcher but the slot steps therefore refuses an output that shares
+storage with an input (`oasr::StorageOverlaps` in `csrc/tvm_ffi_utils.h`, exact
+for row-strided views, so two column halves of one buffer are fine). A layer's
+outputs may share storage with each other: the single-timestep cell ring *is*
+`final_c`. The fused step's two may not. The slot steps keep their state in the
+caller's buffers: `state_h` is a ring of two slices, one read while the other is
+written, and `state_c` is updated in place, each element by the one thread that
+reads it. The CuTeDSL step checks nothing on the host, so the fused path leaves
+it for the decomposed one when the state overlaps.
 
 The direct kernel remains the default where it measured faster, and on Turing,
 where the crossover was not measured. The crossovers are tables by hidden width
@@ -378,8 +401,8 @@ column reduction is not an elementwise node. The vanilla RNN has one gate, so
 its nonlinearity stays fused in the collective epilogue.
 
 The layer's *automatic* tensor-core selection still requires compute capability
-8.0 (`oasr/layers/recurrent.py`), because the crossover was measured on Ampere
-and later; on Turing the path is reachable through the functional API and the
+8.0 (`oasr/layers/recurrent.py`), because the crossover was not measured on
+Turing; there the path is reachable through the functional API and the
 autotuner.
 
 ### Conventions
@@ -389,25 +412,33 @@ autotuner.
   making Python call `reshape(-1, K)`.
 - Output allocation stays in **Python** (`new_empty` varargs) — allocating in
   the C++ launcher was measured and is slower.
-- Every GEMM-family launcher enforces the CUTLASS alignment-8 rule uniformly via
-  `RequireGemmAligned`, with a message naming the fix.
+- The GEMM and tuned BMM launchers enforce the CUTLASS alignment-8 rule
+  uniformly via `RequireGemmAligned`, with a message naming the fix. The general
+  BMM lane takes any `N` and `K`. The grouped GEMM has the rule but no check: an
+  `N` or `K` off 8 faults the device (`misaligned address`).
 - **A GEMM or Conv2D launcher checks every operand before it takes a pointer**
   (`CheckGemmOperands` and its siblings in `csrc/tvm_ffi_utils.h`): device,
   element type, shape, contiguity, the size of `out`, and that `out` shares no
   memory with an input. `oasr.layers` always passes valid operands, but
   `oasr.gemm(..., out=)` is public, and a short `out` used to be a write past
   the tensor. A wrong operand raises `TypeError` (device, dtype) or
-  `ValueError` (shape, layout), not the `RuntimeError` of a failed launch.
+  `ValueError` (shape, layout), not the `RuntimeError` of a failed launch. Two
+  launchers check less: the general BMM lane and the grouped Conv2D raise
+  `RuntimeError` and do not look for shared memory. Two check hardly at all: the
+  cuDNN Conv2D (fewer than 8 input channels) and the portable one look only at the
+  device, the ranks and the input's type (the portable one at the 2 GiB limit
+  too), so a short `out` there is still a write past the tensor.
 - **One convolution launch addresses at most 2 GiB per tensor.** CUTLASS's
   implicit-GEMM convolutions use 32-bit byte offsets and refuse anything larger;
   the launchers say so via `CHECK_CONV_LAUNCH_BYTES`. Every `oasr.conv*` entry
   point therefore splits an oversized batch into launches over row slices
   (`_row_slices` in `oasr/functionals/conv.py`) — exact, because convolution
   rows are independent — before choosing a backend, and refuses a single row
-  that is already too large. The in-tree grouped, depthwise and depthwise-1D
-  kernels offset whole rows in 64 bits and positions within one in 32, and
-  their launchers refuse a row past that; 64-bit arithmetic in the inner loop
-  measured 1.8–4.6% slower on depthwise shapes.
+  that is already too large. A 1×1 Conv2D that runs as a GEMM is not split. The
+  in-tree grouped, depthwise and depthwise-1D kernels offset whole rows in 64
+  bits and positions within one in 32, and their launchers refuse a row past
+  that; 64-bit arithmetic in the inner loop measured 1.8–4.6% slower on
+  depthwise shapes.
 
 ## The JIT pipeline
 
@@ -427,7 +458,12 @@ autotuner.
 | `oasr/jit/fmha.py` | Fused attention, C++ CUTLASS/CuTe lane — one module per `(sm, dtype, head_dim)` **cell**, holding every feature variant; the fp8-KV and the Hopper kernels are cells of their own |
 | `oasr/jit/gated_mlp.py`, `oasr/jit/recurrent_step.py` | The gated-MLP and recurrent-step C++ CUTLASS/CuTe lanes — one module per `(sm, dtype, activation)` / `(sm, dtype, kind)` cell |
 | `oasr/jit/arch_facts.py` | The Python mirror of `include/oasr/common/{arch_facts,tile_rules}.h` the three CuTe lanes' tile mirrors are built on |
-| `oasr/jit/attention.py` | The backend arbiter, **and** the CuTeDSL lane — different model, see below |
+| `oasr/jit/attention.py`, `oasr/jit/mlp.py`, `oasr/jit/recurrent_cute.py` | The backend arbiter of each CuTe family, **and** its CuTeDSL lane — different model, see below |
+| `oasr/jit/selection.py`, `oasr/jit/{attention,mlp,recurrent}_select.py` | The `fmha`, `gated_mlp` and `recurrent` tuning families: the lane, path and tile a tuning file names for a shape |
+| `oasr/jit/measured.py` | The GPU each hand-timed routing table was measured on, and the record of its use on another |
+| `oasr/jit/cute_runtime.py` | `current_stream()`, the stream handle a CuTeDSL kernel is called with |
+| `oasr/jit/cubin_loader.py` | The build lock (`locked_compile`), the completeness check of a cached library, atomic writes |
+| `oasr/jit/errors.py` | `JitBuildError`, `JitBuildLockTimeout`, `JitDisabledError`, `VariantUnsupportedError` |
 | `oasr/compilation_context.py` | Which architectures to compile for: the current device (`current_device_capability`, asked of the driver so that no CUDA context is created at import) and the list of a portable or ahead-of-time build (`CompilationContext`, from `OASR_CUDA_ARCH_LIST` or the visible devices) |
 
 Compiled modules are cached in `~/.cache/oasr/jit/<name>/<key>/` (`OASR_JIT_DIR`).
@@ -656,10 +692,10 @@ allocates its output tensor, and calls into the compiled module.
 | `oasr/functionals/gemm.py` | `gemm`, `bmm`, `group_gemm`, and the fused epilogues `gemm_activation` (RELU/tanh-GELU/exact-erf GELU/SWISH) and `gemm_log_softmax` (the CTC head fast path) |
 | `oasr/functionals/gemm_torch.py` | Torch/cuBLAS runners — `torch_gemm`, `torch_gemm_activation`, `torch_bmm`, `torch_gemm_log_softmax` — mirroring the CUTLASS launcher contract exactly (output-first, in-place / CUDA-graph-safe, `D = A @ Bᵀ`). Doubles as a `Tactic("torch")` autotuner candidate and as the production dispatch target. Deliberately free of any `oasr.tune` import. |
 | `oasr/functionals/norm.py` | `layer_norm`, `rms_norm`, `batch_norm_1d`, `group_norm`, `bias_norm`, `cmvn`; fused `add_layer_norm` / `add_rms_norm` (and their `_residual` forms, which also return the sum), fused norm+activation, and the 8-bit-output norms ([below](#layernorm-with-a-per-token-int8-output)) |
-| `oasr/functionals/conv.py` | dense / depthwise / causal Conv1D; dense, grouped and depthwise Conv2D. A pointwise Conv1D is `gemm`, and dense NHWC 1×1 Conv2D dispatches as GEMM; Conv1D depthwise padding may be an integer or `(left, right)` pair; a grouped Conv2D takes such a pair on either axis, and per-image valid `lengths`. `depthwise_conv1d_varlen` convolves each segment of a packed `(total, C)` row alone, over `cu_seqlens`, reading an optional per-channel `fill` for the taps before a segment's start (a causal module's left context); length-preserving padding only, and bit-identical per segment to `depthwise_conv1d` over the segment with the fill rows prepended |
+| `oasr/functionals/conv.py` | dense / depthwise / causal Conv1D; dense, grouped and depthwise Conv2D; the fused-activation forms `conv1d_activation`, `depthwise_conv1d_silu` and `conv2d_activation`. A pointwise Conv1D is `gemm`, and a dense NHWC 1×1 Conv2D dispatches as GEMM when it has no padding, unit stride and dilation, and channel counts that are multiples of 8; Conv1D depthwise padding may be an integer or `(left, right)` pair; a grouped Conv2D takes such a pair on either axis, and per-image valid `lengths`. `depthwise_conv1d_varlen` convolves each segment of a packed `(total, C)` row alone, over `cu_seqlens`, reading an optional per-channel `fill` for the taps before a segment's start (a causal module's left context); length-preserving padding only, and bit-identical per segment to `depthwise_conv1d` over the segment with the fill rows prepended |
 | `oasr/functionals/activation.py` | standalone exact-erf `gelu`, `sigmoid`, `tanh`, `relu`, `glu`, `swish`, `swoosh_l`, `swoosh_r` |
 | `oasr/functionals/pooling.py` | BTC/TC `avg_pool1d` and `max_pool1d`, including symmetric padding and ceil mode (`count_include_pad` for avg; `dilation` and `return_indices` are refused, not ignored) |
-| `oasr/functionals/slot_state.py` | `slot_state_gather` / `slot_state_scatter` — `index_select` / `index_copy_` over a list of slot-cached states in one launch, and `rows_dense`, the launcher's layout contract stated in Python |
+| `oasr/functionals/slot_state.py` | `slot_state_gather` / `slot_state_scatter` — `index_select` / `index_copy_` over a list of slot-cached states in one launch (per 48 states), and `rows_dense`, the launcher's layout contract stated in Python |
 | `oasr/functionals/softmax.py`, `oasr/functionals/topk.py`, `oasr/functionals/fft.py` | `softmax`, `log_softmax`, `masked_softmax` (one pass over an attention score tensor: an additive bias and two boolean masks, each **broadcast against the scores through its own strides**, so a shifted `as_strided` relative-position window or a `[..., ::ds]` mask slice is consumed where it is), `topk`, `rfft` / `rfft_power` |
 | `oasr/functionals/feature.py` | `stft_frame`, `dct_lifter`, `fbank_preprocess`, `mel_log`, `whisper_logmel`, `lfr_gather` — see [features.md](features.md) |
 | `oasr/functionals/attention.py` | `fmha(...)` and `fmha_varlen(...)`, the sequence-packed form — see [Fused attention](#fused-attention) |
@@ -706,10 +742,11 @@ layer_norm_quant(x, w, b, eps, qeps)  ==  quantize_per_token(layer_norm(x, w, b,
   values rather than recomputing them. A thread's first vector stays in
   registers. Past 1024 vectors a row, the rest are staged in dynamic shared
   memory, with an opt-in past 40 KiB.
-- **The launcher's vector/scalar choice must be LayerNorm's**, decided from
-  the input (and residual) pointers alone. It fixes each thread's accumulation
-  order and hence the bits of the mean. The int8 tensor's alignment only decides
-  whether the int8 store is 8 bytes wide.
+- **The launcher's vector/scalar choice must be LayerNorm's**, decided from the
+  hidden size and every pointer the plain norm checks but its output: input,
+  weight and bias, and for the add its residual and sum. It fixes each thread's
+  accumulation order and hence the bits of the mean. The int8 tensor's alignment
+  only decides whether the int8 store is 8 bytes wide.
 - **The affine's rounding is spelled out in source.** nvcc contracts
   `n * w + b` into an FMA only when it unswitches the `bias != nullptr` branch,
   and that is a per-instantiation decision. The plain LayerNorm contracted, the
@@ -767,9 +804,12 @@ counted (`oasr.tune.database.tier_counts()`, `format_gap_report()`). The model
 tier ranks the *compiled* configs with the analytic model the arch's tuning file
 ships (`oasr/tune/cost_model.py`) for an aligned `gemm`/`gemm_activation` shape
 no entry covers, and only replaces the default when it predicts at least a 5%
-gain (`OASR_TUNE_MODEL_FALLBACK=0` disables it). A shape with no entry is still a
-**rule miss** — counted by `jit.gemm.rule_miss_report()`, exported for re-tuning
-by `oasr tune export-misses`.
+gain (`OASR_TUNE_MODEL_FALLBACK=0` disables it). On sm90 it never does: the
+model prices the `mma.sync` lane only, and sm90's default is a native kernel. A
+shape with no entry is still a **rule miss** — counted by
+`jit.gemm.rule_miss_report()`, and exported for re-tuning by
+`ASREngine.export_tuning_misses(path)`, in the process that ran the shapes
+(`oasr tune export-misses` sees only its own process, which has run none).
 
 **Per architecture.** `jit.gemm._GEMM_HEURISTIC_RULES` is a view of the system
 tier keyed by SM family (and `jit.conv._CONV1D_HEURISTIC_RULES` likewise); an
@@ -889,12 +929,12 @@ first.
 `bmm` has a second lane that the shape rules do not reach. The rendered tile
 variants are alignment-8 iterators over contiguous 3-D operands; a decomposed
 attention block does not have that shape. Zipformer's is the case that forced
-the lane: five products per layer, 4-D permuted views of a
-`(time, batch, head, dim)` activation, one operand broadcast over the request
-batch, head dims of 32 / 4 / 12 and a relative-position extent that is always
-odd. FMHA cannot substitute — the probabilities are materialized once and
-*shared* by `SelfAttention` and `NonlinAttention`, and a fused kernel never
-materializes them.
+the lane: five products per layer, four over 4-D permuted views of a
+`(time, batch, head, dim)` activation and the relative-position one over 3-D
+views with the request batch folded into its rows, head dims of 32 / 4 / 12 and
+a relative-position extent that is always odd. FMHA cannot substitute — the
+probabilities are materialized once and *shared* by `SelfAttention` and
+`NonlinAttention`, and a fused kernel never materializes them.
 
 `oasr.bmm` therefore accepts one or two broadcasting batch dimensions, arbitrary
 N and K, and — the part that saves a copy at every call site — a `B` operand
@@ -908,8 +948,8 @@ instantiation:
 |---|---|---|
 | B's memory layout | CUTLASS `ColumnMajor` / `RowMajor` | the iterator's contiguous axis |
 | operand alignment along K | 8 / 4 / 2 elements | `cp.async` cannot issue a 2-byte copy, so alignment 1 is not a tensor-op case at all |
-| alignment along N (epilogue, and B when RowMajor) | 8 / 4 / 2 / 1 | an odd N has to be able to store one element at a time |
-| threadblock tile | 128×128 / 64×64 / 32×32 / 64×16 (thin-N) | see below |
+| alignment along N (epilogue, and B when RowMajor) | 8 / 4 / 2 / 1 for a ColumnMajor B, 8 / 4 for a RowMajor one | an odd N has to be able to store one element at a time; with a RowMajor B it runs on SIMT |
+| threadblock tile | 128×128 / 64×64 / 32×32, and 64×16 (thin-N) for a RowMajor B with N ≤ 16 | see below |
 
 The grid is 124 instantiations (62 per dtype), rendered one translation unit per
 (layout, dtype) from `csrc/templates/bmm_general_template.cu.jinja` — the same
@@ -968,23 +1008,36 @@ Three cache modes share one signature:
 Three backends share that signature — `cxx` (C++ CUTLASS/CuTe), `cute`
 (CuTeDSL) and `sdpa` (PyTorch, fp32-friendly). `OASR_ATTN_BACKEND` selects
 process-wide; the per-call `backend=` overrides it *without* touching the
-global, which matters because `set_backend_mode()` drops every kernel and routing
-answer the family has memoised: an in-process A/B driven through it loads its
-kernels again on every flip, and compiles the CuTeDSL one again under
-`OASR_CUTE_PERSIST=0`. `validate=False` skips checks for proven inputs.
+global, which matters because `set_backend_mode()` drops the loaded kernels (all
+but the CuTeDSL lane's varlen and combine ones) and the routing answers the
+family has memoised: an in-process A/B driven through it loads its kernels again
+on every flip, and compiles the CuTeDSL one again under `OASR_CUTE_PERSIST=0`.
+`validate=False` skips checks for proven inputs.
 
 Naming a backend **requires** it: a request it cannot serve raises rather than
-quietly computing something else. `backend=None` (the default) is the only mode
-that may degrade, and it degrades through `fmha_backend_for(...)`, which asks
+quietly computing something else. The one exception is a call that is not
+fp16/bf16: `fmha` runs it on the `sdpa` reference whatever lane is named, where
+`fmha_varlen` refuses a named fused lane. That is the per-call `backend=`. The
+process-wide variable is weaker in two places: a packed call with a causal mask,
+a window or a per-segment bias runs on `cxx` under `OASR_ATTN_BACKEND=sdpa` and
+`=cute` alike, and a windowed `fmha` does under `=cute`. To keep the fused
+kernel out of such a call, pass `backend="sdpa"`. `backend=None` (the default) is
+the only mode that may degrade. A windowed call, and any call where the preferred
+lane is `cxx` (sm_90), degrades through `fmha_backend_for(...)`, which asks
 whether the preferred lane can serve *this* shape rather than only which lane
-the process prefers. A single-query decode step (no bias, no mask but the key
-window: lengths, and left padding) asks `fmha_decode_backend(...)` instead, which takes the
-`cxx` lane on the architectures where a sweep showed it faster: there the step is
-short of CTAs at small batch, and outside sm_90 only `cxx` splits the keys (on sm120
-the CuTeDSL default tile measured 1.22x the faster lane in geometric mean, up to 4.6x).
-Before either, under `OASR_ATTN_BACKEND=auto`, it consults the
-`fmha` tuning file, which names a lane and its tile or split-KV setting per shape
--- on sm_90, a Hopper tile in place of `sm90_tile_for`'s
+the process prefers. For the packed calls only `cxx` serves (causal, windowed, a
+per-segment bias), `fmha_varlen` asks `fmha_cxx_supports(...)` and takes SDPA
+where it says no. Any other call runs on the preferred lane: where that is
+`cute`, a head dim it cannot tile raises; `oasr.layers.Attention` asks
+`fmha_config_supported(...)` first and takes SDPA there. A single-query decode
+step (no bias, no mask but the key window: lengths, and left padding) asks
+`fmha_decode_backend(...)` instead, which takes the `cxx` lane on the
+architectures where a sweep showed it faster: there the step is short of CTAs at
+small batch, and outside sm_90 only `cxx` splits the keys (on sm120 the CuTeDSL
+default tile measured 1.22x the faster lane in geometric mean, up to 4.6x).
+Before either, under `OASR_ATTN_BACKEND=auto`, it consults the `fmha` tuning
+file, which names a lane and its tile or split-KV setting per shape -- on sm_90,
+a Hopper tile in place of `sm90_tile_for`'s
 ([autotuning.md](autotuning.md#attention-lanes-and-tiles-fmha)).
 
 Three more backends are libraries, opt-in and never dependencies: `cudnn`
@@ -997,14 +1050,16 @@ raises on a call it cannot serve. Chosen by a tuning file built with
 `fmha_coverage_report()`
 ([autotuning.md](autotuning.md#external-attention-lanes)).
 
-Four capabilities exist on the `cxx` lane only:
+Six capabilities exist on the `cxx` lane only:
 
 | Capability | Why not on `cute` |
 |---|---|
 | `window_left` / `window_right` — a per-row sliding window, top-left aligned; with `window_chunk`, one that moves a whole chunk of rows at a time, and with `window_offset`, one that starts behind a KV cache | its `local` axis is the per-*stream* `[seqstart_k, seqlen_k)` pair, a different thing with no argument for this |
-| causal and windowed **varlen**, and varlen at all without a second kernel | packed input there is a separate ~600-line `kernel_varlen`; here it is the same instantiation with a zero batch stride |
+| causal and windowed **varlen**, and varlen at all without a second kernel | packed input there is a separate ~440-line `kernel_varlen`; here it is the same instantiation with a zero batch stride |
 | a varlen bias read through its strides, per segment or per packed row, and a packed one past `2**31` elements | its varlen kernel reads the packed buffer only, with 32-bit indices |
 | an fp8 KV cache (`k_scale` / `v_scale`) | it has no fp8 gather; see [FP8 KV variants](#fp8-kv-variants-fmha_kv8h) |
+| a page size that does not divide the K tile | its paged loader walks whole pages per K tile; only its Hopper kernel takes a page larger than the tile |
+| a paged or packed call at a head_dim that is a multiple of 8 but not of 32 | its paged and varlen paths do not predicate the head dimension |
 
 A window costs nothing to build and skips the K tiles outside it. Row `r` reads
 keys `[offset + c - left, offset + c + chunk - 1 + right]`, where `c` is the
@@ -1037,10 +1092,13 @@ The kernel moves q, k, v and the output in 128-bit vectors along the head
 dimension:
 - **Every operand:** the base must be 16-byte aligned, and the stride of every
   axis longer than one must be a whole vector. `oasr.fmha` and
-  `oasr.fmha_varlen` copy an operand that breaks this.
-- **head_dim:** it must be a multiple of 8, or 16 for an fp8 KV cache. A
-  backend left to choose picks another lane for any other head_dim; naming
-  `cxx` refuses it.
+  `oasr.fmha_varlen` copy an operand that breaks this, except the `k` and `v` of
+  an fp8 KV cache, which are refused.
+- **head_dim:** it must be a multiple of 8, or 16 for an fp8 KV cache. Naming
+  `cxx` refuses any other, and an fp8 call is refused under `auto` too. A
+  served-dtype call under `auto` runs on SDPA when it is windowed, when it is
+  packed and causal, or where `auto` is this lane (sm_90); any other raises,
+  because `cute` needs a multiple of 8 as well.
 - **Integer inputs:** the wrappers convert lengths, `cu_seqlens` and block
   tables to int32, and packed-bias offsets to int64.
 - **Direct callers:** the launchers check all of this again
@@ -1099,9 +1157,9 @@ where everything is in the other two:
 | Role | attention | gated MLP | recurrent step |
 |---|---|---|---|
 | Which SMs are served, and the family's ceilings | `cutlass_fmha_configs.h` | `cutlass_gated_mlp_configs.h` | `cutlass_recurrent_step_configs.h` |
-| Tile choice, CuTe-free | `cutlass_fmha_configs.h` (derived) | `gated_mlp_tiles.h` (table) | `recurrent_step_tiles.h` (ladder) |
+| Tile choice | `cutlass_fmha_configs.h` (derived) | `gated_mlp_tiles.h` (table, CuTe-free) | `recurrent_step_tiles.h` (ladder, CuTe-free) |
 | Arguments / params | `fmha_params.h` | `gated_mlp_params.h` | `recurrent_step_params.h` |
-| Family-only CuTe helpers | `fmha_utils.h`, plus softmax, mask, bias, block, seqlen, paged-KV, combine | `gated_mlp_utils.h` (the dual-B gemm) | — |
+| Family-only CuTe helpers | `fmha_utils.h`, plus softmax, mask, window, bias, block, seqlen, paged-KV, fp8-KV, combine | `gated_mlp_utils.h` (the dual-B gemm) | — |
 | Mainloop collective | `fmha_mainloop_sm80.h` | `gated_mlp_mainloop_sm80.h` | `recurrent_step_mainloop_sm80.h` |
 | Epilogue collective | `fmha_epilogue.h` | `gated_mlp_epilogue.h` | `recurrent_step_epilogue.h` |
 | Kernel shell (arch-free) | `fmha_kernel.h` + `fmha_tile_scheduler.h` | `gated_mlp_kernel.h` | `recurrent_step_kernel.h` |
@@ -1123,15 +1181,16 @@ copies:
   `cp.async`, `ldmatrix`, the budgets and the capability bools); the swizzled
   shared-memory atom; the accumulator re-views; the packed down-conversion; the
   zero-filling (`copy_zfill`) and skipping (`copy_if`) tiled copies; the two
-  warp-level gemm shapes with their refill hook; and `launch_kernel`, the one
+  warp-level gemm shapes, one with a refill hook; and `launch_kernel`, the one
   launcher. The copies this replaced had drifted: the gated MLP found that
   branching around an asynchronous copy costs three dead `LDS` per copy and
   that attention's down-conversion returned a view of a dead local, and
   neither fix had reached the other family.
 - **`tile_rules.h`** — the CuTe-free half: the swizzle-row rule, the warp
   tiling and tiled-copy pass geometry every tile validator composes, and the
-  occupancy estimate. CuTe-free so the capability oracles build in seconds;
-  mirrored in Python by `oasr/jit/arch_facts.py`.
+  occupancy estimate. CuTe-free so the gated MLP's and the recurrent step's
+  capability oracles build in seconds; mirrored in Python by
+  `oasr/jit/arch_facts.py`.
 
 What stays in a family directory is what is actually that family's: the online
 softmax, the masks, the bias read, the paged gather, the split-KV combine, the
@@ -1144,7 +1203,8 @@ whose kernels here use neither). Every tile choice is a pure function of shape
 and machine, never of CUDA-graph capture state (rule 11). And a new architecture
 is a new `<Family>Arch<SM>` and, if it wants a mainloop of its own, a new
 collective behind one `conditional_t` arm in the launch template — nothing else
-moves.
+moves. Attention is the exception: its warp-specialized mainloop is a kernel of
+its own, [the Hopper lane](#the-hopper-lane-fmha__sm90h).
 
 ### The C++ attention kernel (`include/oasr/attention/`)
 
@@ -1158,11 +1218,13 @@ lane below is the exception that proves the shape: warp specialization changes
 the *shell* (a producer warpgroup, a persistent scheduler), so it is a second
 kernel, with its own entry point, behind the same arguments and FFI signature.
 
-Two rules in that header are load-bearing rather than stylistic:
+Two rules of the traits `FmhaArch<SM>` derives from (`ArchAmpere` in
+`include/oasr/common/cute_sm80.h`) are load-bearing rather than stylistic:
 
-- **`ArchTag` selects instructions; a separate `kIsSm86Or89` selects tuning.**
+- **`Tag` selects instructions; the architecture's shared-memory budget selects
+  tuning** (`smemBudgetForSm`, which `fmhaResolveTile` reads).
   `cutlass::arch::Sm86` exists, but the collective is the same one sm_80 uses.
-- **Never branch on `ArchTag::kMinComputeCapability >= 90`.** `Sm120`'s *is*
+- **Never branch on `Tag::kMinComputeCapability >= 90`.** `Sm120`'s *is*
   120, so FlashAttention's `Use_TMA_O` test is true on a part that runs the
   Ampere-class kernel here. `FmhaArch<SM>::kHasTma` / `::kIsWarpSpecialized` say
   what they mean.
@@ -1210,9 +1272,10 @@ else:
   threads, rounded up to a power of two, holds one key row, one 128-bit load
   each; 256 threads walk the split's keys 4 per group per step, with two
   register buffers in ping-pong so the next step's K and V are in flight during
-  this step's dot products. A paged split reads its page ids into shared memory
-  once. Each group keeps an fp32 online softmax on base-2 exponents (the scale
-  is folded into `q`); the groups merge once, through shared memory.
+  this step's dot products. A paged split of at most 512 pages reads its page
+  ids into shared memory once; a longer one reads the table. Each group keeps an
+  fp32 online softmax on base-2 exponents (the scale is folded into `q`); the
+  groups merge once, through shared memory.
 - **Splits merge through a thread-block cluster**, so there is no workspace and
   no second launch: every rank reads all ranks' `(max, sum)` in one round of
   distributed-shared-memory reads and writes its own slice of the row. Hence
@@ -1233,7 +1296,8 @@ else:
   heads at batch 16 and 16384 keys ran 909 us, bound by L2 bandwidth. The
   Hopper lane reads them once per group by `wgmma` (345 us) and takes every
   step TMA can address; this kernel keeps pages that are not whole 16-row TMA
-  boxes.
+  boxes, head dims other than 64 and 128, and every step under
+  `OASR_FMHA_SM90=0`.
 
 Measured on an RTX 5090 through `oasr.fmha`, graph-replayed, L2 rotated (the
 served, DRAM-bound case), against the MMA path it replaces: Whisper-tiny
@@ -1273,12 +1337,13 @@ What it takes from FlashAttention-3, and keeps as FA3 does it:
   producer warpgroup gives its registers back (24-56) and the consumers take
   them (160-256), FA3's split per consumer count.
 - **Intra-warpgroup overlap.** Each step issues tile `n`'s `Q K^T` and tile
-  `n+1`'s `P V` back to back, and runs `n`'s softmax while they execute; V is
-  therefore loaded one step behind K.
+  `n+1`'s `P V` back to back, waits for the first, and runs `n`'s softmax while
+  the second executes; V is therefore loaded one step behind K.
 - **Inter-warpgroup ping-pong.** With two or three consumer warpgroups, named
   barriers hand the tensor cores round-robin from one warpgroup's gemms to the
   next one's, so one warpgroup's softmax runs under another's gemm. Only the
-  warpgroup at the head of the order polls a stage's barrier (worth ~2 %).
+  warpgroup at the head of the order polls a stage's barrier (worth ~2 %); with
+  a bias on K's TMA stage, every warpgroup waits on that stage.
 
 What it does differently, because OASR's shapes and contract differ:
 
@@ -1369,8 +1434,8 @@ What it does differently, because OASR's shapes and contract differ:
   head-dim-64 call (measured by compiling it out); this recovers about half.
 - **The tile is chosen per call, from the shape and the SM count**
   (`sm90_tile_for`; rule 11: nothing else). It counts the grid in waves:
-  - 64 x 64 for a bias and a short query (a streaming chunk, a
-    cross-attention, a packed decode step);
+  - 64 x 64 for any bias, and for a query of at most 64 rows (a streaming chunk,
+    a cross-attention, a packed decode step);
   - 64 x 64 for an unmasked call whose 64-row grid fits one wave of CTA slots
     and whose keys are at most 2048 long. Under a wave a bigger tile leaves SMs
     idle; past 2048 keys, splitting the bigger tile fills them for less. Few
@@ -1427,8 +1492,9 @@ SDPA, the bias as an additive mask):
 than a like-for-like. The U2++ offline rows are the bias as the layer now
 builds it (rows padded to 8 columns). Where the lane is behind: Whisper's
 encoder by 4 % and a long head-dim-128 non-causal call by 9 % against FA3 --
-FA3 runs 128 x 176 there, which needs the output buffer to overlay V -- and
-Paraformer's cross-attention by 2 % against the Ampere-class collective.
+FA3 runs 128 x 176 there, which needs the output buffer to overlay V -- that
+call by 2 % against cuDNN, and Paraformer's cross-attention by 2 % against the
+Ampere-class collective.
 
 Measured and *not* shipped -- each was built, A/B'd with interleaved arms and
 paired ratios, and lost:
@@ -1468,16 +1534,17 @@ The same design written a second time, in CuTe DSL, as the CuTeDSL lane's sm_90
 kernel: `pick_arch_cls(9, 0)` is `FmhaSm90`, a subclass of `FmhaSm80` that
 compiles a warp-specialized kernel where it is built for the call -- head dim
 64 or 128, fp16 / bf16, tiles of 64, 128 or 192 rows by 64 or 128 key columns,
-dense K/V or pages of a multiple of 16 rows -- and the inherited Ampere-class
-mainloop everywhere else (head dims 96 and 256, packed varlen, a page of 8).
-`backend="cute"` and `OASR_ATTN_BACKEND=cute` reach it; `auto` on sm_90 stays on
-the C++ lane, and a tuning build does not measure the CuTeDSL lane there, so
-the shipped `sm90/fmha.json` is unchanged. `OASR_FMHA_SM90=0` returns it to the
-Ampere-class mainloop along with the C++ kernel.
+dense K/V or pages of a multiple of 16 rows that divide the K tile or are a
+multiple of it -- and the inherited Ampere-class mainloop everywhere else (head
+dims 96 and 256, packed varlen, a page of 8). `backend="cute"` and
+`OASR_ATTN_BACKEND=cute` reach it; `auto` on sm_90 stays on the C++ lane, and a
+tuning build does not measure the CuTeDSL lane there, so the shipped
+`sm90/fmha.json` is unchanged. `OASR_FMHA_SM90=0` returns it to the Ampere-class
+mainloop along with the C++ kernel.
 
 | Piece | C++ (`fmha_*_sm90.h`) | CuTeDSL (`FmhaSm90`) |
 |---|---|---|
-| K / V rings | `FmhaTmaPipeline` | `PipelineTmaAsync`, 2 stages, one release per consumer warpgroup |
+| K / V rings | `FmhaTmaPipeline` | `PipelineTmaAsync`, 2 stages, one release per consumer warp |
 | Q | its own barrier, released through `QueryEmpty` | one `mbarrier` waited at phase `work_idx % 2`, the same `QueryEmpty` named barrier |
 | Overlap | QK of tile `n` in flight with PV of tile `n + 1`, rescale of `O` deferred | the same: `Softmax.online_softmax(row_scale=...)` stores the factor, `rescale_o` applies it after the PV wait |
 | Warpgroups | ping-pong named barriers for two and three | the same, in the same order (numbered differently) |
@@ -1493,14 +1560,15 @@ The bias is where the two differ. The CuTeDSL kernel loads each tile's bias
 into the registers the previous tile's add has just freed, so the loads have a
 softmax and two gemms to land in. It reads the bias through its own strides --
 a broadcast (stride-0) head or batch, padded rows, a 2-byte-aligned base --
-in 32-bit column pairs where every stride is even and element by element
-otherwise, unpredicated on an interior tile. An odd-width bias is not
-re-staged as for the C++ lane (`_sm90_bias_rows`): the unpredicated element
-loads measured faster than the copy (U2++ offline, `B` 64, `T` 249: 62 us
-against 75). With no shared-memory stage it needs no `sm90_fit_bias`. And with every bias
-read predicated and every page box resolved against the stream's length, a
-paged call skips `_pad_paged_inputs`, which is what lets it serve pages larger
-than a K tile (128, 256) that the Ampere-class CuTeDSL kernel cannot.
+in 32-bit column pairs where the base is 4-byte aligned and every stride is
+even, and element by element otherwise, unpredicated on an interior tile. An
+odd-width bias is not re-staged as for the C++ lane (`_sm90_bias_rows`): the
+unpredicated element loads measured faster than the copy (U2++ offline, `B` 64,
+`T` 249: 62 us against 75). With no shared-memory stage it needs no
+`sm90_fit_bias`. And with every bias read predicated and every page box resolved
+against the stream's length, a paged call skips `_pad_paged_inputs`, which is
+what lets it serve pages larger than a K tile (128, 256) that the Ampere-class
+CuTeDSL kernel cannot.
 
 Its untuned tile is `sm90_tile_for`'s, except that an unbiased causal call
 longer than one 128-row tile takes 128 x 64: the rule's 64 x 64 there leans on
@@ -1511,8 +1579,8 @@ and the same mask passed as an `-inf` bias agree bit for bit.
 **Split-KV** is the C++ lane's, rule and arithmetic. A single-query step packs
 its query heads per KV head into one tile's rows, as the C++ lane does -- MHA
 included, where a group is one head -- and splits its keys by
-`sm90_single_query_splits`; an unmasked prefill by `sm90_splits`; a causal or
-local call never. The split index is the fastest coordinate of the persistent
+`sm90_single_query_splits`; an unmasked prefill by `sm90_splits`; a causal call
+never. The split index is the fastest coordinate of the persistent
 schedule's batch, each split takes a `fmhaSplitRange` chunk of the K tiles, and
 stores its rows as fp32 partials with a base-2 LSE; an empty split -- a short
 stream's trailing ones -- stores zeros and `-inf` without loading Q, K or V.
@@ -1528,12 +1596,13 @@ streams; at 64 streams, unsplit, the two are level).
 whole 16 bytes, so q, k, v and the output are bound layout-dynamic and the
 kernel assumes `divby=8` of each stride; the host (`_cute_tma_operand`) checks
 it, rewrites a length-1 axis's stride for free, and copies only what TMA cannot
-address -- a stride that is not a whole 16 bytes, a misaligned base, a pool
-whose pages are not consecutive rows. A head-split view of a packed projection
--- the Conformer's q and its fused k / v, the AED decoder's cross-attention
-memory -- is not copied. The Ampere-class mainloop still needs canonical
-operands (`_ensure_canonical`), and the copy that implied cost the U2++
-rescoring forward 61 ms of device time over a 400-utterance pass.
+address -- a stride that is not a whole 16 bytes, a broadcast (stride-0) axis
+longer than one, a misaligned base, a pool whose pages are not consecutive rows.
+A head-split view of a packed projection -- the Conformer's q and its fused k /
+v, the AED decoder's cross-attention memory -- is not copied. The Ampere-class
+mainloop still needs canonical operands (`_ensure_canonical`), and the copy that
+implied cost the U2++ rescoring forward 61 ms of device time over a
+400-utterance pass.
 
 **Numerics.** At one tile, with the keys unsplit, the two Hopper kernels are
 bit-identical -- every mask, lengths, left padding, GQA, the bias in every
@@ -1599,13 +1668,13 @@ The ratio is CuTeDSL over C++ time (above 1: the C++ kernel is faster). The
 CuTeDSL kernel matches the C++ one on unmasked prefill and on decode. It is
 1.1-2.8x faster than its own Ampere-class mainloop (1.7-2.4x on long
 prefill) everywhere but an odd-width bias, where it still beats the C++
-lane's re-stage. It trails by 10-20 % on causal calls,
-an aligned bias and short chunks. It does not spill (118 registers at 64 x
-64), and its occupancy is as designed, so the difference is in the
-instruction schedule. It has not been traced to one cause, because Nsight
-Compute could not run on the measuring machine. Two candidates: the C++
-kernel's TMA-staged bias, and its tree row-max for three warpgroups, which
-this kernel does not have yet. Until a measurement says otherwise, `auto`
+lane's re-stage. It trails by 11-20 % on every causal call but one, and by
+13-34 % on an aligned or a head-broadcast bias and on short chunks. It does not
+spill (118 registers at 64 x 64), and its occupancy is as designed, so the
+difference is in the instruction schedule. It has not been traced to one cause,
+because Nsight Compute could not run on the measuring machine. Two candidates:
+the C++ kernel's TMA-staged bias, and its tree row-max for three warpgroups,
+which this kernel does not have yet. Until a measurement says otherwise, `auto`
 keeps the C++ kernel.
 
 #### FP8 KV variants (`fmha_kv8.h`)
@@ -1677,7 +1746,7 @@ Two things it does that the CuTeDSL lane cannot:
 | Capability | Why not on `cute` |
 |---|---|
 | a **K residue** — `K` need not be a whole number of K tiles | there the mainloop predicates only the row axis, so a partial K tile reads the next row of `x`; `gated_mlp_shape_supported` has to refuse it |
-| **arbitrary row strides** on every operand | there the compiled signature marks the tensors compact, so a row-slice of a wider buffer has to be copied first |
+| **arbitrary row strides** on every operand (the launcher's; `oasr.gated_mlp` takes contiguous tensors on either lane, so that both serve the same calls) | there the compiled signature marks the tensors compact, so a row-slice of a wider buffer has to be copied first |
 
 One implementation note is worth carrying, because nothing in the C++ says it.
 The K residue is predicated into the ZFILL `cp.async`'s own `src_size` operand
@@ -1737,9 +1806,9 @@ Two epilogue details are worth carrying, because nothing in the C++ says them:
   `input_gates` and `previous_c` from global memory and the affine from shared;
   the first two depend on nothing the K loop computes, so the kernel shell issues
   them first (`load_inputs`) and their latency hides behind the whole loop —
-  1.04–1.10x on the latency-bound steps. The two 128x128 tiles, where the carried
-  values would be 16–20 registers against a 512-thread CTA's 128-register cap,
-  load them after the loop instead (`kPrefetchInputs`).
+  1.04–1.10x on the latency-bound steps. The 128x128 tile, where the carried
+  values would be 16 (RNN) or 20 (LSTM) registers against a 512-thread CTA's
+  128-register cap, loads them after the loop instead (`kPrefetchInputs`).
 - **The accumulator staging is padded by 8 floats per row, not 1.** Both avoid
   the MMA-C store's bank conflict; only 8 also keeps every row 16-byte aligned,
   so a cell's four gates come back in one `LDS.128` instead of four `LDS.32`.
@@ -1816,7 +1885,7 @@ A kernel is five things, and each is in its key:
 | Its parameters | the object's name: a label and a digest of the whole specialization, the same values the in-process cache is keyed on | another head count, dtype, tile, mask |
 | Its target | `--gpu-arch`, named to the compiler explicitly (`sm_120a`) | another architecture, or `CUTE_DSL_ARCH` |
 | How it is compiled | the options every compile is given (`--enable-tvm-ffi --divmod-semantics=legacy`) and how its launcher is exported (`host_cpu`); for the local cache also every `CUTE_DSL_*` variable of the process | `cute_dsl.compile_options` / `export_options` are edited; a DSL variable is set (`CUTE_DSL_COMPILER_OPT`, `CUTE_DSL_USE_EXTENSION_COMPILER`, `CUTE_DSL_KEEP`, ...) |
-| The compiler | every `nvidia-cutlass-dsl*` distribution and TVM-FFI | an upgrade; for the local cache also a rebuilt wheel of one version (`RECORD`) |
+| The compiler | every `nvidia-cutlass-dsl*` distribution and TVM-FFI | an upgrade; for the local cache also a rebuilt wheel of one version (`RECORD`) or another Python |
 
 Each compile setting is named because its default moves between DSL releases.
 `--divmod-semantics=legacy`: 4.9 began taking signed `%` to Python's semantics,
@@ -1837,19 +1906,21 @@ skip.
 An edit therefore leaves the old key directory for `oasr jit prune` rather
 than deleting objects another process may be about to load. Sources that
 cannot be read are not half-keyed: the kernel is compiled in process and not
-kept. `OASR_CUTE_PERSIST=0` does the same for every kernel (the A/B arm).
+kept, as it is when the cache cannot be written. `OASR_CUTE_PERSIST=0` does the
+same for every kernel (the A/B arm).
 `tests/kernels/test_cute_dsl_cache.py` holds each row of the table.
 
 Each of the three also owns a **routing** module beside its compile cache, because
 a fused kernel that is faster on some shapes and slower on others has to say
 which: `OASR_ATTN_BACKEND`, `OASR_RECURRENT_CUTE`, `OASR_GATED_MLP_CUTE`, each
-with the measured band in its module docstring. For the gated MLP the band is
-**one m-tile** (`M <= 64`): with one m-tile every weight element is read from
-DRAM once, which is the bandwidth argument the fusion rests on; with two it is
-an ordinary GEMM reading its operands twice and cuBLAS wins. The *tile* inside
-the band is chosen by `N` rather than by `M` — see `select_gated_mlp_tile`, and
-the ten lines of it that exist because a rows-keyed table lost 10% at one model
-width.
+with the measured rule in the module. Under `auto` a tuning file (`fmha`,
+`recurrent`, `gated_mlp`) answers first, for the shapes it covers. For the gated
+MLP the band is **one m-tile** (`M <= 64`): with one m-tile every weight element
+is read from DRAM once, which is the bandwidth argument the fusion rests on;
+with two it is an ordinary GEMM reading its operands twice and cuBLAS wins. The
+*tile* inside the band is chosen by `N` and not only by `M` — see
+`select_gated_mlp_tile`, and the ten lines of it that exist because a rows-keyed
+table lost 10% at one model width.
 
 Each of the three has **two** fused lanes, `cute` and `cxx`, and they spell the
 choice differently on purpose. Attention folds both questions into
@@ -1876,7 +1947,7 @@ The routing splits cleanly in two, and only one half follows the card it runs on
 
 | | reads the machine | example |
 |---|---|---|
-| **derived** | yes | `gated_mlp_ctas_per_sm` takes `multi_processor_count`, the real opt-in shared memory and `max_threads_per_multi_processor`, and `select_gated_mlp_tile` does wave arithmetic against them; `selectBmmTile` takes `getDeviceMultiProcessorCount()` |
+| **derived** | yes | `gated_mlp_ctas_per_sm` takes the real opt-in shared memory and `max_threads_per_multi_processor`, and `select_gated_mlp_tile` does wave arithmetic against that and `multi_processor_count`; `selectBmmTile` takes `getDeviceMultiProcessorCount()` |
 | **measured** | no | `_LSTM_BANDS`'s `(hidden, batch)` cut-offs, the `_TILES` ranking, the gated-MLP candidate list — timed once and written down |
 
 A measured cut-off is neither wrong nor a guess; it is the best available
@@ -1915,9 +1986,11 @@ report the measured machine as an extrapolation of itself.
 | `capture_guard.py` | `capture_guard()`, `cuda_work()`, `CudaWorkLock`: the readers-writer lock that keeps a CUDA-graph capture apart from other threads' CUDA work |
 | `nvtx.py` | `nvtx_push` / `nvtx_pop` / `nvtx_range`, no-ops unless `OASR_NVTX=1` |
 
-`oasr.testing.bench_gpu_time(fn, args, ...)` is the measurement primitive: CUDA
-event timing, or CUPTI through `triton.testing.do_bench` with
-`enable_cupti=True` where Triton is installed. It returns `(median_s, std_s)`.
+`oasr.testing.bench_gpu_time(fn, args, ...)` times one callable: CUDA event
+timing, or CUPTI through `triton.testing.do_bench` with `enable_cupti=True`
+where Triton is installed. It returns `(median_s, std_s)`. The benchmark harness
+and the tuner time with protocols of their own (`benchmarks/core/timing.py`,
+`oasr/tune/bench.py`).
 
 ## Ahead-of-time compilation
 
@@ -1991,13 +2064,17 @@ the expanded commands: that one names a file in a cache this machine writes.
 precompiled nor in the JIT cache then raises `JitDisabledError`, naming the
 module, the providers that were looked at and why each candidate did not match,
 instead of starting a compiler. `oasr jit status --require-prebuilt` answers
-the same question for every module before a deployment does.
+the same question for every `nvcc` module before a deployment does.
 
 What an ahead-of-time build does not cover:
 
 - **CuTe-DSL kernels for another architecture, or with no GPU.** See above:
   they are built on the architecture they run on. The `nvcc` modules have no
   such limit.
+- **Cells no shipped model asks for.** The C++ attention cells are built for the
+  head dims that pad to 64 and 128, the gated MLP's for SiLU and the recurrent
+  step's for the LSTM. Another head dim or activation, or an RNN's step,
+  compiles its cell on first use.
 - **The tuning modules** (`gemm_tune`, ...): what `oasr tune build` measures,
   not what a server loads. `oasr tune prebuild` compiles those.
 - **A mixed-GPU process.** A process still serves one architecture; providers
@@ -2054,9 +2131,9 @@ row cost more than the decode's own device→host copy.
 Neither has a Python twin in the package — `oasr/engine/decode/alignment.py` is
 marshalling only, because a fallback here is a slow path a deployment lands on
 silently. Both are compiled into `_C` unconditionally, so a successful build
-always has them and no call site checks. So these are the one part of the tree
-where `test-cpu.yml`, which compiles nothing, cannot cover the implementation:
-the rule is checked against a Python oracle kept inside
-`tests/decoders/test_alignment.py` (exact agreement over randomised input and the
-whole Unicode plane), and the classes that run the C++ skip without the
+always has them and no call site checks. So `test-cpu.yml`, which compiles
+nothing, cannot cover the implementation, as it cannot cover the CPU-side C++
+decoders: the rule is checked against a Python oracle kept inside
+`tests/decoders/test_alignment.py` (exact agreement over randomised input and
+every Unicode code point), and the classes that run the C++ skip without the
 extension.

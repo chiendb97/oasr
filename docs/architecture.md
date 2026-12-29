@@ -2,8 +2,8 @@
 
 OASR's inference engine is built around **one registry per extension axis** so new
 model architectures, decode families, streaming runtimes, batching policies,
-checkpoint formats, tokenizers, and feature frontends plug in by *subclassing a base
-+ registering* —
+checkpoint formats, tokenizers, feature frontends, speech detectors and
+quantization schemes plug in by *subclassing a base + registering* —
 never by editing the engine core. This mirrors the `model_executor` split in
 vLLM / SGLang, adapted to ASR (an acoustic **encoder** feeding a **decode** stage
 that is either non-autoregressive CTC/Paraformer or an autoregressive
@@ -14,14 +14,14 @@ transducer/AED/LLM loop).
 | Axis | Base class | Registry / builder | Selected by | Detail |
 |------|-----------|--------------------|-------------|--------|
 | Encoder architecture | `oasr.models.BaseEncoder` / `BaseAsrModel` | `oasr.models.registry` (`register_model`, `build_model_from_checkpoint`) | native format → `architecture=` override → `CheckpointConverter.detect` | [models.md](models.md) |
-| Checkpoint format | `oasr.models.registry.CheckpointConverter` | same registry; `oasr.from_pretrained` resolves local dir / HF Hub id | `converter.detect()` | [checkpoints.md](checkpoints.md) |
+| Checkpoint format | `oasr.models.registry.CheckpointConverter` | same registry; `oasr.from_pretrained` resolves local dir / catalogue name / HF Hub id | `converter.detect()` | [checkpoints.md](checkpoints.md) |
 | Decode family | `oasr.engine.decode.DecodeStrategy` | `oasr.engine.decode` (`register_decode_strategy`, `build_decode_strategy`) | `EngineConfig.decode_method` validated against `model.capabilities`, else `model.default_decode_type` (+ `config.decoder_type` splits CTC into `ctc_cuda` / `ctc_wfst`) | [decoding.md](decoding.md) |
 | Streaming runtime | `oasr.engine.streaming_backend.StreamingEncoderBackend` | `oasr.engine.streaming_backend` (`register_streaming_backend`, `build_streaming_backend`) | `model.encoder.streaming_kind` | [cache_manager.md](cache_manager.md) |
 | Batching | `oasr.engine.batching.BatchingPolicy` / `PartitionPolicy` | `oasr.engine.batching` (`register_*_policy`, `build_*_policy`) | `config.schedule_policy` / partition flags | [scheduler.md](scheduler.md) |
 | Tokenizer | `oasr.tokenizers.Tokenizer` | `oasr.tokenizers` (`register_tokenizer`, `build_tokenizer`) | converter-emitted `TokenizerSpec.kind` | [tokenizers.md](tokenizers.md) |
 | Feature frontend | `oasr.features.ExtractorSpec` | `oasr.features` (`register_extractor`, `build_extractor`) | `FeatureConfig.feature_type`, materialized from the converter-emitted `FeatureSpec` | [features.md](features.md) |
 | Speech detector | `oasr.vad.SpeechDetector` / `VadSpec` | `oasr.vad` (`register_vad`, `build_detector`) | `VadConfig.backend`; `None` = the decode family's own per-frame signal | [vad.md](vad.md) |
-| Quantization scheme | `oasr.quantization.QuantMethod` (+ `ScaledMMLane`, `QuantAlgorithm`) | `oasr.quantization` (`register_quant_method`, `register_lane`, `register_quant_algorithm`) | the checkpoint's `QuantizationSpec` (native format v2), else `EngineConfig.quantization`; per layer by module path; a model declares its smoothing groups in `quantization_layout()` | [quantization.md](quantization.md) |
+| Quantization scheme | `oasr.quantization.QuantMethod` (+ `ScaledMMLane`, `QuantAlgorithm`) | `oasr.quantization` (`register_quant_method`), `oasr.quantization.kernels` (`register_lane`), `oasr.quantization.algorithms` (`register_quant_algorithm`) | the checkpoint's `QuantizationSpec` (native format v2), else `EngineConfig.quantization`; per layer by module path; a model declares its smoothing groups in `quantization_layout()` | [quantization.md](quantization.md) |
 
 ## The layer waist
 
@@ -39,17 +39,19 @@ a spec selects them (`module_types` chooses which kinds)
 
 | What | Use |
 |---|---|
-| Projections | `Linear`, and the TP-shaped `ColumnParallelLinear` / `RowParallelLinear` where the shard axis is unambiguous (QKV and gate/up are column, output and down are row) |
+| Projections | `Linear`, and the TP-shaped `ColumnParallelLinear` / `RowParallelLinear` where the shard axis is unambiguous (QKV and gate/up are column, output and down are row); `CtcProjection` for a CTC head's projection and log-softmax in one kernel |
 | Activation | `Gelu`, `Relu`, `Sigmoid`, `Tanh`, and Zipformer's `SwooshL` / `SwooshR` for standalone activation; `Glu` for gating; `LinearActivation` for fused `relu` / `swish` / exact-erf `gelu` / `gelu_tanh` GEMM epilogues |
-| Normalization | `LayerNorm`, `RMSNorm`, `BiasNorm`, `AddLayerNorm`, and `AddRMSNorm`; LayerNorm/RMSNorm expose fused residual-add methods (including residual passthrough for pre-norm chains), with the eps conventions named (`TORCH_EPS`, `ESPNET_EPS`, `QWEN2_RMS_EPS`) |
+| Normalization | `LayerNorm`, `RMSNorm`, `BiasNorm`, `GroupNorm`, `BatchNorm1d`, `GlobalCMVN`, `AddLayerNorm`, and `AddRMSNorm`; LayerNorm/RMSNorm expose fused residual-add methods (including residual passthrough for pre-norm chains), with the eps conventions named (`TORCH_EPS`, `ESPNET_EPS`, `QWEN2_RMS_EPS`) |
 | Embeddings | `Embedding` (alias `VocabParallelEmbedding`) |
-| Attention compute | `Attention` — takes projected, head-split q/k/v; the projections stay on the model under their checkpoint's names |
+| Attention compute | `Attention` — takes projected, head-split q/k/v; the projections stay on the model under their checkpoint's names. `RelPositionMultiHeadedAttention` is the Conformer's, projections and relative-position term included |
 | Position-wise FFN | `FeedForward`, `GatedMLP` — where the upstream layout already nests them under a name. `GatedMLP` offers its whole gate/up/activation/multiply to `oasr.gated_mlp` as one kernel, inside a measured band |
 | Rotary | `NeoxRotaryEmbedding` + `apply_rotary_pos_emb` for HF-style per-row positions; `RotaryEmbedding` for the complex `freqs_cis` form |
-| Convolution | BTC-native `Conv1d`, `DepthwiseConv1d`, and `PointwiseConv1d`; `DepthwiseConv1d` accepts `(left, right)` padding and an optional fused masked residual for FSMN blocks, and `forward_varlen` convolves the segments of a packed row; NHWC-native `Conv2d` / `Conv2dActivation` |
-| Pooling | BTC-native `AvgPool1d`; the CUDA kernel covers symmetric padding, ceil mode, and include/exclude-pad divisors without transposing the residual stream to BCT |
+| Convolution | BTC-native `Conv1d`, `Conv1dActivation`, `DepthwiseConv1d`, and `PointwiseConv1d`; `DepthwiseConv1d` accepts `(left, right)` padding and an optional fused masked residual for FSMN blocks, and `forward_varlen` convolves the segments of a packed row; NHWC-native `Conv2d` / `Conv2dActivation` |
+| Pooling | BTC-native `AvgPool1d` and `MaxPool1d`; the CUDA kernel covers symmetric padding, ceil mode, and include/exclude-pad divisors without transposing the residual stream to BCT |
 | Recurrent | `LSTM` and tanh/ReLU `RNN`; PyTorch-compatible checkpoint parameters with fused CUDA inference and formula-level CPU/fp32 oracles |
 | Attention scores | `MaskedSoftmax` (an additive bias and two broadcast boolean masks, one pass) for a relative-position attention that forms its own scores |
+| Softmax and top-k | `Softmax`, `TopK` |
+| Kaldi features | `Fbank`, `Mfcc` as modules; a served model's frontend is an [extractor](features.md) |
 
 ### OASR is the backend; torch is one you select
 
@@ -60,7 +62,7 @@ closed. Three cases, kept apart on purpose:
 
 | Case | What happens |
 |---|---|
-| **Out of scope** — CPU tensor, fp32 | Torch serves it, reported once. The framework does not target these; they exist so the upstream parity oracles can run. Not debt — there is nothing to close. |
+| **Out of scope** — CPU tensor, fp32 | Torch serves it, reported once (the norm, softmax and pooling kernels take CUDA fp32 too). The framework does not target these; they exist so the upstream parity oracles can run. Not debt — there is nothing to close. |
 | **In scope, no kernel** | A **kernel gap**. It must be declared in `KERNEL_GAPS` naming what is missing and *which layer has to fix it*, or the call **raises**. Declared gaps are counted and printable (`format_gap_report()`). |
 | **Kernel is slower** | A performance choice, counted separately so it is never mistaken for a gap — and itself a standing argument for kernel work. |
 
@@ -73,49 +75,50 @@ host-bound to pay a module call -- uses the routed function form of the same
 decision rather than the bare `oasr.<op>` functional, which has no torch path:
 `oasr.layers.matmul.bmm`, `oasr.layers.softmax.masked_softmax`,
 `oasr.layers.conv.glu`, `oasr.layers.activation.swoosh_l` / `swoosh_r`.
-Zipformer called the functionals directly, so its forward raised on a CPU
-tensor and ignored `OASR_LAYERS_BACKEND=torch`; `test_architecture_encodes_on_cpu`
-now runs every architecture's encoder on CPU.
+A model that calls the functionals directly raises on a CPU tensor and ignores
+`OASR_LAYERS_BACKEND=torch`; `test_architecture_encodes_on_cpu` runs every
+architecture's encoder on CPU to catch one.
 
-Two attention gaps are declared:
+Six gaps are declared, three of them in attention:
 
 | Gap | Missing | Reached by |
 |---|---|---|
-| `fmha-head-dim` | head dims so wide that even a 1-deep cp.async ring overflows smem: **>384** on sm_86/89/120's 98 KiB budget, **>640** on sm_80's 162 KiB | nothing in-tree |
+| `fmha-head-dim` | head dims so wide that even the narrowest K tile at the shallowest cp.async ring overflows smem: **>384** on sm_86/89/120's 98 KiB budget, **>640** on sm_80's 162 KiB, **>896** on sm_90's 226 KiB | nothing in-tree |
 | `fmha-arch` | any fused attention on sm_100: neither attention lane (CuTeDSL, C++ CuTe) is built for data-center Blackwell, so masked attention there is SDPA with the mask materialized (Hopper runs the C++ lane) | every padded or windowed attention call on a B200 |
+| `fmha-paged-config` | paged attention at a head dim that is not a multiple of 32, or at a page size no K tile is a multiple of: the pages are gathered for SDPA | tiny test configs |
+| `transducer-beam-topk` | the fused selection of a transducer beam-search frame past a vocabulary of 1024 or a beam of 32 | nothing in-tree |
+| `scaled-mm-int8-sm75` | the int8 GEMM on Turing, which cannot run its sm_80 MMA instruction: the torch reference of the same numerics runs | every int8-quantized GEMM on sm_75 |
+| `scaled-conv-int8-sm75` | the int8 convolution on Turing, for the same reason | every int8-quantized convolution on sm_75 |
 
-A process that runs SDPA by choice (`OASR_ATTN_BACKEND=sdpa`, or no CuTeDSL) is
-counted as the policy `fmha-backend-sdpa`, not as either gap.
+A process that runs SDPA by choice (`OASR_ATTN_BACKEND=sdpa`, or no CuTeDSL
+anywhere but on sm_90, where `auto` takes the C++ lane) is counted as the policy
+`fmha-backend-sdpa`, not as a gap.
 
-`conv2d-groups` is closed: grouped and depthwise calls use the direct NHWC
-kernel, dense 1×1 calls use the layout-equivalent GEMM path, and Zipformer's
-subsampler stays NHWC through its ConvNeXt block. The whole conv family retains
-its torch path so convolutional front-ends can run under fp32 CPU parity oracles.
+Full-precision convolution and pooling declare none. Grouped and depthwise
+Conv2d calls use the direct NHWC kernel, dense 1×1 calls use the
+layout-equivalent GEMM path, and Zipformer's subsampler stays NHWC through its
+ConvNeXt block. Speech-LLM pools its BTC tower output directly, using a
+vectorized `kernel=2, stride=2` path; generic pooling arguments share the same
+direct CUDA family. Both keep a torch path, so convolutional front-ends can run
+under fp32 CPU parity oracles.
 
-`avg_pool1d` is also closed: Speech-LLM pools its BTC tower output directly,
-using a vectorized `kernel=2, stride=2` path rather than the former
-BTC→BCT→BTC expression. Generic pooling arguments share the same direct CUDA
-family, and the layer retains a torch path for CPU/fp32 parity.
-
-`fmha-mask-form`, `norm-strided-rows`, and `conv2d-groups` were here and are closed. So were
-`fmha-head-dim`'s 128-wide case (a smem-budget bug, not a missing config) and
-every unaligned output projection (closed at the *model* layer via
-`align_out_features` + `pad_output_projection`, the pattern the WeNet CTC head
-has used since day one). See `.artifacts/fmha_tuning.md` and
-`.artifacts/layer_waist_migration.md`.
+An unaligned projection is not a declared gap either: a GEMM whose input or
+output width is not a multiple of 8 raises, and the fix is at the *model* layer,
+via `align_out_features` + `pad_output_projection`.
 
 ### Routing rules — capability is necessary, not sufficient
 
 A kernel that *can* serve a shape is not automatically the one that *should*.
-Three measured policies live here rather than in any model:
+These measured policies live here rather than in any model:
 
-* **Attention fuses only when there is a mask to fuse.** The fused kernel needs
-  canonical row-major q/k/v, so `_ensure_canonical` copies all three — a per-call
-  cost paid regardless of how little attention work there is. Masked shapes win,
-  unmasked ones are a wash, and a masked shape with a short query extent can
-  lose. Whisper, whose attention is never masked, runs SDPA end to end without
-  any model-side flag. Closing the canonical-stride requirement is worth more
-  than further tuning this rule.
+* **Attention fuses only when there is a mask to fuse.** A fused call has a fixed
+  cost however little attention work there is, and the CuTeDSL lane's
+  Ampere-class kernel adds to it: it needs canonical row-major q/k/v, so
+  `_ensure_canonical` copies what is not (the C++ lane and the CuTeDSL Hopper
+  kernel read strides). Masked shapes win, unmasked ones are a wash, and a masked
+  shape with a short query extent can lose. Whisper's encoder and its dense
+  cross-attention are never masked, so they run SDPA without any model-side flag;
+  its decoder's length-bounded steps fuse.
 * **Causal alone stays on SDPA** (`fmha-causal-short`); **causal combined with a
   window is fused** above `FMHA_CAUSAL_WINDOW_MIN_MACS`. The kernel implements
   causal masking with per-CTA block skipping, verified against SDPA — it is a
@@ -123,16 +126,23 @@ Three measured policies live here rather than in any model:
   has a fixed floor at any `T`; but SDPA *refuses* `is_causal` alongside
   `attn_mask`, so the windowed case must materialize a `(B, 1, T_q, T_k)` tensor
   and forfeits flash with it. The crossover is a **work** floor, not a shape one.
-* **GEMM has a row floor** (`GEMM_MIN_ROWS`). CUTLASS tiles the M axis at 128
-  rows, so a GEMM with fewer rows leaves most of every tile empty and cuBLAS's
-  GEMV-shaped kernel wins. This is a *shape* rule, not a work rule — a 51 M-MAC
-  decode-step GEMM is the worst shape measured. **It is a pure function of the
+* **GEMM has a row floor** (`GEMM_MIN_ROWS`). CUTLASS tiles the M axis, by
+  default at 64 or 128 rows depending on the architecture, so a GEMM with few
+  rows leaves most of every tile empty and cuBLAS's GEMV-shaped kernel wins. This
+  is a *shape* rule, not a work rule — a 51 M-MAC decode-step GEMM is the worst
+  shape measured. **It is a pure function of the
   call and is deliberately not relaxed under CUDA-graph capture**, even though
   dispatch cost is free there: a capture-dependent branch makes the graph pick a
   different kernel than eager, and that one-ulp fp16 difference has come out of
   the transducer decoder as different tokens.
+* **Dense Conv2d runs through cuDNN on sm_90** (`conv2d-cudnn-faster`), for every
+  ungrouped kernel but 1×1 with at least 8 input channels, on a channels-last
+  view of the same tensor.
+* **The gated MLP fuses inside a measured band.** Outside it
+  (`gated-mlp-unfused`) the block runs as two GEMMs and a multiply, which are
+  kernels too.
 
-The measurements behind each: `.artifacts/fmha_tuning.md`,
+The measurements behind the first three: `.artifacts/fmha_tuning.md`,
 `.artifacts/gemm_tuning.md`.
 
 ### Two behaviours to know
@@ -195,14 +205,14 @@ Request → [VAD segmenter] → InputProcessor (fbank) → Scheduler (BatchingPo
   `fixed_attention_window` (a *trained* attention span, which makes the engine
   pre-fill the K/V window so one shared position table is correct), and
   `streaming_geometry(chunk_size)` (a front-end the generic window formula does not
-  describe, and the place to **refuse** a chunk size it cannot serve). All three
+  describe, and the place to **refuse** a chunk size it cannot serve). All four
   default to "nothing declared", so an encoder that needs none of them is unaffected
   by their existence.
 - The **feature frontend** declares its streaming frame grid the same way:
   `ExtractorSpec.framing` → `StreamingFraming(span, hop, history, prefill)` plus an
   optional `streaming_fn`. `supports_streaming` is derived from it, so streamability
-  cannot disagree with the arithmetic; every number the streaming feature loop used
-  to hardcode as a Kaldi `snip_edges` assumption now comes from here.
+  cannot disagree with the arithmetic; every number in the streaming feature loop's
+  frame arithmetic comes from here.
 
 ## Extension cookbook
 
@@ -225,18 +235,24 @@ Request → [VAD segmenter] → InputProcessor (fbank) → Scheduler (BatchingPo
    its first request instead.
 2. `class FooModel(BaseAsrModel)` with `from_config` + `load_weights`.
 3. A `CheckpointConverter` + `register_model("foo", ...)` in the package
-   `__init__`. No engine edits.
+   `__init__`. In this repository, also list the package in `_BUILTIN_PACKAGES`
+   (`oasr/models/registry.py`) and export its model class from `oasr.models`; from
+   another one, declare an [entry point](#from-a-package-of-your-own). No engine
+   edits.
 4. Build it from `oasr.layers` (see **The layer waist** above) and add a tiny
-   config to `tests/models/test_layer_waist.py`. Both are enforced: the conformance
-   test fails on a bare `nn.Linear`, and it fails again if your architecture
+   config to `tests/models/test_layer_waist.py` and
+   `tests/models/test_contract.py`. All of it is enforced: the conformance
+   test fails on a bare `nn.Linear`, and both files fail if your architecture
    has no tiny config to check.
 
 **Add a decode family** (e.g. a new AR paradigm):
-1. `class FooDecoder(BaseDecoder)` (`oasr.models.decoders`) — for
-   frame-synchronous families `init_state` + `step`; for label-synchronous AR
-   families the batched incremental surface `prefill` / `step` / `select`
+1. `class FooDecoder(BaseDecoder)` (`oasr.models.decoders`), whose one abstract
+   method is `init_state` — for label-synchronous AR families add the batched
+   incremental surface `prefill` / `step` / `select`
    (see `oasr/models/whisper/model.py` and `oasr/models/speech_llm/llm.py`).
-   Transducers compose a `PredictionNetwork` + `Joiner`.
+   Transducers, which are frame-synchronous, compose a `TransducerPredictor`
+   (`init_state` / `predict` / `advance` and `stack_states` / `unstack_states`) +
+   `Joiner`.
 2. Declare the family's required model surface in
    `oasr/models/interfaces.py::CAPABILITIES` — dotted attribute paths plus a one-line
    `why`.  `build_decode_strategy` validates every model against it once, so a
@@ -244,11 +260,15 @@ Request → [VAD segmenter] → InputProcessor (fbank) → Scheduler (BatchingPo
    naming the missing members, and `tests/models/test_contract.py` checks the table
    against every registered architecture (built tiny on CPU).  This is the answer to
    "what must a model implement to support family X".
-3. `@register_decode_strategy("foo")` on a `DecodeStrategy`.  Frame-synchronous:
-   implement `decode_offline` (one shot).  Label-synchronous AR: set
-   `incremental = True` and implement `begin_offline` / `advance(StepBudget)` /
-   `has_pending`.  Call `budget.take()` before every batched decoder step and
-   stop when it returns `False`: the budget carries **both** a step cap
+3. `@register_decode_strategy("foo")` on a `DecodeStrategy`.  Its abstract
+   methods are `decode_offline`, `decode_streaming_batch`,
+   `decode_streaming_chunk` and `finalize`; an offline-only family raises from the
+   last three.  Frame-synchronous: `decode_offline` decodes in one shot.
+   Label-synchronous AR: set `incremental = True` and implement `begin_offline` /
+   `advance(StepBudget)` / `has_pending`, or subclass `IncrementalArStrategy`,
+   which implements them over two hooks, `_prefill` and `_is_eos`.  Call
+   `budget.take()` before every batched decoder step and stop when it returns
+   `False`: the budget carries **both** a step cap
    (`EngineConfig.decode_steps_per_tick`) and a wall-clock deadline
    (`EngineConfig.max_tick_ms`), whichever binds first.  The deadline is the one
    that matters for a serving deployment — the dispatcher holds the GIL for a
@@ -266,10 +286,10 @@ Request → [VAD segmenter] → InputProcessor (fbank) → Scheduler (BatchingPo
    Resolution order is defaults → legacy field → `EngineConfig.decode_options`,
    and an unknown key in `decode_options` **raises** at engine construction
    naming the valid ones.  Operators reach every knob through the generic
-   `oasr-server --decode-option k=v`, typed from the declared default, so a new
-   family needs no new flag.  This is what stopped `EngineConfig` growing a field
-   per family (it had accumulated nine) and what stopped a Whisper engine
-   constructing a CTC beam config and a WFST config it would never read.
+   `oasr-server --decode-option k=v`, typed from the option's annotation, so a new
+   family needs no new flag.  This is what keeps `EngineConfig` from growing a
+   field per family, and a Whisper engine from constructing a CTC beam config and a
+   WFST config it would never read.
 
    A knob that governs the *tick loop* rather than one family — `max_tick_ms`,
    `decode_steps_per_tick`, `max_decode_slots`, `decode_kv_budget_gib` — still
@@ -277,9 +297,9 @@ Request → [VAD segmenter] → InputProcessor (fbank) → Scheduler (BatchingPo
 
    Per-**request** options are a different axis: they live on
    `oasr.engine.DecodingOptions`, are mirrored by `oasr_wire::DecodingParams`,
-   and the two key sets are asserted equal at engine startup
-   (`DecodingOptions.assert_matches_wire_keys`).  Adding one on a single side
-   used to give an option that was accepted and silently ignored.
+   and the two key sets are asserted equal at server startup
+   (`DecodingOptions.assert_matches_wire_keys`): one added on a single side would
+   be accepted and silently ignored.
 
 **Add a streaming runtime:** `@register_streaming_backend("my_kind")` on a
 `StreamingEncoderBackend` (`allocate` / `forward_step` / `free` + window
@@ -292,24 +312,25 @@ encoder-only `encode_chunk_paged` (→ hidden).  Everything downstream of that
 choice, CUDA-graph capture included, must treat the result as an opaque
 `(B, chunk, C)` tensor: `GraphedEncoderForward` takes the *callable*
 (`chunk_forward`) and never inspects its output, so `consumes` never decides
-which optimisations a family gets.  It used to — capture was gated on `consumes == "log_probs"`, which left
-streaming transducer several times slower than it needed to be for no reason
-beyond a hardcoded output-buffer name.
+which optimisations a family gets.
 
 One contract the backend owns: a captured graph reuses **one output buffer per
-shape key**, so a tensor it hands out is live only until the next replay at that
-key.  `PagedStreamingBackend` copies exactly when a step can replay a key twice
-(a `B=1` cohort plus a single, or two singles — singles always replay at `B=1`).
+shape key**, in a memory pool all keys share, so a tensor it hands out is live only
+until the next replay at that key or the next capture at any key.
+`PagedStreamingBackend` copies a replayed batch's output exactly when the step still
+has a short final window to run after it.
 
 **Beam search** is available to both AR shapes and is worth reading before adding
-a third: `decode/transducer_beam.py` (frame-synchronous) keeps hypotheses on the
-**device** because it runs one beam step per encoder frame and a host-side
-reorder would be Θ(T²); `decode/incremental_beam.py` (label-synchronous) keeps
-them as host lists because an AR step is a full decoder forward and `k` list
-copies are free next to it.  The label-synchronous one needs **no new model
-method**: `select(state, idx)` is an `index_select`, so repeated indices both
-expand a prefilled batch into a `B*k` grid and reorder it onto each slot's
-parent.  Both are gated by the same property — beam width 1 must reproduce
+a third: `decode/transducer_beam.py` (frame-synchronous) scores and reorders on the
+**device**, recording a back-pointer per slot and frame, because it runs one beam
+step per encoder frame and a host-side reorder would be Θ(T²), and reads each
+chunk's result back in one copy; `decode/incremental_beam.py` (label-synchronous)
+keeps its hypotheses as host lists because an AR step is a full decoder forward and
+`k` list copies are free next to it.  The label-synchronous one needs **no new model
+method**: on dense decoder KV `select(state, idx)` is an `index_select`, so
+repeated indices both expand a prefilled batch into a `B*k` grid and reorder it
+onto each slot's parent.  Paged KV refuses a repeated index, so a beam runs on
+dense KV.  Both are gated by the same property — beam width 1 must reproduce
 greedy token-for-token — which is the only exactness oracle available without a
 reference implementation.
 
@@ -317,7 +338,7 @@ reference implementation.
 1. Subclass `oasr.vad.SpeechDetector` and implement whichever entry point your
    declared `consumes` names — `detect` for a waveform, `detect_from_asr` for a
    tensor the ASR produced. Build it from `oasr.layers` like any other model.
-2. `register_vad(VadSpec(...))`. Three declarations carry consequences:
+2. `register_vad(VadSpec(...))`. Four declarations carry consequences:
    * `consumes` decides which entry point the engine calls, and makes *"an
      ASR-derived detector cannot pre-segment"* a fact of the type — the registry
      **refuses** a spec that claims `presegment` with an ASR-derived `consumes`,
@@ -334,11 +355,12 @@ reference implementation.
      the flag — rather than the factory discovering it, or worse, a randomly
      initialised network producing an activity trace that looks like a
      distribution.
-3. A detector with a *trained* window declares its own `framing`; one whose grid
-   is the encoder's leaves it `None` and is told `seconds_per_frame`.
+3. A detector that reads the waveform declares its own `framing`, and the registry
+   refuses one without it; one whose grid is the encoder's leaves it `None` and is
+   told `seconds_per_frame`.
 4. A detector that carries state across chunks sets `stateful` and implements
-   `detect_streaming` plus `stack_states` / `unstack_states`. The last pair is
-   what keeps the streaming stage's detector call **batched across the pool**:
+   `new_state`, `detect_streaming` and `stack_states` / `unstack_states`. The pair
+   is what keeps the streaming stage's detector call **batched across the pool**:
    the stage holds N opaque per-stream states and only the detector knows how to
    lay them out as a batch — the same protocol the transducer predictor uses.
 
@@ -349,9 +371,11 @@ interchangeable downstream, and it is why the policy half is tested against
 synthetic probability traces with no GPU and no checkpoint. See
 [vad.md](vad.md).
 
-**Add a batching / partition policy:** `@register_batching_policy("my")` /
-`@register_partition_policy("my")`; set `config.schedule_policy` or the partition
-flags.
+**Add a batching / partition policy:** `@register_batching_policy("my")` and set
+`config.schedule_policy="my"`. The partition policy's name comes from two flags —
+`packing` under `enable_sequence_packing`, `frames` when `max_batch_frames` is set,
+else `count` — so `@register_partition_policy` replaces one of those three, and
+nothing selects a new name.
 
 **Add a checkpoint format:** subclass `BaseCheckpointConverter`
 (`oasr/models/converter.py`), declare `architecture` / `source_format` /
@@ -360,10 +384,11 @@ implement three methods — `detect`, `build_config`, `load_state_dict`.  Then
 `register_model`; `from_pretrained` auto-detects it for both local dirs and HF
 Hub ids.
 
-The base provides the bundle assembly (`convert()` was the same twelve lines in
-all six converters), the HuggingFace weight-loading chain
-(sharded safetensors → single → `.bin`, all with `weights_only=True`), and the
-shared `whisper_logmel` feature spec.  Two optional hooks matter:
+The base provides the bundle assembly (`convert()`), the HuggingFace weight-loading
+chain (sharded safetensors → single → `.bin`, the last with `weights_only=True`),
+and the shared `whisper_logmel` feature spec.  The optional hooks fill the rest of
+the bundle: `build_tokenizer_spec(ckpt_dir)` and `build_feature_spec(ckpt_dir)`,
+`build_aux(ckpt_dir)` for buffers `from_config` takes (CMVN),
 `build_decoding_defaults(config, ckpt_dir)` for blank/sos/eos ids, and
 `build_config_for_convert(ckpt_dir, state_dict)` for formats that *infer* the
 architecture from tensor shapes — overriding it reuses the weights `convert`
@@ -381,15 +406,18 @@ recipe):
    it: the engine applies `apply_lfr_batch` over any extractor's output.
 2. `register_extractor(ExtractorSpec(kind="my_kind", fn=..., ...))`.  Two declared
    properties carry real consequences, so set them deliberately:
-   * `supports_streaming=False` if the frontend normalizes over a fixed window and
-     therefore cannot consume a growing buffer — `prepare_streaming` then rejects the
+   * `framing=...` gives the frame grid of a frontend that can stream, with a
+     `streaming_fn` where the incremental features need a function of their own.
+     Leave it out if the frontend normalizes over a fixed window and therefore
+     cannot consume a growing buffer — `prepare_streaming` then rejects the
      request with an actionable message instead of producing wrong features;
    * `window_seconds_attr="..."` names the `FeatureConfig` field holding that window.
      `FeatureConfig.fixed_window_seconds`/`_frames` read it, which is what tells the
      batching policies that **every row costs the same** regardless of its length
      (otherwise `max_offline_pad_ratio` splits batches to avoid padding waste that
-     does not exist) and lets the engine reject over-long audio at admission rather
-     than silently transcribing a prefix.
+     does not exist).  It is also the length `long_form`, on by default for such a
+     frontend, cuts longer audio into; with nothing to cut it, over-long audio is
+     rejected at admission rather than silently transcribed as a prefix.
 3. Emit `FeatureSpec(kind=...)` from the checkpoint converter so the engine
    materializes the matching `FeatureConfig` automatically. For a kind of your
    own, say how: `ExtractorSpec(config_from_spec=lambda spec: FeatureConfig(...))`
@@ -426,7 +454,8 @@ class MyStrategy(DecodeStrategy):
 ```
 
 [`examples/plugin`](https://github.com/chiendb97/oasr/tree/main/examples/plugin)
-is such a package, with one module per axis, to copy.
+is such a package to copy, with a module for every axis but the model and the
+speech detector.
 
 After `pip install`, `EngineConfig(decode_method="my_family")` selects it for
 any model whose `capabilities` name `my_family`. Which family a model can be
@@ -469,7 +498,7 @@ seams. Per-architecture detail is in [models.md](models.md).
 | LLM-ASR (Qwen2-Audio) | `speech_llm` (HF converter) | `llm` (incremental, token-streaming partials) | offline |
 | Transducer, recurrent predictor (Nemotron ASR) | `nemotron` (HF converter) | `transducer` (`consumes="hidden"`, greedy only) | offline + streaming |
 
-`list_models()` prints this table's model column as the registry sees it at
+`list_models()` returns this table's model column as the registry sees it at
 runtime, including any out-of-tree architecture that arrived through the
 `oasr.models` entry point group.
 
@@ -495,8 +524,9 @@ are worth reading before adding an eighth architecture:
   [cache_manager.md §10](cache_manager.md) and [features.md](features.md).
 
 Per-request `DecodingOptions` (`oasr.engine.DecodingOptions` — n-best, generation
-cap, sampling knobs, LLM prompt override) ride on `Request` and through the
-serving front-end; engine-level knobs stay on `EngineConfig`.
+cap, sampling knobs, prompt, task and language, word timestamps, end-of-turn and
+speech events) ride on `Request` and through the serving front-end; engine-level
+knobs stay on `EngineConfig`.
 
 Three streaming runtimes are wired: Conformer/Nemotron (paged), Zipformer
 (slot) and the list-state `stateful` runtime, which serves any encoder exposing
@@ -504,7 +534,3 @@ the list API and is the slot runtime's parity oracle. Both of the latter batch
 ready streams into one `B = N` forward; the slot runtime also captures it, per
 power-of-two width through its padding lane. Encoders with
 `streaming_kind="none"` are rejected in streaming service mode.
-
-Deferred follow-ups, each with the measurement that justified deferring it:
-`.artifacts/architecture_review.md` §H11 (the autoregressive decode path) and
-`.artifacts/known_issues.md` §6.

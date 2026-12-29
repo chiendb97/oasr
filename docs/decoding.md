@@ -27,6 +27,9 @@ missing model members — see [models.md § Capabilities](models.md#capabilities
 | `consumes` | `"log_probs"` — the fused encoder+head CTC fast path; `"hidden"` — the strategy drives `model.decoder` itself; `"both"` — hidden **and** log-probs |
 | `incremental` | `True` for label-synchronous AR families driven by the bounded tick protocol |
 | `options_cls` | The family's own options dataclass (see [Per-family options](#per-family-options)) |
+| `selective_options` | The per-request options that change what is decoded and that the family can act on (see [Two classes of option](#two-classes-of-option)) |
+| `word_timing_modes` | The modes (`"offline"`, `"streaming"`) it can time words in (see [Word timings](#word-timings)) |
+| `speech_activity_kind`, `asr_speech_activity_modes` | The speech detector its own output can feed, and in which modes (see [vad.md](vad.md#detectors)) |
 
 `consumes` is orthogonal to every optimisation: a streaming backend reads it to
 pick the matching chunk forward (`forward_chunk_paged` → log-probs, or
@@ -39,8 +42,8 @@ included, treats the result as an opaque `(B, chunk, C)` tensor.
 |---|---|---|---|---|
 | `ctc_cuda` | `ctc_gpu.py` — `CtcGpuDecodeStrategy` | `log_probs` | offline + streaming | Owns the GPU prefix-beam state. See [ctc_decoder_gpu.md](ctc_decoder_gpu.md). |
 | `ctc_wfst` | `ctc_wfst.py` — `CtcWfstDecodeStrategy` | `log_probs` | offline + streaming | Same checkpoints, in-tree GPU WFST decoder. See [wfst_decoder_gpu.md](wfst_decoder_gpu.md). |
-| `transducer` | `transducer.py` — `TransducerDecodeStrategy` | `hidden` | offline + streaming | One vectorized frame-sync loop; per-request sessions (label window + predictor projection + hypothesis) threaded across chunks. |
-| `ctc_aed_rescoring` | `rescoring.py` — `CtcAedRescoringStrategy` | `both` | offline | U2++: CTC n-best + one teacher-forced bitransformer pass + WeNet score fusion. Knobs: `rescoring_ctc_weight`, `rescoring_reverse_weight`. |
+| `transducer` | `transducer.py` — `TransducerDecodeStrategy` | `hidden` | offline + streaming | Vectorized frame-synchronous search, greedy or beam; per-request sessions (predictor state + its projection + hypothesis) threaded across chunks. |
+| `ctc_aed_rescoring` | `rescoring.py` — `CtcAedRescoringStrategy` | `both` | offline | U2++: CTC n-best + one teacher-forced bitransformer pass + WeNet score fusion. Options: `ctc_weight` and `reverse_weight` (flat names `rescoring_ctc_weight`, `rescoring_reverse_weight`), `nbest`, `demote_empty_hyps`, `decoder_config`. |
 | `aed` | `aed.py` — `AedDecodeStrategy` | `hidden` | offline | Incremental AR over the batched decoder protocol (Whisper). |
 | `paraformer` | `paraformer.py` — `ParaformerDecodeStrategy` | `hidden` | offline | One-shot NAR: `model.predict_weights` (CIF weights and token counts) → `model.integrate` → `model.nar_decode` → argmax, each half a CUDA graph on CUDA (`oasr/engine/nar_graph.py`). CIF fire positions become `RequestOutput.timestamps`. |
 | `llm` | `llm.py` — `LlmDecodeStrategy` | `hidden` | offline | Speech-LLM. Encodes the checkpoint's ChatML template through the tokenizer axis, splices projected audio embeddings into a **left-padded** embedded prompt, and emits token-streaming partials. |
@@ -48,7 +51,8 @@ included, treats the result as an opaque `(B, chunk, C)` tensor.
 The two incremental families share `decode/incremental.py::IncrementalArStrategy`,
 which owns the group bookkeeping, the budget loop and row retirement — so `aed.py`
 and `llm.py` carry only their prefill, logit filtering, EOS predicate and
-partial-emission policy.
+partial-emission policy, and `aed.py` its language detection, word alignment and
+no-speech probability.
 
 `OutputProcessor` is a thin facade over whichever strategy is active.
 
@@ -58,9 +62,10 @@ Each has a default that keeps a family that ignores it exactly as it was.
 
 | Hook | Default | Implemented by | What it buys |
 |---|---|---|---|
-| `decode_offline_async(enc, lens, requests)` | `None` (decode synchronously) | `ctc_cuda`, `transducer` (fused greedy) | The read-back is queued into pinned memory behind an event; the offline executor collects it next tick, behind that tick's forward. 1.09–1.17× on Conformer offline. A batch asking for word timings or speech activity decodes synchronously. |
-| `finalize_batch(requests)` | a loop over `finalize` | `ctc_cuda` | Every stream that ends in one tick is read back together — one batched kernel and one device→host copy instead of three synchronising copies per stream. |
-| `prewarm_streaming(batch_sizes, frames)` | nothing | `transducer` | Captures per-width decode graphs at construction, so none lands on a live tick. |
+| `decode_offline_async(enc, lens, requests)` | `None` (decode synchronously) | `ctc_cuda`, `ctc_aed_rescoring`, `transducer` (fused greedy) | The read-back is queued into pinned memory behind an event; the offline executor collects it next tick, behind that tick's forward. 1.09–1.17× on Conformer offline. A batch asking for word timings or speech activity decodes synchronously. |
+| `finalize_batch(requests)` | a loop over `finalize` | `ctc_cuda`, `transducer` (beam search) | Every stream that ends in one tick is read back together — one batched kernel and one device→host copy instead of three synchronising copies per stream. |
+| `prewarm_streaming(batch_sizes, frames)` | nothing | `transducer` | Loads the fused decode kernel at every cohort width at construction, or captures the loop graph where that kernel cannot serve, so neither lands on a live tick. |
+| `kv_bytes_per_row()`, `kv_admissible_rows()` | `None` (admit by request count alone) | `aed`, `llm` | Offline admission by decoder-KV bytes (see [Admission by expected length](#admission-by-expected-length)). |
 
 ### The offline CTC beam search runs beside the next forward
 
@@ -90,7 +95,7 @@ below).
 
 ### The transducer greedy loop is replayed, not issued
 
-`TransducerOptions.loop_graphs` (default on; gated by
+`TransducerOptions.loop_graphs` (default on; gated by `use_cuda_graphs` and
 `use_transducer_cuda_graphs`) captures **16 iterations** of the greedy loop —
 the frame gather, the joiner, `argmax`, the masks, the predictor step and the
 `t`/`sym` updates — into one CUDA graph (`oasr/engine/greedy_graph.py`). The
@@ -102,17 +107,19 @@ padded frame is only ever read by a row that is already past its end). The
 result is **bit-identical** to the eager loop — hypotheses, predictor state and
 projection — and **3.46×** on the icefall transducer offline, 1.51× on Nemotron
 (whose encoder is a larger share), 1.16× on Nemotron streaming. Word timings
-(`track=True`, a per-iteration host decision) and beam search keep the eager
-loop, whose predictor step is still captured by `PredictorStepGraphCache`.
+(`track=True`, a per-iteration host decision) keep the eager loop, whose
+predictor step is still captured by `PredictorStepGraphCache`; beam search has
+loop graphs of its own (`oasr/engine/beam_graph.py`, below).
 
 ### The transducer greedy decode is one kernel
 
 When the model's surface declares the tensors it reads, greedy decoding skips the
 loop entirely: `oasr.transducer_greedy_decode`
 (`include/oasr/transducer/greedy_decode.cuh`) runs the whole frame-synchronous
-search in **one launch per batch** — one CTA per row, the joiner GEMV, `argmax`,
-the emit/advance bookkeeping and the predictor step all on the device, with one
-device→host copy at the end. The predictor declares itself through
+search in **one launch per batch** — one CTA per row (two rows a CTA once the
+batch outnumbers the SMs), the joiner GEMV, `argmax`, the emit/advance
+bookkeeping and the predictor step all on the device, with one device→host copy
+at the end. The predictor declares itself through
 `TransducerPredictor.stateless_tensors()` (a label-window embedding + grouped
 conv, as icefall's stateless decoder) and the joiner through
 `Joiner.additive_tensors()` (`output(act(enc_proj + dec_proj))`, tanh or ReLU);
@@ -208,7 +215,7 @@ through, so `lstmGreedyPlan` sizes every launch from those two:
 | RTX 5090 (sm_120, 100 KB) | 170 | 5 | 81 KB | 0 |
 
 (Nemotron, 64 rows.) `oasr.functionals.transducer.lstm_greedy_plan(..., sms=, smem=)`
-prints any GPU's plan on any other, and `grid=` / `smem=` on the decode run a
+returns any GPU's plan on any other, and `grid=` / `smem=` on the decode run a
 smaller GPU's plan on a larger one, which is how the tests hold every plan to the
 same bits. A GPU that cannot hold a batch at all takes it in narrower launches.
 
@@ -274,7 +281,7 @@ A strategy with `incremental = True` implements three methods:
 
 | Method | Called when |
 |---|---|
-| `begin_offline(...)` | the offline executor has prefilled a micro-batch |
+| `begin_offline(requests, enc_out, enc_lengths)` | the offline executor has encoded a micro-batch; it runs the prefill |
 | `advance(budget: StepBudget)` | once per engine tick, while rows remain |
 | `has_pending()` | the executor asks whether to keep ticking |
 
@@ -285,7 +292,9 @@ Prefilled requests are parked `RUNNING` in a pending pool and advanced within a
 - at most `EngineConfig.max_tick_ms` of wall clock,
 
 whichever binds first. Call `budget.take()` before every batched decoder step and
-stop when it returns `False`.
+stop when it returns `False`. A launch that runs several steps calls
+`budget.take_up_to(n)` instead, which returns how many of them it may run, `0`
+once the tick is spent.
 
 **A step count alone does not bound tick time.** Step cost is model-dependent by
 an order of magnitude between a tiny AED decoder and a 7B LM, and the dispatcher
@@ -295,9 +304,9 @@ latency, admission latency and inter-partial cadence
 
 A tick that spends its decode budget does not also prefill — bounded by
 `_MAX_SKIPPED_ADMITS` so admission cannot starve. Admission is additionally gated
-by `max_decode_slots` and, optionally, by `decode_admit_window_ms`: a coalescing
-window that holds a thin waiting queue so near-simultaneous arrivals are *encoded
-and prefilled* together.
+by `max_decode_slots`, by the decoder-KV budget (`decode_kv_budget_gib`) and,
+optionally, by `decode_admit_window_ms`: a coalescing window that holds a thin
+waiting queue so near-simultaneous arrivals are *encoded and prefilled* together.
 
 ### Groups merge, so arrival order stops mattering
 
@@ -323,17 +332,19 @@ cost no materialized mask and reach the fused kernel on the same terms the
 uniform case did.
 
 Merging is declared, not assumed: `can_merge` refuses a cache grown by
-`torch.cat` (no room for a second offset), a *dense* AED state whose encoder
+`torch.cat` (no room for a second offset) and a *dense* AED state whose encoder
 window has a different width (dense cross-attention is read unmasked over the
 whole window; paged, each row's window is its own `kv_lens` entry, so any two
-merge), and a beam group (its slot grid advances by one group-wide `steps`
-counter). `merge_groups=0` turns it off for an A/B.
+merge). A beam group is never offered to it (its slot grid advances by one
+group-wide `steps` counter). `merge_groups=0` turns merging off for an A/B.
 
 ### Decoder-KV storage
 
 `kv_storage` picks where the decoder KV lives — the self-attention and, for an
 AED, the cross-attention over the encoder window. Both modes are row-indexed and
-present the same surface, so neither decoder branches on the choice.
+present the same self-attention surface, so neither decoder branches on the choice
+there; Whisper's cross-attention reads the pool's pages or its group's own
+tensors.
 
 | | Where | Merge costs | Notes |
 |---|---|---|---|
@@ -352,10 +363,10 @@ swapped out and back. The first of those
 does flatten the peak — a dense `select` `index_select`s the whole capacity
 buffer, so its transient grows with rows × capacity (2804 MiB at 8 rows on the
 7B, against 323 MiB paged plus a fixed 2120 MiB pool) — but the one that pays for
-the indirection is the last, so `auto` resolves to `paged` when `step_graphs` is
-on *and*
-the decoder declares `supports_step_graphs`, and to `dense` otherwise. Either
-value can be named explicitly, which is what makes the A/B possible.
+the indirection is the captured step, so `auto` resolves to `paged` on CUDA when
+`step_graphs` is on *and* the decoder declares `supports_step_graphs`, and to
+`dense` otherwise. Either value can be named explicitly, which is what makes the
+A/B possible.
 
 **An AED pages both halves.** Paged, Whisper's cross-attention K/V is a second,
 fixed-extent slot per row in the same pool (`decoder_state.build_cross_kv`):
@@ -388,11 +399,11 @@ pool is reserved and never written: Qwen2-Audio-7B held about 10 rows of
 makes room when they outgrow it:
 
 - **The expectation.** Once 8 rows have finished, a new row is charged the mean
-  pool pages the last 256 finished rows held at their end, and a live row what it
-  holds plus its expected remaining growth (the mean tokens generated, less what
-  it has) plus a page for its next launch. Before that, every row is charged its
-  ceiling, as before. `IncrementalArStrategy.kv_admissible_rows` answers the
-  executor with that count; one prefill is still held to the rows the
+  pool pages the last 256 finished rows held at their end, plus one, and a live
+  row what it holds plus its expected remaining growth (the mean tokens generated,
+  less what it has) plus a page for its next launch. Before that, every row is
+  charged its ceiling, as before. `IncrementalArStrategy.kv_admissible_rows`
+  answers the executor with that count; one prefill is still held to the rows the
   `decode_kv_budget_gib` affords at their ceilings, because that is how many rows'
   prefill transient the budget reserved.
 - **Preemption.** Before each launch, the strategy checks that the pages the
@@ -553,9 +564,10 @@ Three rules keep this the same decode:
   flight forbade EOS on its next launch, and rows ran on past their end ("…
   Xavier. You"). The mask comes from the launches, not from the tokens read.
 
-**It pays only where a step is host-bound,** so every batch-width bucket starts on
+**It pays only where a step is host-bound,** so a batch-width bucket starts on
 single steps and the first 8 are timed. A bucket loops from then on only if the
-median step's host time is at least a quarter of its GPU time. Measured medians:
+median step's host time is at least a quarter of its GPU time. Once one bucket is
+decided, the undecided ones follow the nearest decided one. Measured medians:
 Whisper-tiny 0.43–0.62, Whisper large-v3 0.03–0.14, Qwen2-Audio-7B 0.02. Two
 simpler designs were measured and dropped. A fixed eight steps for every model
 cost large-v3 30 % of single-request latency (72 → 94 ms), because each finishing
@@ -598,11 +610,13 @@ worth understanding before adding a third.
 | Frame-synchronous (transducer) | `decode/transducer_beam.py` | scores and label windows on the **device**; per-frame back-pointers, walked once per chunk (on the device by the fused kernel) | one beam step per encoder frame, so a host-side list-of-lists reorder would be Θ(T²) |
 | Label-synchronous (AED, LLM) | `decode/incremental_beam.py` — `ArBeamGroup` | as host lists | an AR step is a full decoder forward, so `k` list copies are free next to it |
 
-The label-synchronous one needs **no new model method**: `select(state, idx)` is
-an `index_select`, so repeated indices both *expand* a prefilled batch into a
-`B × k` grid and reorder it onto each slot's parent. A slot emitting EOS is banked
-as a completed candidate rather than retiring its request; a request retires when
-its whole beam is done.
+The label-synchronous one needs **no new model method**: on dense decoder KV
+`select(state, idx)` is an `index_select`, so repeated indices both *expand* a
+prefilled batch into a `B × k` grid and reorder it onto each slot's parent. Paged
+KV refuses a repeated index, so a beam runs on dense KV. A slot emitting EOS is
+banked as a completed candidate rather than retiring its request; a request
+retires when `beam_size` candidates are banked, no live slot is left, or its
+token cap binds.
 
 Options: `beam_size`, `length_penalty`.
 
@@ -687,8 +701,9 @@ activation dtype at some shapes), so a logit can move by an ulp; on data where e
 sum is exact the two agree bit for bit (`tests/kernels/test_transducer_beam_decode.py`).
 
 A beam over 8 (the hypotheses' accumulators are registers), a vocabulary over 1024, a
-dtype other than fp16/bf16, a model that does not declare the tensors, or a working set
-past the device's shared memory runs the frame loop instead, counted in `fused_stats`.
+dtype other than fp16/bf16, or a working set past the device's shared memory runs the
+frame loop instead, counted in `fused_stats`; so does a model that does not declare the
+tensors, which is found out once and not counted.
 Measured on the icefall transducer (RTX 5090, 256 frames, against the replayed frame
 loop with the fused selection): the decode at `B = 64` went from 7.9 ms to 4.3 ms at
 `k = 4` and from 9.6 ms to 5.9 ms at `k = 8`; on 2,000 LJSpeech utterances in-process,
@@ -704,27 +719,34 @@ at the PyO3 boundary.
 
 | Field | Applies to |
 |---|---|
-| `n_best` | beam families — the executor detokenizes the top N into `RequestOutput.nbest_texts` on finals |
-| `max_new_tokens` | AR families. Lowers the engine's `max_new_tokens`, never raises it: the decoder-KV pool and the admission budget are sized for the engine's value, so a larger request is clamped and ends with `finish_reason="length"` |
-| `temperature`, `top_k`, `top_p` | AR families, via `generation/sampling.py::select_next_tokens`; greedy stays a batched argmax fast path. A sampled row is filtered and drawn on the device and lands with one `index_copy_`, so sampling adds no host sync to a step; the draws are made per row, as before, so a seeded run draws the same tokens |
+| `n_best` | beam families — the executor detokenizes the top N into `RequestOutput.nbest_texts` on finals. **Rejected** above 1 on a stream under `vad.mode="segment"` |
+| `max_new_tokens` | AR families. Lowers the engine's `max_new_tokens`, never raises it: the decoder-KV pool and the admission budget are sized for the engine's value, so a larger request is clamped, and ends with `finish_reason="length"` if it reaches the clamp |
+| `temperature`, `top_k`, `top_p` | AR families, via `generation/sampling.py::select_next_tokens`; greedy stays a batched argmax fast path. A sampled row is filtered and drawn on the device and lands with one `index_copy_`, so sampling adds no host sync to a step; the draws are made per row, as before, so a seeded run draws the same tokens. AR beam search ignores all three |
 | `prompt` | LLM (memoized suffix re-encode; also settable deployment-wide as `EngineConfig.llm_prompt`) and AED (Whisper), where the checkpoint has `<|startofprev|>`. **Rejected** elsewhere — see [Whisper's text prompt](#whispers-text-prompt) |
 | `task` (`"transcribe"` / `"translate"`) | families with a task token — AED (Whisper). **Rejected** elsewhere |
 | `language` (ISO-639 primary subtag) | families with a language token — AED (Whisper) — and models that condition their encoder on it — Nemotron's language prompt, under the transducer family. **Rejected** elsewhere |
 | `word_timestamps` | families that can align, in the mode the request runs in. **Rejected** elsewhere — see [Word timings](#word-timings) |
+| `vad_events`, `single_utterance`, `endpoint_silence_ms` | an engine with `vad.mode` set and a detector for the mode the request runs in; the last two streaming only. **Rejected** elsewhere — see [vad.md](vad.md#what-clients-see) |
 
-AR finals carry `RequestOutput.finish_reason` — `"stop"` or `"length"`.
+AR finals carry `RequestOutput.finish_reason` — `"stop"` or `"length"`. The other
+families leave it `None` on an ordinary final. They set `"length"` when a CTC
+beam filled its token buffer (`ctc_cuda`, `ctc_aed_rescoring`) or a stream
+exhausted its encoder cache, and `"stop"` when an endpoint ended the stream. A
+request that failed carries `"error"`, with the stage in `error_stage`, in every
+family.
 
 ### Two classes of option
 
 Most options describe *how thoroughly* to decode. A family that ignores one
 returns the same transcript, so ignoring is a performance surprise at worst.
 
-`task`, `language`, `prompt` and `word_timestamps` are different: they describe *what is
-decoded*, or a field the caller will look for. A family without the control that
-silently ignored them would return a transcript of something else — a different
-task, a different language — with nothing in the response to say the request was
-not honoured; or a response whose missing `words` array is indistinguishable
-from an utterance that had no words in it.
+`task`, `language`, `prompt`, `word_timestamps` and the speech-activity options
+are different: they describe *what is decoded*, or a field the caller will look
+for. A family without the control that silently ignored them would return a
+transcript of something else — a different task, a different language — with
+nothing in the response to say the request was not honoured; or a response whose
+missing `words` array is indistinguishable from an utterance that had no words in
+it.
 
 So a strategy declares what it can act on:
 
@@ -733,8 +755,10 @@ class LlmDecodeStrategy(IncrementalArStrategy):
     selective_options: ClassVar[Tuple[str, ...]] = ("prompt",)
 ```
 
-and `DecodeStrategy.validate_options` rejects anything set outside that list.
-The declaration can be a property where the answer is the checkpoint's: the AED
+and `DecodeStrategy.validate_options` rejects a `task`, `language` or `prompt` set
+outside that list, `word_timestamps` outside `word_timing_modes`, and a
+speech-activity option the engine's `vad` configuration cannot serve. The
+declaration can be a property where the answer is the checkpoint's: the AED
 family lists `prompt` only for a checkpoint that has the token a prompt is
 introduced by. `ASREngine.request_options` is the list for the loaded model,
 and `GET /v1/models` publishes it. It
@@ -782,7 +806,7 @@ it decorated**, for information the beam had already had.
 |---|---|---|
 | `ctc_cuda` | the beam **records the emitting frame beside the token** as it decodes (`ctc_decoder.cuh`: `ctime` flat, `time_storage` paged); reading it out is a copy | the frames between two emissions; spans tile |
 | `ctc_aed_rescoring` | the same, indexed at the beam row that **won the fusion** | as above |
-| `transducer` | the encoder frame each label was emitted at, recorded in the greedy loop | as above — the two frame-synchronous families share `emission_fields` so they cannot describe a span differently |
+| `transducer` | the encoder frame each label was emitted at, recorded by the greedy decode | as above — the two frame-synchronous families share `emission_fields` so they cannot describe a span differently |
 | `paraformer` | CIF fire boundaries — free, the predictor computes them to produce the acoustic embeddings at all. Handed over as lists through `span_fields`, the span counterpart of `emission_fields`, so no per-token object is built | the integration window that fired that token |
 | `aed` | cross-attention DTW over the checkpoint's published `alignment_heads` (`attention_align.py`) — a label-synchronous decoder has no frame index, so this is the one family where deriving is the only option | where the decoder looked while producing the token |
 | `ctc_wfst`, `llm` | **none**, declared | — |
@@ -806,7 +830,7 @@ uniformly wrong by a constant factor and look entirely plausible.
 
 ### Words are cut out of the transcript
 
-`word_timings()` asks the tokenizer for `token_pieces(ids)` — whose contract is
+The word pass asks the tokenizer for `token_pieces(ids)` — whose contract is
 that the pieces concatenate to exactly what `decode` returns — and splits the
 resulting string. So every emitted `word` is a literal substring of
 `RequestOutput.text`, in order. Reassembling words from tokenizer pieces instead
@@ -815,9 +839,10 @@ FunASR's `@@` merges and CJK spacing all depend on neighbouring tokens. Runs of
 space-less scripts (CJK, kana, Hangul) split per character, the convention both
 FunASR and Whisper use.
 
-`token_pieces` is a tokenizer-axis method with a correct default (drive
-`decode_incremental` one id at a time) and a one-pass override where rendering is
-piece-local. It exists because this grouping is **on the decode path**: the
+`token_pieces` is a tokenizer-axis method with a default (drive
+`decode_incremental` one id at a time) that is correct where a longer prefix's
+rendering extends the shorter one's, and a one-pass override in `symbol_table`
+and `funasr_char`. It exists because this grouping is **on the decode path**: the
 default is quadratic in tokens for any tokenizer that has not also overridden
 `decode_incremental`, and the character-by-character scan that used to sit around
 it profiled larger than the CTC decode it was decorating.
@@ -847,8 +872,8 @@ exercise the pass skip.
 
 The rule is still checked against a Python statement of itself, but that oracle
 lives in `tests/decoders/test_alignment.py`, where nothing at runtime can reach it:
-randomised input through both, including the whole Unicode plane for the
-whitespace and space-less classifications, required to agree **exactly**.
+randomised input through both, and every Unicode code point for the whitespace
+and space-less classifications, required to agree **exactly**.
 Changing the C++ means changing the oracle in the same commit.
 
 Two things had to be pinned rather than approximated to make that equality hold:
@@ -858,10 +883,10 @@ sides rather than `sum()`, which is Neumaier-compensated on CPython 3.12 and not
 on 3.10 — the oracle must not agree only on the interpreter it happens to run
 under.
 
-Deferring the pass off the step loop to overlap it with the next micro-batch's
-encoder forward was tried and reverted: an engine step is usually one
-micro-batch, and its outputs must be complete when `step()` returns, so there is
-nothing to overlap with.
+The pass runs on the step loop. A batch that asks for word timings decodes
+synchronously (`decode_offline_async` returns `None` for it), so neither its
+read-back nor this pass overlaps the next micro-batch's encoder forward, as an
+ordinary batch's read-back does.
 
 Word confidence is the mean of its tokens' posteriors, and
 `RequestOutput.confidence` the mean over all of them. The mean rather than the
@@ -879,10 +904,10 @@ def word_timing_modes(self) -> Tuple[str, ...]:
 A property rather than a class attribute, for the same reason
 `BaseEncoder.streaming_kind` is one: the honest answer can depend on the
 configuration. A transducer times both modes under greedy and **neither** under
-beam search (the beam's device-side hypothesis buffer carries labels, not
-frames). An AED engine times offline only, and only with a decoder exposing
-`cross_attention` — under beam search its group retains no encoder row to
-re-forward against, so it declares nothing.
+beam search (walking the beam's back-pointers returns each hypothesis's labels,
+not their frames). An AED engine times offline only, and only with a decoder
+exposing `cross_attention` — under beam search its group retains no encoder row
+to re-forward against, so it declares nothing.
 
 CTC times **both** modes, which is the direct consequence of recording rather
 than deriving: a stream's log-probs are gone by the time its transcript is
@@ -896,7 +921,9 @@ silently absent.
 
 Nothing runs unless a request asked. `OutputProcessor.decode_offline` drops the
 request list entirely when no row in the micro-batch set the option, so an
-ordinary batch takes exactly the path it took before.
+ordinary batch takes exactly the path it took before. Paraformer fills per-token
+`timestamps` and `confidence` for every request, since its CIF boundaries exist
+either way; only its word pass is opt-in.
 
 The frames themselves are recorded unconditionally — one `int` write per beam
 extension, and one more load/store in the copy-on-write loop that already
@@ -954,10 +981,11 @@ off: convert it again to turn it on.
 
 `prompt` is the text OpenAI's API describes: spellings, names and style to
 carry into the transcript. It is encoded as `" " + prompt.strip()`, cut to its
-last `max_target_positions // 2 - 1` tokens (223) and placed ahead of the SOT
-sequence behind `<|startofprev|>`, which is what OpenAI's `DecodingTask` and
-HF's `get_prompt_ids` build. A prompt that spells a control token
-(`<|notimestamps|>`) is refused, as both of those refuse it.
+last `max_target_positions // 2 - 1` tokens (223; fewer when `max_new_tokens` is
+lowered) and placed ahead of the SOT sequence behind `<|startofprev|>`, which is
+what OpenAI's `DecodingTask` and HF's `get_prompt_ids` build. A prompt that
+spells a control token (`<|notimestamps|>`) is refused, as both of those refuse
+it.
 
 Three things follow from a prompt having a length of its own:
 
@@ -993,8 +1021,9 @@ to give an option that was accepted and silently ignored.
 `decode/detokenize.py::Detokenizer` is a thin adapter over the
 [tokenizer axis](tokenizers.md). It also exposes `detokenize_incremental(new_ids,
 state)` for the append-only families: `symbol_table` renders piece-locally, and
-`huggingface` uses an anchored window (byte-BPE fragments cannot be decoded
-alone), so a partial no longer re-decodes its whole prefix.
+`huggingface`, `whisper` and `sentencepiece` use an anchored window (byte-BPE
+fragments cannot be decoded alone), so a partial does not re-decode its whole
+prefix.
 
 ## Adding a family
 
@@ -1002,8 +1031,11 @@ alone), so a partial no longer re-decodes its whole prefix.
    [models.md](models.md#autoregressive-decoder-contracts).
 2. Declare the required model surface in `oasr/models/interfaces.py::CAPABILITIES`.
 3. `@register_decode_strategy("foo")` on a `DecodeStrategy`. Frame-synchronous:
-   implement `decode_offline`. Label-synchronous AR: set `incremental = True` and
-   implement `begin_offline` / `advance` / `has_pending`.
+   implement `decode_offline`, `decode_streaming_batch`, `decode_streaming_chunk`
+   and `finalize`; an offline-only family raises from the last three.
+   Label-synchronous AR: subclass `IncrementalArStrategy`, which has
+   `incremental = True` and `begin_offline` / `advance` / `has_pending`, and
+   implement `_prefill` and `_is_eos`.
 4. Declare the family's knobs in an options dataclass and point `options_cls` at
    it.
 

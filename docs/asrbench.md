@@ -76,14 +76,14 @@ and loaded only by the feature that uses it:
 
 | Package | Required for |
 |---|---|
-| `scipy` (or `torchaudio`) | Resampling audio that is not at the profile's sample rate |
+| `scipy` (`pip install -e ".[audio]"`), or a `torchaudio` that loads against torch 2.12 (PyPI's does not) | Resampling audio that is not at the profile's sample rate |
 | `httpx`, `websockets` (`pip install -e ".[serving]"`) | `oasr_server` and `openai_http` backends |
 | `grpcio`, `grpcio-tools` | `oasr_server -o transport=grpc` |
 | `psutil` | CPU and memory monitoring |
 | `nvidia-ml-py` | GPU monitoring and GPU inventory |
 | `pyarrow` | Earnings-21 preparation |
 | `matplotlib` | `report --plots` |
-| `transformers` | `transformers` backend |
+| `transformers` | `transformers` backend; `validate` with the `english` (default) or `basic` normaliser |
 
 A missing optional dependency disables only the feature that needs it, with a
 message naming the package; missing monitoring probes leave their metrics
@@ -112,7 +112,7 @@ absent rather than zero.
 | `profiles [NAME]` | List built-in profiles, or print one resolved with any overrides applied |
 | `backends [-v]` | List backends, their availability and (`-v`) their options |
 | `run --profile P --backend B` | Execute a profile and write a run directory; exit 1 if any point failed |
-| `runs` | List stored runs, newest first |
+| `runs` | List stored runs, newest first (the last 20; `-n 0` for all) |
 | `validate --backend B` | Measure WER and empty-transcript rate on a labelled subset (untimed) |
 | `compare BASE CAND` | Regression check between two runs or validation reports |
 | `report RUN [RUN ...]` | Render Markdown and CSV (and optionally charts) from stored runs |
@@ -131,9 +131,11 @@ results root, a run id as printed by `runs`, or a baseline name.
 | `ASRBENCH_RESULTS_DIR` | Runs, validation reports and baselines (also `run --out`) | `$XDG_DATA_HOME/oasr/asrbench/results`, i.e. `~/.local/share/oasr/asrbench/results` |
 | `CKPT_DIR` | Default checkpoint for `oasr_engine` and `oasr_server` | — |
 | `WHISPER_CKPT` | Default model for the `transformers` backend | — |
-| `LJSPEECH_DIR`, `AUDIO_DIR`, `WAV_DIR` | Discovery of a local LJSpeech copy; audio root for relative manifest paths | — |
+| `LJSPEECH_DIR`, `AUDIO_DIR`, `WAV_DIR` | Discovery of a local LJSpeech copy; the last two are also the audio root for relative manifest paths | — |
 | `HF_ENDPOINT`, `HF_TOKEN` | Hugging Face mirror and token for Earnings-21 | public endpoint |
 | `OASR_RS_BIN` | `oasr-server` executable | `oasr-server` on `PATH` |
+| `OPENAI_API_KEY` | Bearer token `oasr_server` and `openai_http` send over HTTP and WebSocket, unless `-o api_key=` gives one or `-o api_key_env=` names another variable | — |
+| `OASR_GIT_COMMIT` | Commit to record when the suite runs outside a git checkout | — |
 
 Sizing never comes from the environment. See
 [Configuration source](#configuration-source).
@@ -165,10 +167,12 @@ diversity.
   non-commercial) and is a long-form track of the Open ASR Leaderboard. It is
   fetched per shard, so a few hours of real long-form audio cost 238 MB rather
   than 4.4 GB.
-- **Derived long-form** recordings concatenate consecutive utterances of one
-  chapter up to a target length, never cropping mid-utterance, so the
-  transcript stays exact and no download is needed. Use Earnings-21 when the
-  recording itself must be natural (pauses, speaker turns, crosstalk).
+- **Derived long-form** recordings concatenate consecutive utterances from the
+  start of a chapter until they reach a target length, never cropping
+  mid-utterance, so the transcript stays exact and no download is needed. A
+  chapter that is too short continues into the next one
+  (`-o cross_group=false` forbids it). Use Earnings-21 when the recording
+  itself must be natural (pauses, speaker turns, crosstalk).
 - **Not selected:** Common Voice (downloads require an account), GigaSpeech and
   SPGISpeech (gated or non-commercial), AMI (multi-channel meeting audio with
   heavier preparation and no workload shape the selected sets lack), FLEURS
@@ -189,8 +193,10 @@ Downloads are an explicit opt-in. Without `--download`, an absent corpus
 fails with acquisition instructions and nothing is fetched. Downloads go
 through `.part` files with checksum verification and mirror fallback, and
 archives are extracted with path-traversal and link checks. `prepare --verify`
-re-reads every file's header duration. Every prepared dataset records a
-manifest hash, so an edited manifest is detected.
+re-reads every file's header duration. Every prepared dataset records the hash of
+its index (`manifest.jsonl`), which `prepare` checks after writing it. A run does
+not check it again, so an index edited by hand goes unnoticed: change the source
+and prepare the dataset again.
 
 ### Using your own data
 
@@ -201,12 +207,13 @@ manifest in the repository's format, one object per line:
 {"id": "utt_0001", "audio": "utt_0001.wav", "text": "reference transcript"}
 ```
 
-Nothing is copied. Durations are read from the audio headers, so no
+No audio is copied. Durations are read from the audio headers, so no
 `duration` key is required. The manifest file's SHA-256 is recorded as the
-dataset revision: editing the manifest changes the workload identity, and
-`compare` will not match runs taken before and after the edit. The subset name
-is chosen at preparation time. It defaults to the manifest's file stem, or to
-its directory name when the file is called `manifest.jsonl`.
+dataset revision. Runs read the prepared index, so prepare the dataset again
+after editing the manifest: the changed index changes the workload identity,
+and `compare` will not match runs taken before and after the edit. The subset
+name is chosen at preparation time. It defaults to the manifest's file stem, or
+to its directory name when the file is called `manifest.jsonl`.
 
 ```bash
 python -m benchmarks.asrbench prepare manifest --subset my_set \
@@ -234,8 +241,10 @@ normaliser applies English-specific rules.
 $ASRBENCH_DATA_DIR/<name>/<subset>/
     dataset.json      card: sources, revision, checksums, licence, duration statistics,
                       manifest hash, suite version
-    manifest.jsonl    {id, audio, duration, sample_rate, text, speaker, group}
-    audio/            present only when the adapter writes audio (derived long-form, Earnings-21)
+    manifest.jsonl    {id, audio, duration, sample_rate, text, speaker, group, extra}
+    audio/            present only when the adapter writes audio (derived long-form, Earnings-21,
+                      synthetic)
+    LibriSpeech/      present only for a downloaded LibriSpeech subset: the extracted archive
 ```
 
 ### Adding a dataset
@@ -255,7 +264,7 @@ fixed-duration crop is an offset and a length.
 
 | Field | Meaning |
 |---|---|
-| `dataset` | `name/subset`. In built-in profiles, `${primary}` and `longform/${primary_slug}` expand to the profile's primary dataset. |
+| `dataset` | `name/subset`. `${primary}` expands to the profile's primary dataset, and `longform/${primary_slug}` to the long-form set derived from it. |
 | `sampling` | `stratified` (an equal share per duration bucket; a bucket's shortfall is redistributed and recorded), `random`, `first` or `all` |
 | `num_items`, `duration_range` | Item count, and the `[low, high)` duration filter in seconds (`null` for no upper bound) |
 | `buckets` | Duration buckets. Default: `very_short` < 2 s, `short` 2–5 s, `typical` 5–15 s, `medium` 15–30 s, `long` 30–120 s, `longform` ≥ 120 s. The 30 s boundary is Whisper's input window. |
@@ -269,16 +278,21 @@ fixed-duration crop is an offset and a length.
 `random.Random(f"{seed}:{purpose}")`. CPython seeds string inputs through
 SHA-512, so selection is independent of `PYTHONHASHSEED`.
 
-**Identity.** The workload id is a hash of *what* was selected (the dataset
-manifest hash plus each item's id, offset and duration, in order), not of where
-the files are stored. Two machines with the same data therefore produce the
-same id, and `compare` only matches results whose workload ids are equal.
+**Identity.** The workload id is a hash of *what* was selected: the dataset's
+manifest hash plus each item's id, offset and duration, in order. `compare` only
+matches results whose workload ids are equal. The manifest hash covers each
+item's audio path as the index stores it. The path is relative where the audio
+is kept inside the prepared dataset (`synthetic`, `longform`, `earnings21`, a
+downloaded LibriSpeech subset), so two machines with the same data get the same
+id. It is absolute where the audio is indexed in place (`manifest`, `ljspeech`,
+LibriSpeech with `--source-dir`), so they get the same id only if the audio has
+the same path on both.
 
 ## Profiles
 
 | Profile | Purpose | Datasets required |
 |---|---|---|
-| `smoke` | Verifies that every benchmark kind works against a real backend at toy sizes. Typically under a minute on one GPU, including start-up. | `librispeech/test-clean`, or any dataset via `--dataset` |
+| `smoke` | Verifies that every benchmark kind except `longform` works against a real backend at toy sizes. Typically under a minute on one GPU, including start-up. | `librispeech/test-clean`, or any dataset via `--dataset` |
 | `standard` | Regular evaluation: duration buckets, fixed-duration latency (1–30 s), batch sizes 1–32 (uniform and mixed), throughput ×3, closed-loop load at concurrency 1–64, open-loop load at 25–90 % of measured capacity, paced streaming at 160/320/640 ms chunks with 1/8/32 sessions, long-form. | `librispeech/test-clean` and `longform/librispeech-test-clean` |
 | `full` | Release evaluation: wider sweeps and more repetitions, open-loop load up to 100 % of capacity, streaming up to 128 sessions, unpaced streaming, real long-form and five-minute live sessions. | As `standard`, plus `earnings21/test` |
 | `selftest` | Continuous integration of the suite itself, on generated audio and the mock backend. | `synthetic/default` |
@@ -298,10 +312,10 @@ python -m benchmarks.asrbench run --profile my_profile.yaml --backend openai_htt
 **Overrides** apply in a fixed order:
 
 1. `--dataset` replaces the primary dataset.
-2. Sweep flags: `--batch-sizes`, `--concurrency`, `--rates` (switches `load`
+2. Workload flags: `--num-items`, `--duration-range`, `--seed`.
+3. Sweep flags: `--batch-sizes`, `--concurrency`, `--rates` (switches `load`
    to open loop), `--chunk-ms`, `--sessions`, `--repetitions`, `--warmup`,
    `--timeout-s`.
-3. Workload flags: `--num-items`, `--duration-range`, `--seed`.
 4. Generic assignments: `--set section.field=value`, where the section is
    `defaults`, `workloads.<name>` or a benchmark name.
 5. Selection: `--only` and `--skip`, by benchmark name or kind.
@@ -330,7 +344,7 @@ window.
 |---|---|---|---|
 | `cold_start` | The first request after initialisation, then the same request warm. Runs first in its service-mode group and warns if anything ran before it. | — | `init_s`, `first_request_ms`, `warm_request_ms` |
 | `single` | One request in flight at a time; `repetitions` passes over the items | Sum of service times | Latency distribution, per-bucket latency, per-request `rtf` |
-| `batch` | One native batch call of exactly *B* inputs per batch. Composition is `uniform` (similar lengths) or `mixed` (seeded); the workload is cycled to fill whole batches. | Sum of batch spans | `batch_latency_ms`, per-row completion, `padding_ratio`, allocator peak |
+| `batch` | One native batch call of exactly *B* inputs per batch. Composition is `uniform` (similar lengths), `mixed` (seeded) or `as_is` (workload order); the workload is cycled to fill whole batches. | Sum of batch spans | `batch_latency_ms`, per-row completion, `padding_ratio`, allocator peak |
 | `throughput` | All items submitted at once; the backend schedules them | First submission to last completion | `rtfx`, `throughput.req_per_s`, dispersion across repetitions |
 | `load` (closed) | *N* clients, each sending its next request when the previous completes (optional think time) | Span | Throughput at concurrency *N*; latency is service time under load |
 | `load` (open) | Requests released on a seeded Poisson or constant schedule. Rates are absolute (`rates`) or fractions of the throughput measured earlier in the same run (`rate_fractions`, `capacity_from`). | Span | Latency from the **scheduled** time, `send_lag_ms`, `achieved_ratio`, queue wait |
@@ -354,7 +368,7 @@ relabelled as a batch. A batch width the backend cannot serve is reported
 
 Backend options are passed as `-o key=value` and parsed as YAML, for example
 `-o dtype=float16`, `-o "engine={max_wait_time: 0.05}"` or
-`-o "server_args=[--vad-mode, segment]"`.
+`-o "server_args=[--vad-mode, segment, --vad-backend, energy]"`.
 `python -m benchmarks.asrbench backends -v` lists every option.
 
 ### Benchmarking `oasr-server`
@@ -383,11 +397,15 @@ from the mode the profile requested. Against an offline-mode server, streaming
 results are labelled `buffered`; against a streaming-mode server, offline
 kinds are reported `unsupported`. The served model and dtype are recorded from
 `/v1/models`. Pass `-o server_pid=` so that the resource monitor samples the
-server process; otherwise only the client is sampled.
+server process and the GPUs; without it the monitor does not run, and only the
+client's own load is recorded ([Client capacity](#client-capacity)). The suite
+does not wait for an attached server to load, so start the run once `/readyz`
+answers 200.
 
 ```bash
 oasr-server --ckpt-dir "$CKPT_DIR" --service-mode offline --dtype float16 \
     --http-bind 127.0.0.1:8080 --grpc-bind 127.0.0.1:50051 &
+until curl -sf http://127.0.0.1:8080/readyz > /dev/null; do sleep 1; done
 python -m benchmarks.asrbench run --profile smoke --backend oasr_server \
     -o base_url=http://127.0.0.1:8080 -o server_pid=$!
 ```
@@ -593,14 +611,16 @@ threshold by the observed dispersion.
 
 All sizing comes from the profile, and the resolved profile is stored in
 `run.json`, so a run can be reproduced from its own record. The environment
-supplies only paths (checkpoints and data directories). The repository's older
-harnesses take sizing defaults from `.env`, where an unset variable silently
-changes the working point; this suite deliberately does not.
+supplies paths, endpoints and credentials
+([Environment variables](#environment-variables)), never sizing. The
+repository's older harnesses take sizing defaults from `.env`, where an unset
+variable silently changes the working point; this suite deliberately does not.
 
 ## Streaming methodology
 
-Chunk *k* covers audio `[k·c, (k+1)·c)` and is due at `t_audio0 + (k+1)·c`,
-the moment a live microphone would have produced it. Due times are absolute,
+Chunk *k* covers audio `[k·c, (k+1)·c)` and is due at `t_audio0 + (k+1)·c`
+(the last chunk at the end of the audio), the moment a live microphone would
+have produced it. Due times are absolute,
 so pacing does not drift as it would with a fixed sleep after each send. A
 chunk sent late is recorded as late (`chunk_lag_ms`, `late_chunk_pct`, with a
 default tolerance of `max(10 ms, 10 % of c)`) rather than shifting every later
@@ -632,28 +652,35 @@ where `.n` is the sample count.
 | Family | Unit | Preferred direction |
 |---|---|---|
 | `latency_ms.*`, `service_ms.*`, `batch_latency_ms.*`, `bucket.<name>.latency_ms.*` | ms | Lower |
-| `rtfx` (aggregate audio ÷ wall time), `throughput.req_per_s`, `throughput.audio_s_per_s` | ×, req/s | Higher |
-| `rtf.*` (per-request latency ÷ audio duration) | s/s | Lower |
+| `rtfx` (aggregate audio ÷ wall time), `throughput.req_per_s`, `throughput.audio_s_per_s` | ×, req/s, s/s | Higher |
+| `rtf.*` (per-request latency ÷ audio duration), `bucket.<name>.rtf.mean` | s/s | Lower |
+| `audio_s`, `wall_s` (of the measured phase) | s | Informational |
 | `init_s`, `first_request_ms`, `warm_request_ms` | s, ms | Lower |
 | `error_rate`, `timeout_rate`, `empty_rate` | ratio | Lower |
-| `requests.*`, `sessions.*` | count | Informational |
+| `requests.*`, `sessions.*`, `partials_per_session.*`, `server_samples_dropped` | count | Informational |
+| `concurrency`, `concurrent_sessions` | requests, sessions | Informational |
 | `send_lag_ms.*`, `offered_rate` | ms, req/s | Informational |
 | `client_cpu_pct.max`, `client_loop_lag_ms.*` (network backends) | %, ms | Informational |
 | `achieved_ratio` | ratio | Higher |
-| `queue_wait_ms.*`, `batch_size_observed.*` | ms, count | Lower / informational |
+| `queue_wait_ms.*`, `batch_size_observed.*` | ms, rows | Lower / informational |
+| `padding_ratio` (`batch`), `engine_pad_fraction.*` (`oasr_engine`) | ratio | Informational |
 | `offline_pad.{length_mix,bucket,total}`, `offline_graph.*` (OASR backends, offline) | ratio, count, MiB | Informational |
-| `first_partial_ms.*`, `final_latency_ms.*`, `emission_delay_ms.*`, `late_chunk_pct` | ms, % | Lower |
-| `cpu_pct.*`, `gpu_util_pct.*`, `gpu_power_w.*` | %, W | Informational |
-| `rss_mb.*`, `gpu_mem_mb.*`, `gpu_alloc_mb.max`, `energy_j`, `energy_j_per_audio_h` | MiB, J | Lower |
+| `first_partial_ms.*`, `final_latency_ms.*`, `final_after_last_chunk_ms.*`, `emission_delay_ms.*`, `late_chunk_pct` | ms, % | Lower |
+| `partial_interval_ms.*`, `chunk_lag_ms.*` | ms | Informational |
+| `cpu_pct.*`, `gpu_util_pct.*`, `gpu_power_w.*`, `sys_mem_mb.*` | %, W, MiB | Informational |
+| `rss_mb.*`, `gpu_mem_mb.*`, `gpu_alloc_mb.max`, `gpu_reserved_mb.max`, `energy_j`, `energy_j_per_audio_h` | MiB, J, J/h | Lower |
+| `wer_pct`, `changed_pct`, `drift_wer_pct` (`validate`) | % | Lower |
 
 ## Resource monitoring
 
 A separate process (`python -m benchmarks.asrbench.monitor`) samples the
 target process through `psutil` (CPU, where 100 % is one core, and resident
-memory including child processes) and the GPU through NVML (utilisation,
-memory, power and the driver's cumulative energy counter). It runs out of
-process because a sampling thread would contend for the GIL inside an
-interpreter-bound engine loop and perturb the measurement. Samples carry
+memory including child processes) and the GPUs through NVML (utilisation,
+memory, power and the driver's cumulative energy counter). It samples the GPUs
+the suite's `CUDA_VISIBLE_DEVICES` lists by index, otherwise every NVML-visible
+one; over several, utilisation is the mean and the other figures are sums. It
+runs out of process because a sampling thread would contend for the GIL inside
+an interpreter-bound engine loop and perturb the measurement. Samples carry
 `time.monotonic()` timestamps and are attributed to measurement windows
 afterwards.
 
@@ -707,7 +734,8 @@ Any configured check that fails produces exit code 1. A fixed manifest in the
 CI accuracy gate's format is also accepted (`--manifest
 benchmarks/manifests/ljspeech_200.jsonl --audio-root "$WAV_DIR"`). `compare`
 accepts two validation reports and checks `wer_pct` (default limit +0.3
-points).
+points), `empty_rate` (+0.01) and, when both were made with `--reference`,
+`changed_pct` (+1 point).
 
 ## Results
 
@@ -743,18 +771,21 @@ profiles, backends, tags and completion state.
 ### Result records
 
 Each result carries `result_id`, `benchmark`, `kind`, `mode`, `point` (its
-sweep coordinates), `workload_id`, `params`, `status` (`ok`, `unsupported` or
-`failed`, with a `reason`), `window`, `summary`, `server` and `warnings`.
+sweep coordinates), `workload`, `workload_id`, `params`, `status` (`ok`,
+`unsupported` or `failed`, with a `reason`), `window`, `summary`, `server` and
+`warnings`.
 `run.json` is rewritten after every point, so an interrupted run keeps its
 completed results.
 
 `run.json` carries a `schema_version`. Readers access fields by name, and a
 run written with a newer schema is refused rather than misread.
 
-`recompute RUN` re-derives every summary from the raw records with the same
-functions used during the run (`analysis.py`) and lists any disagreement. It
-is the audit path for stored numbers, and the way to compute a metric added
-after a run was taken. `save-baseline RUN --name NAME` preserves a run under
+`recompute RUN` re-derives the summary of every `ok` result from the raw records
+with the same functions used during the run (`analysis.py`) and lists any
+disagreement. Resource, allocator and server metrics do not come from the
+records and are not checked. It is the audit path for stored numbers, and the
+way to compute a metric added after a run was taken.
+`save-baseline RUN --name NAME` preserves a run under
 `<results root>/baselines/NAME`.
 
 ## Reports
@@ -780,7 +811,8 @@ carry a banner. The default output directory is `<first run>/report`.
 
 ```bash
 python -m benchmarks.asrbench compare BASELINE CANDIDATE \
-    [--thresholds thresholds.yaml] [--json summary.json] [--allow-missing] [-v]
+    [--thresholds thresholds.yaml] [--json summary.json] [--allow-missing] \
+    [--allow-hardware-change] [--allow-config-change] [-v]
 ```
 
 | Exit code | Meaning |

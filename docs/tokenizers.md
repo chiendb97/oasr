@@ -2,7 +2,7 @@
 
 Text production (and, for AR families, prompt **encoding**) is a pluggable
 axis: a `Tokenizer` implementation is selected by the checkpoint converter's
-`TokenizerSpec`, never by engine-side path sniffing.
+`TokenizerSpec`, not by engine-side path sniffing.
 
 ```python
 class Tokenizer(ABC):
@@ -10,7 +10,7 @@ class Tokenizer(ABC):
     special_ids: FrozenSet[int]          # stripped from decode output
 
     def decode(self, ids: Sequence[int]) -> str: ...
-    def encode(self, text: str) -> List[int]: ...   # AED prompts / LLM / hotwords
+    def encode(self, text: str) -> List[int]: ...   # AED prompts / LLM
 ```
 
 A `TokenizerSpec` is `kind` + asset `files` + `options`; `build_tokenizer(spec)`
@@ -20,17 +20,17 @@ resolves the kind through the registry (`register_tokenizer(kind, factory)`).
 
 | Kind | Assets | Used by | Behaviour |
 |---|---|---|---|
-| `symbol_table` | `units.txt` / `tokens.txt` | WeNet CTC, icefall CTC | id→piece join, `▁` = word boundary; default `special_ids={0,1,2}` — **bit-compatible** with the legacy `Detokenizer` |
-| `sentencepiece` | `bpe.model` | icefall BPE | ids == SentencePiece piece ids |
-| `huggingface` | `tokenizer.json` (+ `tokenizer_config.json`) | Qwen2-Audio (speech-LLM) | wraps the `tokenizers` fast runtime; see the added-token merge below |
-| `whisper` | `tokenizer.json` | HF Whisper | HF fast tokenizer + control-token stripping above `eot_id` |
+| `symbol_table` | `units.txt` (else `words.txt`) / `tokens.txt` | WeNet; icefall (CTC and transducer) without a `bpe.model` | id→piece join, `▁` = word boundary; default `special_ids={0,1,2}` — **bit-compatible** with the legacy `Detokenizer` |
+| `sentencepiece` | `bpe.model` | icefall BPE (CTC and transducer) | ids == SentencePiece piece ids |
+| `huggingface` | `tokenizer.json` (+ `tokenizer_config.json`) | Qwen2-Audio (speech-LLM), Nemotron | wraps the `tokenizers` fast runtime; see the added-token merge below |
+| `whisper` | `tokenizer.json` | HF Whisper | HF fast tokenizer + control-token stripping from `eot_id` up |
 | `funasr_char` | `tokens.json` | Paraformer | ports FunASR's `sentence_postprocess` (CJK join, `@@` subword merge, abbreviation join) |
 
 ## The `tokenizer_config.json` added-token merge (Qwen2-Audio trap)
 
 Some HF checkpoints declare added special tokens **only** in
 `tokenizer_config.json: added_tokens_decoder` — Qwen2-Audio's audio and
-timestamp specials (3288 entries, ids 151643+) are absent from
+timestamp specials (3285 entries, ids 151646+) are absent from
 `tokenizer.json`.  `transformers` merges them at load; the raw `tokenizers`
 runtime does not, and prompt encoding silently breaks (`<|audio_bos|>`
 BPE-splits into plain text).  When the spec carries a `tokenizer_config`
@@ -42,10 +42,12 @@ with a loud warning if any id lands elsewhere.
 
 `oasr/engine/decode/detokenize.py::Detokenizer` is a thin adapter over this
 axis kept for backward compatibility: the engine injects the spec-built
-tokenizer when the checkpoint provides one; the legacy sniffed
-`unit_table` / `sentencepiece_model` paths build the same `symbol_table`
-tokenizer and remain decode-for-decode identical to the historical
-behaviour.  Decode strategies reach the tokenizer via `detok.tokenizer`
+tokenizer when the checkpoint provides one; an explicit
+`EngineConfig.unit_table`, or the `units.txt` / `words.txt` sniffed for a
+checkpoint without a spec, builds the same `symbol_table` tokenizer and remains
+decode-for-decode identical to the historical behaviour.  No tokenizer is built
+from `EngineConfig.sentencepiece_model`, and setting it still turns the spec's
+off: leave it unset.  Decode strategies reach the tokenizer via `detok.tokenizer`
 (the `llm` strategy requires `encode` for its chat template).
 
 Per-request n-best transcripts (`DecodingOptions.n_best` /
@@ -64,14 +66,16 @@ always present even on the kinds that raise from it.
 |---|---|---|
 | `symbol_table` | ✗ (decode-only) | `{0, 1, 2}` |
 | `sentencepiece` | ✓ | `{0, 1, 2}` |
-| `huggingface` | ✓ | spec-provided (stripping delegates to `skip_special_tokens`) |
+| `huggingface` | ✓ | spec-provided only; `decode` also strips the tokenizer's own special tokens (`skip_special_tokens`) |
 | `whisper` | ✓ | the whole control block, `eot_id … vocab_size` |
 | `funasr_char` | ✓ | spec-provided |
 
-`special_ids` means exactly *what `decode` strips*, so filtering a hypothesis by it
-yields the tokens `decode` would keep.  Whisper's `decode` drops every id at or
-above `eot_id` (language / task / timestamp markers), so it reports that whole
-range — reporting only `{eot_id}` would let a caller leak control markup.
+`special_ids` means *what `decode` strips*, so filtering a hypothesis by it yields
+the tokens `decode` would keep.  `huggingface` is the exception: a Qwen2-Audio
+checkpoint's spec names no ids, so its set is empty although `decode` drops the
+chat markers.  Whisper's `decode` drops every id at or above `eot_id` (language /
+task / timestamp markers), so it reports that whole range — reporting only
+`{eot_id}` would let a caller leak control markup.
 
 ## Two decode variants, one contract
 
@@ -83,16 +87,20 @@ and both are contractually required to concatenate back to it:
 | `decode_incremental(new_ids, state)` | streaming and AR partials, one chunk at a time | `state["text"]` equals `decode(all_ids)`, and so does concatenating every delta, except for a trailing incomplete character (below) |
 | `token_pieces(ids)` | word timings, once per finished hypothesis | `"".join(token_pieces(ids)) == decode(ids)` |
 
-Both have a **correct default on the ABC** and exist to be overridden for speed,
-not for behaviour.  The defaults re-render the accumulated prefix, so they are
+Both have a **default on the ABC**, correct for any kind where a longer prefix's
+rendering extends the shorter one's; those kinds override it for speed, not for
+behaviour.  The defaults re-render the accumulated prefix, so they are
 Θ(n²) in tokens.  `symbol_table` overrides both: its rendering is piece-local,
 and `token_pieces` is C++ (`csrc/tokenizers/symbol_table.cc`) — with no Python
 twin, rather than rendering the same table a second way on the request path.
-Its only caller is the word grouping, which is C++ too, and both ship in every
-successful build.  `huggingface` and `sentencepiece` share
+Its caller on the decode path is the word grouping, which is C++ too, and both
+ship in every successful build.  `huggingface` and `sentencepiece` share
 `WindowedIncrementalTokenizer`, which re-renders a bounded window of recent ids
 instead of the prefix, so a partial costs the same at any transcript length.
-`funasr_char` (`@@` merges) is correct on the default and simply pays for it.
+`funasr_char` is the kind that needs an override for behaviour: an abbreviation
+merge (`b b c` → `BBC`) rewrites text already rendered, so it has a one-pass
+`token_pieces` that gives each letter to its own token.  Its `decode_incremental`
+stays on the default, which returns the whole text when a merge rewrites it.
 
 The window has one thing to get right for SentencePiece that it does not for
 byte-level BPE: SentencePiece drops the `▁` of the first visible piece of

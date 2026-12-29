@@ -70,18 +70,20 @@ where the wheel was installed from the file with its dependencies from PyPI:
 `import oasr` reads the bundled sources, `_C` and `_core` load against the
 installed torch (2.12, CUDA 13), and the console scripts run.
 
-The `audit` job gates every publish step on the supply chain:
-`cargo deny check advisories bans sources` (RustSec advisories against `rust/Cargo.lock`;
-the reviewed exceptions, each with its reason, are in `rust/deny.toml`) and `gitleaks`
-over the whole history (reviewed false positives in `.gitleaksignore`). `pip-audit` runs
-on each clean install too, but only reports: what it finds comes from torch's own pins,
-which a release on one torch minor cannot move.
+The `audit` job gates every publish step on the supply chain, all but the push of the
+image under its commit's tag: `cargo deny check advisories bans sources` (RustSec
+advisories against `rust/Cargo.lock`; the reviewed exceptions, each with its reason, are
+in `rust/deny.toml`) and `gitleaks` over the whole history (reviewed false positives in
+`.gitleaksignore`). `pip-audit` runs on each clean install too, but only reports: what it
+finds comes from torch's own pins, which a release on one torch minor cannot move.
 
 The workflow has no GPU. On a GPU host, the same script compiles two kernels from
 an empty JIT cache and runs an in-process transcription:
 
 ```bash
-python -m venv /tmp/oasr-venv && /tmp/oasr-venv/bin/pip install dist/oasr_server-*-cp312-*.whl
+python -m venv /tmp/oasr-venv
+# [audio]: --transcribe decodes the file in this process
+/tmp/oasr-venv/bin/pip install "$(ls dist/oasr_server-*-cp312-*.whl)[audio]"
 cd /tmp && /tmp/oasr-venv/bin/python /path/to/oasr/ci/wheels/check_wheel.py --installed --gpu \
   --transcribe openai/whisper-tiny /path/to/audio.wav
 ```
@@ -106,9 +108,10 @@ the way Kubernetes' `runAsUser` does), ports 8080 and 50051, and a health check 
 
 The image is built **once**. The `image` job builds it from the cp312 wheel that the
 PyPI jobs check (`--build-context wheels=dist/`; without that context the Dockerfile
-installs from PyPI instead), tests it without a GPU (the installed checks of
-`check_wheel.py`, the notices, the user), and pushes it as `sha-<commit>` with an SBOM
-and a provenance attestation. Publishing, after the `pypi` approval, only adds the
+installs from PyPI instead), pushes it as `sha-<commit>` with an SBOM and a provenance
+attestation, and tests what it pushed without a GPU (the installed checks of
+`check_wheel.py`, the notices, the user). A dry run without `image` ticked builds and
+tests it, and pushes nothing. Publishing, after the `pypi` approval, only adds the
 version tags to that digest, so what was tested is what is published.
 
 A GPU host checks the pushed image end to end:
@@ -136,7 +139,7 @@ which run of `release.yml` produced it, signed with that run's identity.
 A checksum says a download is intact; the attestation says where it was built.
 
 GitHub adds its own *Source code* archives to every release. They leave out the CUTLASS
-submodule, and nothing compiles without it, hence the separate tarball.
+submodule, and no wheel builds without it, hence the separate tarball.
 `ci/release/source_tarball.sh` builds it — `git archive` of the commit, plus the
 CUTLASS part from the submodule, which must be at the commit the repository pins — and
 it is reproducible: the same commit gives the same bytes. The `source` job attaches it
@@ -181,18 +184,21 @@ PyPI with a short-lived OIDC token, and no API token is stored anywhere.
    installs it back, and pushes the image as `sha-<commit>`. Run it whenever the
    build changes; each run uploads a new dev version.
 2. **Validate on GPUs.** The GPU suites and the accuracy gate on the release
-   commit (`test-gpu-modal.yml`, or `modal run ci/modal_app.py::main --gpus all`),
+   commit (`test-gpu-modal.yml` with `gpus=all` and `max_usd=100`, or
+   `modal run ci/modal_app.py::main --gpus all --max-usd 100`),
    `check_wheel.py --installed --gpu` on a wheel from the dry run, and
    `ci/docker/smoke_test.sh` on its image.
 3. **Date it.** In one PR: the `CHANGELOG.md` heading becomes
    `## [X.Y.Z] - YYYY-MM-DD`, and `CITATION.cff` gets the same
-   `date-released`. `python scripts/check_release_metadata.py --release vX.Y.Z`
-   must pass.
+   `date-released`. If the tree is not at X.Y.Z yet, the version moves with them:
+   `__version__` in `oasr/__init__.py`, and its copies in `rust/Cargo.toml`,
+   `CITATION.cff` and `charts/oasr/Chart.yaml` (`version` and `appVersion`).
+   `python scripts/check_release_metadata.py --release vX.Y.Z` must pass.
 4. **Tag** the merged commit and push the tag:
    `git tag -a vX.Y.Z -m "OASR X.Y.Z" && git push origin vX.Y.Z`.
 5. **Review and approve.** The run drafts the GitHub Release with every file
-   and the notes; read it. It publishes to TestPyPI, installs the release back
-   from it and checks that TestPyPI serves byte-identical files, then waits on
+   and the notes; read it. It publishes to TestPyPI, checks that the cp312 wheel
+   TestPyPI serves is byte for byte the one it built, installs it, then waits on
    the `pypi` environment. Approve it to publish to PyPI; the image's `X.Y.Z`,
    `X.Y` and `latest` tags follow, and the GitHub Release is published last.
    A pre-release version (`X.Y.ZaN`, `bN`, `rcN`, `.devN`) gets its own image

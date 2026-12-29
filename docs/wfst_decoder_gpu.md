@@ -4,24 +4,25 @@ The WFST decoder (`include/oasr/wfst/*.cuh` + `csrc/decoder/wfst/`) is OASR's
 GPU-resident WFST beam-search decoder for CTC ASR: it takes per-frame
 log-posteriors `log_prob[B, T, V]` and a k2-style decoding graph (epsilon-free
 HLG, or TLG with epsilon arcs) and produces the best word sequence per
-utterance — optionally a pruned lattice — entirely on the device. The full
-per-utterance decode (hundreds of frames × 5 kernels) replays as **one CUDA
-graph launch** with **zero host synchronisation inside the decode loop**; the
-only D2H transfer is the batch-end result readback.
+utterance — optionally a pruned lattice. The search and its backtrack run
+entirely on the device; the host only maps the best path's arc ids to words.
+The full per-utterance decode (hundreds of frames × 5 kernels) replays as
+**one CUDA graph launch** with **zero host synchronisation inside the decode
+loop**; the only D2H transfer is the batch-end result readback.
 
 Its semantics contract is **k2 `intersect_dense_pruned`, exactly**: the
 dynamic-beam update, final-frame rules, `allow_partial` handling and
 `output_beam` backward pruning are implemented verbatim, so word/score output
-is interchangeable with the k2 CPU path at identical settings (this is tested,
-see §13). Measured against k2 itself on the primary HLG the decoder is 6–10×
-faster at equal WER; the standalone project's `docs/{RESEARCH,DESIGN,REPORT}.md`
-hold that original analysis.
+is interchangeable with k2's at identical settings (the word ids are tested
+against k2 itself, see §13). Measured against k2 itself on the primary HLG the
+decoder is 6–10× faster at equal WER; the standalone project's
+`docs/{RESEARCH,DESIGN,REPORT}.md` hold that original analysis.
 
 The decoder is a stateful C++ object (`GpuDecoder`: persistent workspace +
-uploaded graph + CUDA-graph caches + streaming channels) compiled on first use
+uploaded graph + CUDA-graph caches + streaming channels), compiled on first use
 via TVM-FFI JIT (`oasr/jit/wfst_decoder.py`, cached in `~/.cache/oasr/jit/`)
-and driven from Python through opaque `int64` handles — the same packaging as
-the GPU CTC decoder. There is no build flag; `pip install` never compiles it.
+like the GPU CTC decoder, and driven from Python through opaque `int64`
+handles. There is no build flag; `pip install` never compiles it.
 
 ## 1. Purpose and Responsibilities
 
@@ -32,7 +33,7 @@ the GPU CTC decoder. There is no build flag; `pip install` never compiles it.
 3. **Exact pruning**: k2's dynamic beam against the exact per-step maximum
    (never a stale or sampled cutoff), soft `max_active` via beam decay.
 4. **Recombination**: dedupe candidates by destination state, keeping the
-   best incoming arc (open-addressing hash, one u64 `atomicMin`-style resolve).
+   best incoming arc (open-addressing hash, one u64 `atomicMax` resolve).
 5. **Backtrack**: winners-log chains → graph arc ids → words via the aux CSR.
 6. **Lattice mode**: persist all in-beam candidates per frame; GPU backward
    `output_beam` prune; export flat records that
@@ -63,11 +64,11 @@ the GPU CTC decoder. There is no build flag; `pip install` never compiles it.
    │ K3  FinalizeKernel  CTA/lane: exact post-filter, winner resolve,   │
    │                     next-frontier build, targeted hash clear       │
    │     (swap frontier buffers; TLG: eps-closure passes; lattice:      │
-   │      LatPersistKernel + ClearClaimsKernel)                         │
+   │      LatPersistKernel; either one: ClearClaimsKernel)              │
    └────────────────────────────┬────────────────────────────────────--┘
                                 ▼
       BacktrackKernel (1 thread/lane walks the winners chain)
-      HashSanitizeKernel (wipes lanes whose claim lists overflowed)
+      HashSanitizeKernel (wipes lanes whose claims or probes overflowed)
       [lattice: backward output-beam prune + LatEmitKernel]
                                 │  one async D2H: lane counters, arc
                                 ▼  paths, cursors
@@ -88,7 +89,7 @@ Per step, per lane (see `cpu_reference.cc` for the executable spec):
 - **Dynamic beam** (K1, verbatim k2): within `[min_active, max_active]` (or
   empty) relax `b ← 0.8·b + 0.2·search_beam`; under `min_active` widen
   `b ← max(b, search_beam)·1.25`; over `max_active` tighten
-  `b ← min(b, search_beam)·0.8`; in the last ~5 frames
+  `b ← min(b, search_beam)·0.8`; in the last ~5 frames nothing tightens and
   `min_active ← max(min_active, max_active/2)`; on the final step `b = 1e10`.
   `max_active` is **soft** — enforced only through next-step decay, never a
   hard top-k, so transient frontiers can far exceed it (measured worst on the
@@ -105,9 +106,9 @@ Per step, per lane (see `cpu_reference.cc` for the executable spec):
   lattice backward prune only (`forward[src] + arc + backward[dst] ≥ best −
   output_beam`), matching k2.
 - **Blank-skip stays outside the decoder** (WeNet-style frame pre-slicing in
-  `WfstDecoderSearch._prepare`, threshold 0.98 by default). In-kernel skipping
-  would be wrong on this graph class: blank self-loops cover only ~50% of the
-  primary HLG's states.
+  `WfstDecoderSearch._prepare` and its batched form `_prepare_group`, threshold
+  0.98 by default). In-kernel skipping would be wrong on this graph class:
+  blank self-loops cover only ~50% of the primary HLG's states.
 - **Determinism**: scores are deterministic (max/min are order-independent).
   Exact-score ties break by candidate-append order, which depends on atomic
   scheduling — the same property k2 has via its insert races. Ties can
@@ -156,7 +157,7 @@ Graphs load from a binary `hlg.img` (mmap-friendly, versioned):
 | `arc_dest_ilabel[2A]` | i32 interleaved | `{dest, ilabel}` per arc |
 | `arc_weight[A]` | f32 | |
 | `aux_row_splits[A+1]`, `aux_pool` | i32 | ragged word ids per arc (CSR) |
-| `eps_count[N]` | i32 | v2 + has-eps only (TLG) |
+| `eps_count[N]` | i32 | v2 files; read only when the has-eps flag is set (TLG) |
 
 The loader validates every index the decoder later follows without a check:
 the start state, monotonic `row_splits`, per-state final and epsilon counts,
@@ -168,7 +169,7 @@ pointer: log-probs on the decoder's device, in its dtype, packed and at least
 `vocab_size` wide; lengths inside `[0, T]`; output buffers dense, of the right
 dtype, with a row per batch row.
 
-Export once, offline (k2 is imported *only* here):
+Export once, offline (k2 is imported only here and by the lattice assembler, §7):
 
 ```bash
 python -m oasr.decoder.wfst.graph_export --hlg HLG.pt --out hlg.img
@@ -181,16 +182,16 @@ indexing — zero translation, exact parity. Never reorder arcs.
 
 On upload (`GpuDecoder` ctor) the interleaved arc column is **split SoA**:
 
-- `arc_ilabel` as **u16** (`0xFFFF` encodes ilabel −1) — requires
-  `vocab_size < 65535`, checked with a hard error at load;
+- `arc_ilabel` as **u16** (`0xFFFF` encodes ilabel −1) — requires every label
+  to be at most 65,534, checked with a hard error here;
 - `arc_dest` as i32 — loaded by K2b only for arcs that pass the beam test;
 - `emit_maxw[N]` (f32) — per-state max weight over its *emitting* arcs,
-  computed host-side at load; feeds the K2 upper-bound skip (§5.3).
+  computed host-side here; feeds the K2 upper-bound skip (§5.3).
 
 The split matters because the two hot kernels read different columns: the max
 pass never needs `dest`, and most expanded arcs never survive to need it in
 the expand pass either. Device graph footprint for the primary HLG
-(4.68M states / 88.2M arcs): ~938 MiB (was 1097 MiB interleaved).
+(4.68M states / 88.2M arcs): ~895 MiB (1,045 MiB with the column interleaved).
 
 ## 5. Per-Step Kernel Pipeline
 
@@ -228,8 +229,8 @@ device. Excess blocks read one int and exit.
 Each warp owns a **contiguous, 32-aligned span** of the global slot space and
 streams through it in 32-slot strips:
 
-1. Resolve the decode lane once per lane segment (5-step binary search over
-   the 33-entry `lane_arc_offsets`, L1-resident).
+1. Resolve the decode lane once per lane segment (binary search over the
+   `lanes + 1` entries of `lane_arc_offsets`, L1-resident; 5 steps at 32 lanes).
 2. Lane 0 runs **one** global binary search into the lane's `arc_offsets` at
    the segment start; from there the token cursor only moves forward.
 3. Per strip, the warp loads the next 32 token boundaries **coalesced** (one
@@ -286,7 +287,7 @@ Walks the claims list in 1024-wide rounds: reads each claimed slot's resolved
 payload, applies the exact cutoff, compacts survivors (warp-shuffle block
 scan) into the next frontier, allocates their winners-log entries (one
 `atomicAdd` block per round on the shared arena cursor — or the lane's own
-region in streaming mode), writes `{prev_global_winner, arc}` backpointers,
+region in streaming mode), writes `{prev_global, arc}` backpointers,
 and clears exactly the claimed hash slots (k2's targeted-delete trick; full
 clears would cost ~MBs of writes per step). In eps/lattice modes the claims
 stay live for the step tail and `ClearClaimsKernel` runs instead. The final
@@ -298,8 +299,9 @@ On graphs with epsilon arcs, each step appends `eps_iterations` closure passes
 (ScanKernel(eps) → LaneScan → Max → Expand → `EpsResolveKernel`): payload
 winners either improve their state's live frontier entry (fresh winners-log
 entry, so later arcs and backtracks see the updated chain) or append a new
-one. Lattice mode persists each step's full candidate set *after* the closure
-(`LatPersistKernel`, token ids canonical), tagging epsilon arcs (`kEpsArcBit`)
+one. Lattice mode persists each step's candidates *after* the closure
+(`LatPersistKernel`, token ids canonical): every emitting one, and of the
+epsilon ones only each state's winning arc. It tags epsilon arcs (`kEpsArcBit`)
 and redirect arcs (`kRedirectArcBit`).
 
 ## 6. Memory Model
@@ -313,20 +315,26 @@ main_q     = main_q_factor · max_active_states     # surviving frontier / lane
 claims_cap = 2 · main_q                            # distinct dest states / step
 cand_cap   = cand_factor · main_q                  # admitted candidates / step
 hash_cap   = next_pow2(2 · claims_cap)             # per-lane slots
-arena_cap  = min(512 Mi, max(64 Mi, 16 Mi · lanes))   # winners entries (shared)
+arena_cap  = min(lanes · (max_frames + 2) · main_q,   # winners entries (shared)
+                 min(512 Mi, max(64 Mi, 16 Mi · lanes)))
 path_cap   = (max_frames + 2) · (1 + eps_iterations)  # best-path arcs / lane;
                                                    # the factor is 1 on ε-free graphs
 seg_cap    = max_frames + 2                        # lattice segments / lane
+lat_cap    = min(128 Mi, max(32 Mi, 4 Mi · lanes)) # lattice candidates (shared);
+                                                   # with lat_prune_interval:
+                                                   # min(64 Mi, max(16 Mi, 1 Mi · lanes))
+lat_out_cap = min(32 Mi, max(8 Mi, 1 Mi · lanes))  # exported lattice records (shared)
 ```
 
-`main_q ≤ 2²⁸` and `cand_cap ≤ 2³⁰` (the per-lane tables are int32-indexed);
-construction refuses larger. Offline, `max_frames` is the *initial* frame
-capacity, not a limit: a batch whose longest row exceeds it doubles the
-capacity until it fits, reallocates what scales with it (`path_cap`,
-`seg_cap`, the GC drain, debug snapshots) and drops every captured graph.
+`max_active_states ≤ 2²³`, `main_q ≤ 2²⁸` and `cand_cap ≤ 2³⁰` (the per-lane
+tables are int32-indexed); construction refuses larger. Offline, `max_frames`
+is the *initial* frame capacity, not a limit: a batch whose longest row exceeds
+it doubles the capacity until it fits, reallocates what scales with it
+(`path_cap`, `seg_cap`, the GC drain, debug snapshots) and drops every captured
+graph.
 Whole-batch graphs stay capped at the constructed `max_frames`; a longer batch
 runs the segmented loop of §6.3 (with GC only when `gc_interval > 0`), in
-256-step segment graphs. A best path on an ε graph carries one arc per
+256-step segment graphs. A best path on an ε graph carries up to one arc per
 closure pass on top of each frame's, which is why `path_cap` scales with
 `eps_iterations`: sized by frames alone, it dropped the start of long
 transcripts on TLG graphs.
@@ -339,12 +347,13 @@ transcripts on TLG graphs.
 | Candidates `{prev, arc}` (+`cand_end` f32 in lattice) | int2 | `lanes × cand_cap` | eager |
 | Hash `key u32 + payload u64` (+`hash_pos` i32 eps/lattice) | SoA | `lanes × hash_cap` | eager |
 | **Winners log** `{prev, arc}` | int2, global cursor | `arena_cap` | **lazy (VMM)** |
-| Lattice arenas (`lat`, `lat2`, `tok_fwd`, `tok_bwd`, `lat_out`) | — | `lat_cap` / `arena_cap` | **lazy (VMM)** |
+| Best-path arcs `arc_out` (+`fin_arcs` with GC) | i32 | `lanes × path_cap` | eager |
+| Lattice arenas (`lat`, `lat2`, `tok_fwd`, `tok_bwd`, `lat_out`) | — | `lat_cap` / `arena_cap` / `lat_out_cap` | **lazy (VMM)** |
 | Log-prob staging (STREAMING only) | `[lanes, max_frames, V]` | fp32/fp16 | **lazy (VMM)**; offline decodes the caller's tensor in place via the device-resident `LpDesc` |
 
 At the offline defaults the Python wrapper uses (`main_q_factor=32`,
 `cand_factor=3`, `max_active=10000`): `main_q` 320k, `hash_cap` 2Mi slots
-(≈25 MiB/lane), ≈48 MiB of eager workspace per lane.
+(24 MiB/lane), ≈47 MiB of eager workspace per lane.
 
 ### 6.2 Lazily-committed regions (`csrc/decoder/wfst/lazy_region.h`)
 
@@ -359,7 +368,7 @@ resolves this with CUDA VMM:
 - `cuMemCreate`/`cuMemMap` physical chunks (32 MiB units; driver-granularity
   units for the staging buffer) only where the region is actually used;
 - eager `cudaMalloc` fallback when the device/driver lacks VMM support
-  (identical behaviour and footprint to the pre-paging decoder).
+  (identical behaviour, with the whole reservation allocated up front).
 
 Committed capacity is published device-side (`ws.arena_limit`,
 `ws.lat_limit`); kernels bound their appends against it and flag
@@ -402,8 +411,8 @@ decode (primary HLG, fp32, T≈250):
 
 | Config | Before (eager) | After (lazy) |
 |---|---|---|
-| bench: 32 lanes, mqf 32, max_frames 1024 | 7,260 MiB | **2,712 MiB** (fixed 2,405 + committed 280 of 4,722 reserved) |
-| production offline: 8 lanes, mqf 32 | ~2.6–3.1 GiB | **1,410 MiB** |
+| bench: 32 lanes, mqf 32, max_frames 1024 | 7,260 MiB | **2,469 MiB** (fixed 2,405 + committed 64 of 4,096 reserved) |
+| production offline: 8 lanes, mqf 32 | ~2.6–3.1 GiB | **1,337 MiB** |
 
 ### 6.3 Winners-log GC for long-form audio (`gc_interval`)
 
@@ -447,8 +456,8 @@ captured graph. Each round:
 Lattice-mode caveat: only the winners log is windowed — surviving lattice
 records reference arbitrarily old token ids, so `tok_fwd`/`tok_bwd` stay
 prefix-committed (token renumbering during interval compaction would be
-required to window them; see §14). In pure lattice mode (no interval prune)
-GC is rejected: every token stays reachable by construction.
+required to window them). In pure lattice mode (no interval prune) GC is
+rejected: every token stays reachable by construction.
 
 Measured (tiled LJSpeech, T 1800–3000, 32 lanes, RTX 5090): words + scores
 identical GC on/off; winners committed drops from the 264 MiB high-water +
@@ -465,11 +474,11 @@ it is already perfectly packed, so a PagedAttention-style block table would
 add an indirection per write/backtrack hop and reclaim nothing; the waste was
 worst-case *provisioning*, which VMM commitment eliminates at zero access
 cost. Block-table paging **does** fit the streaming winners regions (fixed
-per-channel slices strand memory under short streams and cap long ones —
-KV-cache economics); that design (per-channel logical indices + device block
-allocator + translation in K3/EpsResolve/backtrack, mirroring
-`oasr/cache/BlockPool`) is the recommended follow-up if streaming WFST scales
-to high channel counts.
+per-channel slices strand memory under short streams and, without the per-chunk
+GC of §8.1, cap long ones — KV-cache economics); that design (per-channel
+logical indices + device block allocator + translation in
+K3/EpsResolve/backtrack, mirroring `oasr/cache/BlockPool`) is the recommended
+follow-up if streaming WFST scales to high channel counts.
 
 ## 7. Outputs and Overflow Semantics
 
@@ -481,7 +490,7 @@ with a bigger buffer (`decode_batch` is idempotent).
 
 **Lattice**: flat records `{src_tok, dst_tok, label, arc_map, score_bits,
 seg, lane, eps} × i32[8]` after the GPU backward `output_beam` prune;
-`oasr/decoder/wfst/lattice.py` assembles k2 `FsaVec` lattices with exact
+`oasr/decoder/wfst/lattice.py` assembles one k2 `Fsa` per lane with exact
 `aux_labels` via the identity `arc_map`. Long-form audio uses
 `lat_prune_interval=N` (even): a k2-style window-loose interval prune bounds
 the arena; the exact final pass is unchanged. Note the JIT binding currently
@@ -493,7 +502,7 @@ the C++ API (`LastLatticeRecords`).
 | bit | name | meaning | handling |
 |---|---|---|---|
 | 1 | `kOverflowCand` | candidate buffer full | caller: rescue decode (bigger factors) |
-| 2 | `kOverflowHash` | probe bound exceeded | caller: rescue decode |
+| 2 | `kOverflowHash` | probe bound exceeded | caller: rescue decode; the lane's table is wiped as for bit 8 |
 | 4 | `kOverflowArena` | winners/lattice arena full | offline **automatic**: grow-commit + re-run; reported only at full reserved capacity. Streaming: the channel's ring overran — see §8.1 |
 | 8 | `kOverflowClaims` | distinct-state claims list full | caller: rescue; `HashSanitizeKernel` wipes the lane's table at batch end (a claims overflow leaves CAS-claimed slots the targeted clear can't see) |
 | 16 | `kOverflowKept` | surviving frontier > `main_q` | caller: rescue |
@@ -573,9 +582,9 @@ lap, so a mistake in it shows within seconds of streaming.
 
 A round whose convergence walk hits its hop cap (`fin_cap`) clears the stamps
 it set, and the drain unstamps the entries it leaves live above the cut; the
-backtracks also mask the stamp bit. A stamp left on a live entry otherwise
-came back as bit 30 of an arc id, which the host then used to index its word
-table.
+backtracks also mask the stamp bit. A stamp left on a live entry would
+otherwise come back as bit 30 of an arc id, which the host uses to index its
+word table.
 
 Opening a channel runs the epsilon closure of its start frontier, and that
 launch would take every lane still in a real or epsilon phase — a live stream
@@ -594,14 +603,15 @@ the gc-off path, whose word list is exactly the truncated suffix.
 - All launch configurations are **capacity-sized** and all loop state is
   device-resident, so a whole decode captures into one `cudaGraphExec_t`.
   Offline graphs are cached per T-bucket (multiples of 32 up to 256 steps,
-  else 64); streaming chunk graphs per 8-multiple; interval-mode segment
-  graphs per segment length. Idle-step waste at bucket edges is bounded by
-  the early-exit checks.
-- `use_cuda_graphs=0` (or `debug_snapshots`) falls back to plain per-step
-  launches — same kernels, same numerics; this is what you profile under
-  `ncu`.
+  else 64); streaming chunk graphs per 8-multiple; the segment graphs of GC,
+  interval lattices and batches past the constructed `max_frames` per segment
+  length. Idle-step waste at bucket edges is bounded by the early-exit checks.
+- `use_cuda_graphs=0` (or the C++-only `debug_snapshots`) falls back to plain
+  per-step launches — same kernels, same numerics; this is what you profile
+  under `ncu`.
 - Frontier buffers swap by pointer per step *in the captured sequence*; every
-  code path therefore preserves step-count parity (see the even-step rules
+  path that carries a frontier from one launch to the next (chunks, segments,
+  finalize) therefore runs an even number of steps (see the even-step rules
   above).
 
 ## 10. Public C API (TVM-FFI)
@@ -612,7 +622,7 @@ the gc-off path, whose word list is exactly the truncated suffix.
 |---|---|
 | `wfst_load_graph(path) -> h` / `wfst_free_graph(h)` | load/free an `hlg.img` |
 | `wfst_graph_info(h, out_i64[5])` | `{states, arcs, vocab, start, finals_at_end}` |
-| `wfst_create_decoder(graph_h, search_beam, output_beam, min_active, max_active, allow_partial, max_lanes, max_frames, device, main_q_factor, cand_factor, use_cuda_graphs, lattice, fp16_logprobs, streaming, lat_prune_interval, eps_iterations) -> h` | build a decoder instance |
+| `wfst_create_decoder(graph_handle, search_beam, output_beam, min_active, max_active, allow_partial, max_lanes, max_frames, device, main_q_factor, cand_factor, use_cuda_graphs, lattice, fp16_logprobs, streaming, lat_prune_interval, eps_iterations, arena_budget_entries, stream_log_entries, gc_interval) -> h` | build a decoder instance |
 | `wfst_free_decoder(h)` | destroy (frees workspace, unmaps regions) |
 | `wfst_decoder_mem_stats(h, out_i64[4])` | `{reserved, committed, fixed, arena_high_water}` bytes/entries |
 | `wfst_decode_batch(h, lp[B,T,V] cuda, lengths cpu, out_words[B,cap], out_word_lens, out_scores f64, out_meta[B,3])` | offline batched decode; `out_meta = {ok, reached_final, overflow}` |
@@ -627,7 +637,7 @@ so the production decoder library carries no reference-decoder code; it takes a 
 A decoder handle co-owns its graph image (word lookups during backtrack), so
 freeing the graph handle first is safe. The graph's device arrays are uploaded
 once per (graph, device) and shared by every decoder built from it there — about
-0.9 GiB for the LibriSpeech HLG, which used to be paid again by each decoder.
+0.9 GiB for the LibriSpeech HLG, paid once and not per decoder.
 
 An instance is thread-safe but serial: every call holds the instance's mutex,
 because a decoder has one stream, one log-prob staging buffer and descriptor, and
@@ -653,20 +663,26 @@ streaming decoder has channels for its own stream pool.  A stream holding a
 channel keeps its decoder alive until the channel is released.
 
 - **Offline**: `decode_offline(logp)` / `decode_offline_batch(enc_out,
-  lengths)` — rows are length-clipped and blank-skipped exactly as the
+  enc_lengths)` — rows are length-clipped and blank-skipped exactly as the
   single-utterance path, then decoded in `≤ max_offline_lanes` padded
   sub-batches (defaults: 8 lanes, `main_q_factor=32`, `cand_factor=3`, an
   initial `max_frames=4096` that a longer utterance grows). The engine's
   `CtcWfstDecodeStrategy`
   (`oasr/engine/decode/ctc_wfst.py`) calls the batched path and raises
-  `wfst_max_offline_lanes` to `max_batch_size`.
+  `wfst_max_offline_lanes` to `max_batch_size`. `gc_interval`,
+  `arena_budget_entries` and `max_frames` are `WfstDecoderOptions` fields that
+  `oasr.decode.DecoderConfig` does not carry, so an engine decodes offline at
+  their defaults, without winners-log GC.
 - **Streaming**: the searcher protocol (`reset`/`search`/`finalize_search`)
   borrows a channel of its owner's streaming decoder (`wfst_max_streams`
-  channels, which the engine raises to `max_batch_size`; `main_q_factor=16`,
-  `cand_factor=4`, 128-frame chunks) and releases it on finalize, on the
-  strategy's `free_session`, or at GC.
+  channels, which the engine raises to `max_batch_size`, with a ring of
+  `wfst_stream_log_entries` each, 4 Mi in an engine that leaves it unset;
+  `main_q_factor=16`, `cand_factor=4`, 128-frame chunks) and releases it on
+  finalize, on the strategy's `free_session`, or at GC.
 - **fp16**: `fp16_logprobs=1` consumes half-precision log-probs (f32
   accumulation inside; word output identical to fp32 on the benchmark sets).
+  It is a `wfst_create_decoder` argument: the Python wrapper passes 0 and casts
+  its input to fp32.
 
 ## 12. Performance
 
@@ -688,26 +704,32 @@ Measured throughput, VRAM figures and the comparison against k2:
 Reproduce:
 
 ```bash
-# throughput (add --compare-external for an A/B vs the standalone build)
-CUDA_VISIBLE_DEVICES=<gpu> python benchmarks/decoders/wfst.py --batch 1 8 32
+# the graph and the log-prob dump come from the standalone checkout, or from
+# --graph / --logprobs
+export OASR_WFST_HOME=/path/to/wfst
 
-# bit-exact output parity vs the external _wfst.so
+# throughput (add --compare-external for an A/B vs the standalone build)
+CUDA_VISIBLE_DEVICES=<gpu> python benchmarks/run.py --family wfst_decoder --batch 1 8 32
+
+# output parity vs the external _wfst.so (words, overflow, scores to 1e-4)
 python scripts/wfst_parity_check.py --num-utts 192 --batch 1 8 32
 
 # kernel timeline (graph nodes need node-level tracing)
-nsys profile --cuda-graph-trace=node -t cuda python benchmarks/decoders/wfst.py ...
+nsys profile --cuda-graph-trace=node -t cuda python benchmarks/run.py --family wfst_decoder ...
 # per-kernel metrics: build the decoder with use_cuda_graphs=0, then ncu
 ```
 
 ## 13. Testing
 
-- `tests/decoders/test_wfst.py` — self-contained: toy-FST GPU vs the CPU
-  reference oracle (exact costs + backpointer chains, via debug snapshots),
-  batched-offline equivalence, wrapper offline/streaming smoke, channel
-  lifecycle.
+- `tests/decoders/test_wfst.py` — on toy graphs the file writes itself: GPU vs
+  the CPU reference oracle (words and score), batched-offline equivalence,
+  winners-log GC vs plain decode, overflow rescue and reporting, ring overrun
+  and id rebase, the ε closure, decoder scopes and channel lifecycle, refusal of
+  corrupt images and undersized buffers, the module built ahead of time. The
+  wrapper's offline/streaming smoke tests need a real graph (`OASR_TEST_FST`).
 - `scripts/wfst_parity_check.py` — the migration/optimization gate: identical
   GPU batches through the in-tree JIT decoder and the standalone project's
-  `_wfst.so`; asserts every lane's words, score and overflow match. Any
+  `_wfst.so`; asserts every lane's words, score (to 1e-4) and overflow match. Any
   kernel change must keep this at 0 mismatches (score ties excepted, §3).
 - `tests/decoders/test_wfst_k2_reference.py` — the GPU search against k2 itself
   on a real model and graph (`CKPT_DIR`, `LANG_DIR`, `WAV_DIR`, and `k2`
@@ -725,16 +747,16 @@ nsys profile --cuda-graph-trace=node -t cuda python benchmarks/decoders/wfst.py 
 
 These are properties of the design, not a to-do list:
 
-- **Vocab < 65,535** — u16 ilabel encoding; checked at graph upload.
+- **Labels ≤ 65,534** — u16 ilabel encoding; checked at graph upload.
 - **A streaming ring holds at most 2²⁸ entries** (2 GiB a channel), so rebased
   ids stay inside int32 (§8.1).
 - **Exact-score ties are run-nondeterministic** — the same class of
-  nondeterminism as k2. `scripts/wfst_parity_check.py` excludes score ties for
-  this reason.
+  nondeterminism as k2. `scripts/wfst_parity_check.py` does not excuse them: a
+  tie can show there as a words mismatch at an equal score.
 - **Overflow rescue is the caller's job.** The decoder reports overflow through
-  the `ok` flag and the per-lane bits and recovers none of it itself (offline
-  arena growth aside); the Python wrapper rescues and restarts as described in
-  §7 and §8.1, and reports the rest.
+  the per-lane bits (`ok` only says that the lane ended on a path) and recovers
+  none of it itself (offline arena growth aside); the Python wrapper rescues and
+  restarts as described in §7 and §8.1, and reports the rest.
 
 Open follow-up levers, with the measurement behind each:
 `.artifacts/decoder_perf.md` §2.3.

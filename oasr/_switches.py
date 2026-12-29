@@ -148,8 +148,9 @@ SWITCHES: Tuple[Switch, ...] = (
         read_by="oasr/jit/core.py",
         purpose=(
             "`1` forbids compiling: a kernel module that is neither precompiled (`OASR_AOT_DIR`) "
-            "nor in the JIT cache raises `JitDisabledError` naming it, instead of starting a "
-            "compiler. For an image whose kernels were built ahead of time (`python -m oasr.aot`)"
+            "nor in the JIT cache gives way to another backend that computes the same function, or, "
+            "where there is none, raises `JitDisabledError` naming it. For an image whose kernels "
+            "were built ahead of time (`python -m oasr.aot`)"
         ),
     ),
     Switch(
@@ -200,7 +201,7 @@ SWITCHES: Tuple[Switch, ...] = (
         name="OASR_RS_BIN",
         kind="path",
         read_by="benchmarks/service/service.py",
-        purpose=("Path to an `oasr-server` executable, for `bench_service.py`"),
+        purpose=("Path to an `oasr-server` executable, for `bench_service.py` and asrbench"),
     ),
     Switch(
         name="OASR_ATTN_BACKEND",
@@ -209,13 +210,14 @@ SWITCHES: Tuple[Switch, ...] = (
         tested_by="tests/kernels/test_fmha_cpp.py",
         purpose=(
             "`auto` (default: the `fmha` tuning file's lane and tile for a covered shape, else the "
-            "CuTeDSL kernel -- except a single-query decode step on sm120, which takes the C++ lane, "
-            "the one that splits its keys) / `cxx` (the C++ CUTLASS/CuTe kernel) / `cute` (the "
-            "CuTeDSL one) / `sdpa` (force fallback). Naming one **requires** it: a shape it cannot "
-            "serve raises rather than falling back, and the tuning file is not consulted. Aliases: "
-            "`cpp`/`cutlass`→`cxx`, `cutedsl`→`cute`. The library lanes (`cudnn`, `fa3`, "
-            "`flashinfer`) are not process-wide: name one per call (`fmha(backend=...)`) or let a "
-            "tuning file built with `oasr tune build --allow-external` pick it per shape"
+            "C++ kernel on sm90 and the CuTeDSL one elsewhere -- except a single-query decode step "
+            "on sm120, which takes the C++ lane, the one that splits its keys) / `cxx` (the C++ "
+            "CUTLASS/CuTe kernel) / `cute` (the CuTeDSL one) / `sdpa` (force fallback). Naming one "
+            "**requires** it: a shape it cannot serve raises rather than falling back, and the "
+            "tuning file is not consulted. Aliases: `cpp`/`cutlass`→`cxx`, `cutedsl`→`cute`. The "
+            "library lanes (`cudnn`, `fa3`, `flashinfer`) are not process-wide: name one per call "
+            "(`fmha(backend=...)`) or let a tuning file built with `oasr tune build "
+            "--allow-external` pick it per shape"
         ),
     ),
     Switch(
