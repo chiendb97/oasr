@@ -534,6 +534,8 @@ class TestDecodingOptionsDataclass:
             DecodingOptions(max_new_tokens=0)
         with pytest.raises(ValueError, match="temperature"):
             DecodingOptions(temperature=-0.1)
+        with pytest.raises(ValueError, match="temperature"):
+            DecodingOptions(temperature=float("nan"))  # was accepted, and decoded greedily
         with pytest.raises(ValueError, match="top_k"):
             DecodingOptions(top_k=-1)
         with pytest.raises(ValueError, match="top_p"):

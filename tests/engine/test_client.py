@@ -11,6 +11,7 @@ Nothing here needs a checkpoint, a GPU, or the Rust extension.
 """
 
 import json
+import os
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -838,6 +839,119 @@ class TestCli:
         # A 440 Hz tone survives: its peak is still where it was.
         spectrum = np.abs(np.fft.rfft(wav.numpy()))
         assert abs(int(spectrum.argmax()) - 440) <= 1
+
+
+class TestCliMistakes:
+    """A mistake in what the command was given is one line on stderr, exit 1.
+
+    With ``--ckpt-dir`` each of these ended in a Python traceback.
+    """
+
+    @staticmethod
+    def _error(capsys, argv):
+        """The one line *argv* fails with."""
+        from oasr.cli import main
+
+        assert main([str(a) for a in argv]) == 1
+        out, err = capsys.readouterr()
+        assert out == "" and err.startswith("error: ") and err.count("\n") == 1, err
+        return err
+
+    @pytest.fixture
+    def engine(self, monkeypatch):
+        """``oasr.engine.ASREngine``, replaced by one that raises what a test sets."""
+        import oasr.engine
+
+        class _Engine:
+            on_load: Exception | None = None
+            on_request: Exception | None = None
+
+            def __init__(self, config):
+                if self.on_load is not None:
+                    raise self.on_load
+
+            def transcribe_outputs(self, audio, *, streaming, decoding):
+                assert self.on_request is not None
+                raise self.on_request
+
+        monkeypatch.setattr(oasr.engine, "ASREngine", _Engine)
+        return _Engine
+
+    @pytest.mark.parametrize("command", ["transcribe", "translate"])
+    @pytest.mark.parametrize("where", ["--url", "--ckpt-dir"])
+    def test_audio_that_cannot_be_opened(self, tmp_path, capsys, command, where):
+        """Said before a checkpoint is loaded, and not blamed on a server."""
+        missing = tmp_path / "missing.wav"
+        for path, reason in [(missing, "No such file or directory"), (tmp_path, "Is a directory")]:
+            err = self._error(capsys, [command, path, where, "http://127.0.0.1:1"])
+            assert err == f"error: could not read {path}: {reason}\n"
+
+    def test_a_pipe_is_not_opened_to_look_at_it(self, tmp_path):
+        """What its writer sends would be lost: a pipe can be read only once."""
+        from oasr.cli import _check_audio
+
+        pipe = tmp_path / "pipe"
+        os.mkfifo(pipe)
+        # Opening it would wait here for a writer.
+        check = threading.Thread(target=_check_audio, args=([str(pipe)],), daemon=True)
+        check.start()
+        check.join(timeout=5)
+        assert not check.is_alive()
+
+    def test_audio_that_cannot_be_decoded(self, tmp_path, capsys, engine):
+        pytest.importorskip("soundfile")
+        pytest.importorskip("soxr")
+        path = tmp_path / "notes.wav"
+        path.write_text("not audio")
+        err = self._error(capsys, ["transcribe", path, "--ckpt-dir", "/x", "--device", "cpu"])
+        assert f"could not read {path}: " in err
+
+    def test_a_checkpoint_that_cannot_be_loaded(self, wav, tmp_path, capsys):
+        for path in (tmp_path / "missing", tmp_path):  # tmp_path holds no checkpoint
+            err = self._error(capsys, ["transcribe", wav, "--ckpt-dir", path, "--device", "cpu"])
+            assert err.startswith(f"error: could not load {path}: ")
+
+    @pytest.mark.parametrize("gpus", [0, 1])
+    def test_a_device_that_is_not_there(self, wav, monkeypatch, capsys, gpus):
+        import torch
+
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: gpus)
+        for device in ("cuda:1", "banana", "mps"):
+            err = self._error(capsys, ["transcribe", wav, "--ckpt-dir", "/x", "--device", device])
+            assert f"--device {device}: " in err
+
+    @pytest.mark.parametrize(
+        "options, reason",
+        [
+            ("--language xx", "unknown language 'xx' for this checkpoint"),
+            ("--temperature -1", "temperature must be >= 0, got -1.0"),
+            ("--temperature nan", "temperature must be >= 0, got nan"),
+        ],
+    )
+    def test_an_option_that_is_refused(self, wav, capsys, engine, options, reason):
+        pytest.importorskip("soundfile")
+        pytest.importorskip("soxr")
+        engine.on_request = ValueError("unknown language 'xx' for this checkpoint")
+        argv = ["transcribe", wav, "--ckpt-dir", "/x", "--device", "cpu", *options.split()]
+        assert self._error(capsys, argv) == f"error: {reason}\n"
+
+    def test_an_output_file_that_cannot_be_written(self, server, wav, tmp_path, capsys):
+        path = tmp_path / "missing" / "t.txt"
+        err = self._error(capsys, ["transcribe", wav, "--url", server, "-o", path])
+        assert err == f"error: could not write {path}: No such file or directory\n"
+
+    def test_a_defect_keeps_its_traceback(self, wav, engine):
+        """Only what a mistake raises is one line: hiding a defect would leave
+        nothing to report it with."""
+        pytest.importorskip("soundfile")
+        pytest.importorskip("soxr")
+        from oasr.cli import main
+
+        argv = ["transcribe", str(wav), "--ckpt-dir", "/x", "--device", "cpu"]
+        for when in ("on_request", "on_load"):
+            setattr(engine, when, RuntimeError("a defect"))
+            with pytest.raises(RuntimeError, match="a defect"):
+                main(argv)
 
 
 if __name__ == "__main__":

@@ -317,12 +317,20 @@ async fn read_form(mut form: Multipart) -> Result<AudioForm, Response> {
                         })?
                     }
                     "temperature" => {
-                        out.temperature = Some(value.trim().parse::<f32>().map_err(|_| {
+                        let temperature = value.trim().parse::<f32>().map_err(|_| {
                             invalid_request(
                                 Some("temperature"),
                                 format!("temperature must be a number, got {value:?}"),
                             )
-                        })?)
+                        })?;
+                        // The range as well, so that the refusal names the field.
+                        DecodingParams {
+                            temperature: Some(temperature),
+                            ..Default::default()
+                        }
+                        .validate()
+                        .map_err(|msg| invalid_request(Some("temperature"), msg))?;
+                        out.temperature = Some(temperature);
                     }
                     "stream" => {
                         out.stream = parse_bool(&value).ok_or_else(|| {
@@ -447,7 +455,7 @@ impl AudioForm {
             n_best: None,
             max_new_tokens: None,
             // OpenAI's temperature 0 means greedy, same as the engine's.
-            temperature: self.temperature.filter(|&v| v > 0.0),
+            temperature: self.temperature.filter(|&v| v != 0.0),
             top_k: None,
             top_p: None,
             prompt: self.prompt.clone().filter(|s| !s.is_empty()),

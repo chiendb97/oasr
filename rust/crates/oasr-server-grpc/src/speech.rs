@@ -390,9 +390,10 @@ fn decoding_params(cfg: &pb::RecognitionConfig) -> Result<Option<DecodingParams>
     DecodingParams {
         n_best: (cfg.max_alternatives > 1).then_some(cfg.max_alternatives),
         max_new_tokens: (cfg.max_new_tokens > 0).then_some(cfg.max_new_tokens),
-        temperature: (cfg.temperature > 0.0).then_some(cfg.temperature),
+        // Only zero means "not set": a negative value or NaN is refused below.
+        temperature: (cfg.temperature != 0.0).then_some(cfg.temperature),
         top_k: (cfg.top_k > 0).then_some(cfg.top_k),
-        top_p: (cfg.top_p > 0.0).then_some(cfg.top_p),
+        top_p: (cfg.top_p != 0.0).then_some(cfg.top_p),
         prompt: (!cfg.prompt.is_empty()).then(|| cfg.prompt.clone()),
         task: (!cfg.task.is_empty()).then(|| cfg.task.trim().to_ascii_lowercase()),
         language,
@@ -1471,6 +1472,32 @@ mod tests {
         assert!(decoding_params(&pb::RecognitionConfig::default())
             .expect("valid")
             .is_none());
+    }
+
+    /// Zero is proto3's "not set"; every other value is range-checked.  A
+    /// negative value or NaN was taken for zero, and decoded greedily.
+    #[test]
+    fn a_sampling_option_out_of_range_is_refused() {
+        let params = |temperature, top_p| {
+            decoding_params(&pb::RecognitionConfig {
+                temperature,
+                top_p,
+                ..Default::default()
+            })
+        };
+        assert!(params(0.0, 0.0).expect("valid").is_none());
+        let set = params(0.5, 0.9).expect("valid").expect("some");
+        assert_eq!((set.temperature, set.top_p), (Some(0.5), Some(0.9)));
+        for (temperature, top_p) in [
+            (-1.0, 0.0),
+            (f32::NAN, 0.0),
+            (0.0, -0.5),
+            (0.0, f32::NAN),
+            (0.0, 1.5),
+        ] {
+            let refused = params(temperature, top_p).expect_err("out of range");
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused}");
+        }
     }
 
     #[test]

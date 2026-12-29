@@ -258,9 +258,10 @@ impl RawParams {
         DecodingParams {
             n_best: (self.max_alternatives > 1).then_some(self.max_alternatives),
             max_new_tokens: self.max_new_tokens.filter(|&v| v > 0),
-            temperature: self.temperature.filter(|&v| v > 0.0),
+            // Only zero means "not set": a negative value or NaN is refused below.
+            temperature: self.temperature.filter(|&v| v != 0.0),
             top_k: self.top_k.filter(|&v| v > 0),
-            top_p: self.top_p.filter(|&v| v > 0.0),
+            top_p: self.top_p.filter(|&v| v != 0.0),
             prompt: self.prompt.clone().filter(|s| !s.is_empty()),
             task: normalize_task(self.task.as_deref()),
             language: normalize_optional_language(self.language.as_deref())?,

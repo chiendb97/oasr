@@ -131,27 +131,28 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/Transcription"
-                    },
+                  "description": "`VerboseTranscription` for `response_format=verbose_json`, `Transcription` for `json`.",
+                  "anyOf": [
                     {
                       "$ref": "#/components/schemas/VerboseTranscription"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Transcription"
                     }
                   ]
                 }
               },
               "text/plain": {
                 "schema": {
-                  "type": "string"
-                },
-                "description": "`text`, `srt` and `vtt`."
+                  "type": "string",
+                  "description": "`text`, `srt` and `vtt`."
+                }
               },
               "text/event-stream": {
                 "schema": {
-                  "type": "string"
-                },
-                "description": "`stream=true`: `transcript.text.delta` events, then `transcript.text.done`, then `[DONE]`."
+                  "type": "string",
+                  "description": "`stream=true`: `transcript.text.delta` events, then `transcript.text.done`, then `[DONE]`."
+                }
               }
             }
           },
@@ -333,27 +334,28 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/Transcription"
-                    },
+                  "description": "`VerboseTranscription` for `response_format=verbose_json`, `Transcription` for `json`.",
+                  "anyOf": [
                     {
                       "$ref": "#/components/schemas/VerboseTranscription"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Transcription"
                     }
                   ]
                 }
               },
               "text/plain": {
                 "schema": {
-                  "type": "string"
-                },
-                "description": "`text`, `srt` and `vtt`."
+                  "type": "string",
+                  "description": "`text`, `srt` and `vtt`."
+                }
               },
               "text/event-stream": {
                 "schema": {
-                  "type": "string"
-                },
-                "description": "`stream=true`: `transcript.text.delta` events, then `transcript.text.done`, then `[DONE]`."
+                  "type": "string",
+                  "description": "`stream=true`: `transcript.text.delta` events, then `transcript.text.done`, then `[DONE]`."
+                }
               }
             }
           },

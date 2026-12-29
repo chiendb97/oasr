@@ -70,7 +70,7 @@ def _gen_stubs(proto_path: Path):
     return pb, pb_grpc
 
 
-async def run(addr: str, wav: Path, chunk_ms: int, proto: Path) -> int:
+async def run(addr: str, wav: Path, chunk_ms: int, language_code: str, proto: Path) -> int:
     import grpc
 
     pb, pb_grpc = _gen_stubs(proto)
@@ -85,7 +85,7 @@ async def run(addr: str, wav: Path, chunk_ms: int, proto: Path) -> int:
             cfg = pb.RecognitionConfig(
                 encoding=pb.RecognitionConfig.LINEAR32F,
                 sample_rate_hertz=sr,
-                language_code="en-US",
+                language_code=language_code,
                 priority=0,
             )
             yield pb.StreamingRecognizeRequest(
@@ -117,12 +117,18 @@ def main(argv: list[str]) -> int:
     p.add_argument("--wav", required=True, type=Path)
     p.add_argument("--chunk-ms", type=int, default=640)
     p.add_argument(
+        "--language-code",
+        default="",
+        help="language of the audio, such as en-US (default: not sent); "
+        "a model without a language control refuses one",
+    )
+    p.add_argument(
         "--proto",
         type=Path,
         default=Path(__file__).resolve().parent.parent / "rust" / "proto" / "oasr_speech_v1.proto",
     )
     args = p.parse_args(argv)
-    return asyncio.run(run(args.addr, args.wav, args.chunk_ms, args.proto))
+    return asyncio.run(run(args.addr, args.wav, args.chunk_ms, args.language_code, args.proto))
 
 
 if __name__ == "__main__":
