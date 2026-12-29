@@ -774,8 +774,8 @@ class AedDecodeStrategy(IncrementalArStrategy):
         finer than the boundary it is protecting.
         """
         total = int(enc_out.size(1))
-        frames = int(getattr(request, "num_frames", 0) or 0)
-        if frames <= 0:
-            return total
+        # Zero is a clip shorter than one feature frame, not an unknown length:
+        # read as unknown, it made the whole window audio and timed words to 30 s.
+        frames = int(request.num_frames)
         rate = int(getattr(self._model.encoder, "subsampling_rate", 1) or 1)
         return max(1, min(total, -(-frames // rate)))

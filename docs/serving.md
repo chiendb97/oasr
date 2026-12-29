@@ -763,6 +763,9 @@ python scripts/grpc_stream.py --addr 127.0.0.1:50051 \
     --wav tests/fixtures/hello.wav --chunk-ms 640
 ```
 
+The script sends no language.  For a checkpoint with a language control, such as
+Whisper, name one with `--language-code en-US`; any other checkpoint refuses it.
+
 #### Streaming text out of an offline engine
 
 Four decode families are offline-only — `aed`, `llm`, `paraformer` and

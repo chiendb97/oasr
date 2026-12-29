@@ -21,6 +21,9 @@ Usage::
     python examples/recognize/grpc_client.py \\
         --addr 127.0.0.1:50051 --rpc streaming_recognize \\
         --wav audio.wav --chunk-ms 640
+
+A language (``--language-code en-US``) is for models that take one, such as
+Whisper; the others refuse the request.
 """
 
 from __future__ import annotations
@@ -95,7 +98,7 @@ def read_wav(path: Path) -> tuple[np.ndarray, int]:
 # ---------------------------------------------------------------------------
 
 
-async def run_recognize(addr: str, wav: Path, proto_path: Path) -> int:
+async def run_recognize(addr: str, wav: Path, language_code: str, proto_path: Path) -> int:
     import grpc
 
     pb, pb_grpc = load_stubs(proto_path)
@@ -110,7 +113,7 @@ async def run_recognize(addr: str, wav: Path, proto_path: Path) -> int:
             config=pb.RecognitionConfig(
                 encoding=pb.RecognitionConfig.LINEAR32F,
                 sample_rate_hertz=sr,
-                language_code="en-US",
+                language_code=language_code,
                 max_alternatives=1,
             ),
             audio=pb.RecognitionAudio(
@@ -134,7 +137,9 @@ async def run_recognize(addr: str, wav: Path, proto_path: Path) -> int:
 # ---------------------------------------------------------------------------
 
 
-async def run_streaming(addr: str, wav: Path, chunk_ms: int, proto_path: Path) -> int:
+async def run_streaming(
+    addr: str, wav: Path, chunk_ms: int, language_code: str, proto_path: Path
+) -> int:
     import grpc
 
     pb, pb_grpc = load_stubs(proto_path)
@@ -154,7 +159,7 @@ async def run_streaming(addr: str, wav: Path, chunk_ms: int, proto_path: Path) -
                     config=pb.RecognitionConfig(
                         encoding=pb.RecognitionConfig.LINEAR32F,
                         sample_rate_hertz=sr,
-                        language_code="en-US",
+                        language_code=language_code,
                         max_alternatives=1,
                     ),
                     interim_results=True,
@@ -207,6 +212,12 @@ def main(argv: list[str]) -> int:
         default=640,
         help="Streaming chunk size in milliseconds (default 640)",
     )
+    p.add_argument(
+        "--language-code",
+        default="",
+        help="Language of the audio, such as en-US (default: not sent). "
+        "A model without a language control refuses one.",
+    )
     p.add_argument("--proto", type=Path, default=DEFAULT_PROTO, help="Path to oasr_speech_v1.proto")
     args = p.parse_args(argv)
 
@@ -218,8 +229,10 @@ def main(argv: list[str]) -> int:
         return 1
 
     if args.rpc == "recognize":
-        return asyncio.run(run_recognize(args.addr, args.wav, args.proto))
-    return asyncio.run(run_streaming(args.addr, args.wav, args.chunk_ms, args.proto))
+        return asyncio.run(run_recognize(args.addr, args.wav, args.language_code, args.proto))
+    return asyncio.run(
+        run_streaming(args.addr, args.wav, args.chunk_ms, args.language_code, args.proto)
+    )
 
 
 if __name__ == "__main__":

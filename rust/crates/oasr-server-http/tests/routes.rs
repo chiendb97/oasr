@@ -397,6 +397,7 @@ async fn every_request_field_is_acted_on_or_refused() {
         (&[("language", "en")], ACTED_ON, ""),
         (&[("prompt", "Ada Lovelace")], ACTED_ON, ""),
         (&[("temperature", "0.2")], ACTED_ON, ""),
+        (&[("temperature", "0")], ACTED_ON, ""),
         (&[("response_format", "json")], ACTED_ON, ""),
         (&[("response_format", "text")], ACTED_ON, ""),
         (&[("response_format", "srt")], ACTED_ON, ""),
@@ -425,6 +426,9 @@ async fn every_request_field_is_acted_on_or_refused() {
         // ---- refused, each by its own name ----
         (&[("stream", "maybe")], REFUSED, "stream"),
         (&[("temperature", "warm")], REFUSED, "temperature"),
+        (&[("temperature", "-1")], REFUSED, "temperature"),
+        (&[("temperature", "NaN")], REFUSED, "temperature"),
+        (&[("temperature", "101")], REFUSED, "temperature"),
         (
             &[("response_format", "diarized_json")],
             REFUSED,
@@ -754,6 +758,29 @@ async fn the_google_shaped_route_is_unchanged() {
     assert_eq!(json(&body)["error"]["status"], "RESOURCE_EXHAUSTED");
 }
 
+/// Zero is "not set"; every other value is range-checked.  A negative value or
+/// NaN was taken for zero, and the request decoded greedily with nothing said.
+#[tokio::test]
+async fn the_google_shaped_route_refuses_a_sampling_option_out_of_range() {
+    const REFUSED: StatusCode = StatusCode::BAD_REQUEST;
+    const ACTED_ON: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+    let audio = wav(1_600);
+    for (options, want, named) in [
+        ("temperature=0&top_p=0", ACTED_ON, ""),
+        ("temperature=0.5&top_p=0.9", ACTED_ON, ""),
+        ("temperature=-0.5", REFUSED, "temperature"),
+        ("temperature=NaN", REFUSED, "temperature"),
+        ("top_p=-0.5", REFUSED, "top_p"),
+        ("top_p=NaN", REFUSED, "top_p"),
+        ("top_p=1.5", REFUSED, "top_p"),
+    ] {
+        let path = format!("/v1/speech:recognize?encoding=WAV&{options}");
+        let (status, body) = send(router(ServiceMode::Offline, &[]), raw_body(&path, &audio)).await;
+        assert_eq!(status, want, "{options}: {body}");
+        assert!(body.contains(named), "{options}: {body}");
+    }
+}
+
 /// New codecs must be reachable from the query-string surface too, not only
 /// from the uploads.
 #[tokio::test]
@@ -1009,6 +1036,58 @@ const ROUTES: [&str; 9] = [
     "/v1/realtime",
     "/v1/speech:recognize",
 ];
+
+/// A client generated from the description keeps the first described body that
+/// fits.  A `verbose_json` answer fits the plain one as well, which asks only
+/// for `text`: the detailed one comes first or its `words` are lost, and under
+/// `oneOf` an answer that fits both is not valid at all.
+#[test]
+fn a_verbose_answer_is_not_described_as_a_plain_one() {
+    let doc = json(oasr_server_http::router::openapi_document());
+    for path in ["/v1/audio/transcriptions", "/v1/audio/translations"] {
+        let answer = &doc["paths"][path]["post"]["responses"]["200"]["content"]["application/json"];
+        let bodies = answer["schema"]["anyOf"].as_array().expect("anyOf");
+        let first_that_fits = |fields: &[&str]| {
+            bodies
+                .iter()
+                .map(|b| b["$ref"].as_str().unwrap().rsplit('/').next().unwrap())
+                .find(|name| {
+                    let required = &doc["components"]["schemas"][name]["required"];
+                    let mut required = required.as_array().unwrap().iter();
+                    required.all(|r| fields.contains(&r.as_str().unwrap()))
+                })
+        };
+        assert_eq!(first_that_fits(&["text"]), Some("Transcription"), "{path}");
+        assert_eq!(
+            first_that_fits(&["task", "duration", "text", "segments", "request_id"]),
+            Some("VerboseTranscription"),
+            "{path}"
+        );
+    }
+}
+
+/// OpenAPI defines what a media type may hold, and a `description` is not in
+/// it: a strict reader refused the document for four of them.  The schema has one.
+#[test]
+fn the_described_media_types_hold_only_what_openapi_defines() {
+    fn check(node: &Value, at: &str) {
+        if let Some(media) = node.get("content").and_then(Value::as_object) {
+            for (name, body) in media {
+                for key in body.as_object().expect("a media type").keys() {
+                    assert!(
+                        ["schema", "example", "examples", "encoding"].contains(&key.as_str()),
+                        "{at}: {name} holds {key:?}"
+                    );
+                }
+            }
+        }
+        for (key, child) in node.as_object().into_iter().flatten() {
+            check(child, &format!("{at}/{key}"));
+        }
+    }
+    let doc = json(oasr_server_http::router::openapi_document());
+    check(&doc["paths"], "paths");
+}
 
 /// `GET /openapi.json` describes the routes this server has: each of them, and
 /// no other.  A description nobody checks goes the way of the GPU table.

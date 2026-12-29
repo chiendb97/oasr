@@ -1515,3 +1515,25 @@ class TestAVoiceAgentsSession:
 
         error = asyncio.run(run())["error"]
         assert "language" in error["message"], error
+
+    @pytest.mark.parametrize(
+        "script",
+        ["examples/recognize/grpc_client.py --rpc streaming_recognize", "scripts/grpc_stream.py"],
+    )
+    def test_the_grpc_scripts_send_no_language_unless_asked(
+        self, streaming: _Server, audio: str, script: str
+    ) -> None:
+        """Both sent ``en-US`` with every request, which a CTC model refuses, so
+        the clients the documentation points at failed on most models that stream."""
+        pytest.importorskip("grpc_tools")
+        run = subprocess.run(
+            [sys.executable, *script.split(), "--addr", streaming.grpc, "--wav", audio],
+            cwd=REPO_ROOT,
+            env={**os.environ, "no_proxy": "127.0.0.1"},
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert run.returncode == 0, run.stderr[-800:]
+        final = run.stdout.splitlines()[-1]
+        assert "FINAL" in final and len(_words(final.split("text=", 1)[1])) >= 8, final

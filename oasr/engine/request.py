@@ -175,7 +175,7 @@ class DecodingOptions:
             raise ValueError(f"n_best must be >= 1, got {self.n_best!r}")
         if self.max_new_tokens is not None and self.max_new_tokens < 1:
             raise ValueError(f"max_new_tokens must be >= 1 or None, got {self.max_new_tokens!r}")
-        if self.temperature < 0.0:
+        if not self.temperature >= 0.0:  # so written, it catches NaN too
             raise ValueError(f"temperature must be >= 0, got {self.temperature!r}")
         # A temperature between 0 and MIN_TEMPERATURE divides the logits by a
         # near-zero number: the result overflows to ±inf and ``torch.multinomial``

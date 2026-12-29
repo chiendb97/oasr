@@ -1207,6 +1207,20 @@ class TestLoopBookkeeping:
 # ---------------------------------------------------------------------------
 
 
+class TestTheAudioInTheWindow:
+    """How many frames of the padded window the word timings treat as audio."""
+
+    @pytest.mark.parametrize("num_frames, real", [(0, 1), (1, 1), (3, 2), (98, 49), (400, 50)])
+    def test_it_follows_the_requests_own_length(self, num_frames, real):
+        """0 is a clip shorter than one feature frame, not an unknown length."""
+        from oasr.engine.request import Request
+
+        request = Request(streaming=False)
+        request.num_frames = num_frames
+        window = torch.zeros(1, 50, 32)
+        assert TestTaskAndLanguagePrompt._strategy()._real_frames(request, window) == real
+
+
 class TestTaskAndLanguagePrompt:
     """The SOT slots that used to be frozen at conversion time.
 
@@ -1959,6 +1973,21 @@ class TestEngineWhisperE2E:
         # LJ001-0001/0002 ground truth openers.
         assert "printing" in texts[0].lower()
         assert "modern" in texts[1].lower()
+
+    def test_no_word_is_timed_past_a_very_short_clip(self, engine):
+        """Below one feature frame (25 ms) the whole padded window counted as
+        audio, and the word Whisper makes up for such a clip ended at 30 s."""
+        import soundfile as sf
+
+        speech, _ = sf.read(str(assets.require_wavs(1)[0]), dtype="float32")
+        for samples in (1, 160, 399, 400, 1600):
+            clip = torch.from_numpy(speech[5600 : 5600 + samples].copy())
+            [out] = engine.transcribe_outputs(
+                [clip], streaming=False, decoding={"word_timestamps": True, "language": "en"}
+            )
+            # One encoder frame, 20 ms, is as fine as a word is timed.
+            latest = max((w.end for w in out.words or ()), default=0.0)
+            assert latest <= samples / 16000 + 0.02, (samples, out.words)
 
     def test_no_speech_prob_is_read_at_the_start_of_transcript(self):
         """``<|nospeech|>`` is predicted in place of the language token.

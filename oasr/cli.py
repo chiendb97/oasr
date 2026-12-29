@@ -32,6 +32,14 @@ from oasr.client import DEFAULT_BASE_URL, OASRClient, OASRClientError, Transcrip
 RESPONSE_FORMATS = ("json", "text", "srt", "vtt", "verbose_json")
 
 
+class _InputError(Exception):
+    """A mistake in what the command was given: :func:`main` prints it, without a traceback.
+
+    Raised for what a wrong input is known to raise and for nothing wider, so
+    that a defect still ends in its traceback.
+    """
+
+
 def _add_common_transcribe_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("audio", nargs="+", help="audio file(s); any container the server decodes")
     p.add_argument(
@@ -246,7 +254,10 @@ def _cmd_transcribe(args: argparse.Namespace, *, task: str) -> int:
 
     rendered = "\n".join(_render(r, args.response_format) for r in results)
     if args.output:
-        Path(args.output).write_text(rendered + "\n", encoding="utf-8")
+        try:
+            Path(args.output).write_text(rendered + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise _InputError(f"could not write {args.output}: {exc.strerror or exc}") from exc
         print(f"wrote {args.output}", file=sys.stderr)
     else:
         print(rendered)
@@ -264,7 +275,35 @@ def _cmd_transcribe(args: argparse.Namespace, *, task: str) -> int:
     return 0
 
 
+def _check_audio(paths: Sequence[str]) -> None:
+    """Refuse a file that cannot be opened before a checkpoint is loaded or a server asked."""
+    for path in paths:
+        try:
+            if not Path(path).is_fifo():  # a pipe can be read only once
+                with open(path, "rb"):
+                    pass
+        except OSError as exc:
+            raise _InputError(f"could not read {path}: {exc.strerror or exc}") from exc
+
+
+def _check_device(name: str) -> None:
+    """Refuse a ``--device`` this machine does not have before the checkpoint is loaded."""
+    import torch
+
+    try:
+        device = torch.device(name)
+    except RuntimeError:
+        device = None
+    if device is None or device.type not in ("cuda", "cpu"):
+        raise _InputError(f"--device {name}: expected cuda, cuda:<n> or cpu")
+    gpus = torch.cuda.device_count()
+    if device.type == "cuda" and (device.index or 0) >= gpus:
+        have = f"this machine has {gpus}" if gpus else "`oasr doctor` says why"
+        raise _InputError(f"--device {name}: no such GPU is available ({have})")
+
+
 def _transcribe_remotely(args: argparse.Namespace, *, task: str) -> List[Transcription]:
+    _check_audio(args.audio)
     client = OASRClient(args.url, model=args.model, timeout=args.timeout)
     call = client.translate if task == "translate" else client.transcribe
     out: List[Transcription] = []
@@ -289,12 +328,20 @@ def _transcribe_locally(args: argparse.Namespace) -> List[Transcription]:
     ``pip install oasr-server && oasr transcribe audio.mp3 --ckpt-dir ...`` a complete
     story on a machine with a GPU and no server.
     """
+    _check_audio(args.audio)
+    _check_device(args.device)
+
     from oasr._logging import configure_cli_logging
     from oasr.engine import ASREngine, DecodingOptions, EngineConfig
 
     configure_cli_logging()
     cfg = EngineConfig(ckpt_dir=args.ckpt_dir, service_mode="offline", device=args.device)
-    engine = ASREngine(cfg)
+    try:
+        engine = ASREngine(cfg)
+    except (OSError, ValueError) as exc:
+        # The first line says what is wrong with the checkpoint; the rest is background.
+        reason = str(exc).partition("\n")[0]
+        raise _InputError(f"could not load {args.ckpt_dir}: {reason}") from exc
     try:
         # `EngineConfig.__post_init__` always materializes a feature config, and
         # `ASREngine` then resolves it against the checkpoint's FeatureSpec — so
@@ -303,22 +350,27 @@ def _transcribe_locally(args: argparse.Namespace) -> List[Transcription]:
         sample_rate = cfg.feature_config.sample_rate
         audios = [_load_audio(p, sample_rate) for p in args.audio]
         want_words = "word" in (args.timestamp_granularities or ())
-        decoding = None
-        if (
-            args.language
-            or args.temperature
-            or args.prompt
-            or args.task != "transcribe"
-            or want_words
-        ):
-            decoding = DecodingOptions(
-                task=args.task if args.task != "transcribe" else None,
-                language=(args.language or "").split("-")[0].lower() or None,
-                temperature=args.temperature or 0.0,
-                prompt=args.prompt or None,
-                word_timestamps=want_words,
-            )
-        outputs = engine.transcribe_outputs(audios, streaming=False, decoding=decoding)
+        try:
+            decoding = None
+            if (
+                args.language
+                or args.temperature
+                or args.prompt
+                or args.task != "transcribe"
+                or want_words
+            ):
+                decoding = DecodingOptions(
+                    task=args.task if args.task != "transcribe" else None,
+                    language=(args.language or "").split("-")[0].lower() or None,
+                    temperature=args.temperature or 0.0,
+                    prompt=args.prompt or None,
+                    word_timestamps=want_words,
+                )
+            outputs = engine.transcribe_outputs(audios, streaming=False, decoding=decoding)
+        except ValueError as exc:
+            # An option out of range, or one this model cannot act on.  A request
+            # that fails after its admission comes back as an output instead.
+            raise _InputError(str(exc)) from exc
         return [
             Transcription(
                 text=o.text,
@@ -360,7 +412,10 @@ def _load_audio(path: str, sample_rate: int):
             "in-process transcription needs the audio extra: " 'pip install "oasr-server[audio]"'
         ) from exc
 
-    data, sr = sf.read(path, dtype="float32", always_2d=True)
+    try:
+        data, sr = sf.read(path, dtype="float32", always_2d=True)
+    except sf.LibsndfileError as exc:
+        raise _InputError(f"could not read {path}: {exc.error_string}") from exc
     mono = np.ascontiguousarray(data.mean(axis=1), dtype=np.float32)
     if sr != sample_rate:
         mono = soxr.resample(mono, sr, sample_rate, quality="HQ")
@@ -585,6 +640,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
+    except _InputError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     except OASRClientError as exc:
         hint = ""
         if exc.status is None:
