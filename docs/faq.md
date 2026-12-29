@@ -49,12 +49,12 @@ OASR serves seven architectures across five decoding paradigms:
 | Paraformer | non-autoregressive (CIF) | no | FunASR |
 | Qwen2-Audio | speech-LLM | no | Hugging Face |
 
-The test suite runs against these released checkpoints: `openai/whisper-tiny`,
-`nvidia/nemotron-3.5-asr-streaming-0.6b`, `Qwen/Qwen2-Audio-7B-Instruct`,
-`funasr/paraformer-zh`, the icefall LibriSpeech Zipformer CTC and
-pruned-transducer releases (offline and streaming), and WeNet's LibriSpeech
-U2++ Conformer. Other checkpoints of the same architectures load the same way.
-See [models.md](models.md).
+The test suite runs against these released checkpoints: Whisper tiny, large-v3,
+large-v3-turbo and distil-large-v3, `nvidia/nemotron-3.5-asr-streaming-0.6b`,
+`Qwen/Qwen2-Audio-7B-Instruct`, `funasr/paraformer-zh`, the icefall LibriSpeech
+Zipformer CTC and pruned-transducer releases (offline and streaming), and
+WeNet's LibriSpeech U2++ Conformer. Other checkpoints of the same architectures
+load the same way. See [models.md](models.md).
 
 ## Can OASR replace the OpenAI transcription API?
 
@@ -90,16 +90,18 @@ chunk by chunk, using a paged or fixed-slot cache, and concurrent streams are
 batched dynamically. An engine runs in one mode for its lifetime
 (`service_mode="streaming"` or `"offline"`; the default, `"auto"`, streams
 whenever the checkpoint and its decode family can). Clients connect over the
-`/v1/realtime` WebSocket, server-sent events, or gRPC bidirectional streaming
-(`oasr.speech.v1.Speech/StreamingRecognize`). From Python, use
+`/v1/realtime` WebSocket or gRPC bidirectional streaming
+(`oasr.speech.v1.Speech/StreamingRecognize`). Server-sent events
+(`stream=true`) belong to the upload routes of an offline engine: they return
+the text of a file as it is decoded. From Python, use
 `ASREngine.add_streaming_request`, `feed_chunk` and `step`. See
 [engine.md](engine.md) and [cache_manager.md](cache_manager.md).
 
 ## Which GPUs does OASR support?
 
 NVIDIA GPUs of compute capability 7.5 or newer: Turing (SM75) through
-Blackwell (SM100 and SM120), with fp16, bf16 and fp32 paths, on a driver that
-supports CUDA 13 (R580 or newer). CUDA kernels are compiled for the GPU on
+Blackwell (SM100, SM103 and SM120), with fp16, bf16 and fp32 paths, on a driver
+that supports CUDA 13 (R580 or newer). CUDA kernels are compiled for the GPU on
 first use, so no per-GPU build step is needed. Which operations have a fused
 kernel differs by generation:
 
@@ -162,21 +164,27 @@ export or engine-build step. See [kernels.md](kernels.md).
 
 ## How do I load a WeNet, icefall, FunASR or Hugging Face checkpoint?
 
-Pass the checkpoint directory, or a Hugging Face Hub repo id, as `ckpt_dir`.
+Pass the checkpoint directory, a Hugging Face Hub repo id, or a name from
+`oasr models --available`, as `ckpt_dir`.
 The format is detected automatically, and the tokenizer, feature frontend and
 decoding defaults are read from the checkpoint:
 
 ```python
+import soundfile as sf
 from oasr.engine import ASREngine, EngineConfig
 
 engine = ASREngine(EngineConfig(ckpt_dir="openai/whisper-tiny"))
-print(engine.transcribe_offline("audio.wav"))
+
+# A waveform, not a file name: mono float32 at the model's rate (16 kHz here)
+audio, rate = sf.read("audio.wav", dtype="float32")
+print(engine.transcribe_offline(audio, sample_rate=rate))
 ```
 
 `oasr-convert <src> <dst>` writes any supported checkpoint in OASR's native
 format (safetensors plus tokenizer assets). An icefall transducer directory is
-detected as Zipformer CTC, so load it with `architecture="transducer"`. See
-[checkpoints.md](checkpoints.md).
+detected as Zipformer CTC, so name it: `--architecture transducer` for
+`oasr-convert`, `architecture="transducer"` in Python. For the server, see
+[checkpoints.md](checkpoints.md#resolution-precedence).
 
 ## How is OASR different from WeNet, icefall, FunASR or NeMo?
 
@@ -214,16 +222,20 @@ family that cannot align refuses the request rather than estimating. Use
 ## Does OASR include voice activity detection (VAD)?
 
 Yes. VAD segments long audio at speech boundaries offline, and ends turns on
-silence when streaming. It can use a separate VAD model (Silero VAD v5,
-rebuilt on OASR's own layers) or, with no VAD model configured, the ASR
-model's own per-frame output. See [vad.md](vad.md).
+silence when streaming. Cutting audio needs a detector that hears it: Silero
+VAD v5, rebuilt on OASR's own layers, or the built-in energy detector, which
+needs no weights. Ending turns also works with no VAD model configured, from
+the ASR model's own per-frame output, on a CTC model. A streaming transducer
+needs one of the other two. See [vad.md](vad.md).
 
 ## Which languages does OASR support?
 
-The checkpoint decides. OASR adds no language limit of its own. Whisper and
-Qwen2-Audio checkpoints are multilingual, and Whisper accepts a `language` per
-request. Paraformer `paraformer-zh` is Mandarin Chinese, and the icefall and
-WeNet LibriSpeech releases are English.
+The checkpoint decides. OASR adds no language limit of its own. Whisper
+(except the English-only releases, such as distil-large-v3), Nemotron and
+Qwen2-Audio are multilingual. Whisper and Nemotron accept a `language` per
+request; without one, both work it out from the audio. Paraformer
+`paraformer-zh` is Mandarin Chinese, and the icefall and WeNet LibriSpeech
+releases are English.
 
 ## Does OASR support quantization?
 
@@ -267,10 +279,12 @@ OASR's kernels automatically. See the extension cookbook in
 
 ## Is OASR secure to expose on a network?
 
-Not on its own. `oasr-server` performs no authentication and does not
-terminate TLS. Run it on a private network or behind an authenticating,
-TLS-terminating reverse proxy, and set the request limits
-(`--max-audio-seconds`, `--max-audio-mib`, `--max-concurrent-decodes`). See
+Not on its own. `oasr-server` listens on the loopback until told otherwise. It
+has one optional API key (`OASR_API_KEY`), which every route but the health
+probes then asks for, no per-user access, and it does not terminate TLS. To
+serve other machines, set the key, put a TLS-terminating reverse proxy in front,
+and set the request limits (`--max-audio-seconds`, `--max-audio-mib`,
+`--max-concurrent-decodes`). See [deployment.md](deployment.md#access) and
 [SECURITY.md](../SECURITY.md).
 
 ## What license is OASR released under?

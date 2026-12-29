@@ -9,8 +9,9 @@ flag is in [serving.md](serving.md); this page is the order to think in.
 - **One server process per GPU.** One engine fills one GPU. `--gpus` starts a
   replica per device behind one pair of ports.
 - **One model and one mode per server.** A server is either offline (the upload
-  routes) or streaming (the realtime WebSocket and gRPC streams). Two models, or
-  both modes of one model, are two servers.
+  routes) or streaming (the realtime WebSocket and gRPC streams). Two models are
+  two servers. Both modes of one model are two replicas, which one launcher puts
+  at one address ([below](#several-gpus)).
 - **The server is not the edge.** It has one API key and no TLS. Encryption,
   per-user access and rate limits belong to a proxy in front of it.
 - **It exits when it cannot serve.** A GPU that no longer runs kernels takes the
@@ -65,10 +66,11 @@ docker run -d --gpus all -v /srv/oasr-aot:/aot:ro -e OASR_AOT_DIR=/aot \
   /srv/oasr-aot:/aot --entrypoint python IMAGE -m oasr.aot --out-dir /aot
   --arch ...`) is the simple way to get that.
 - **`OASR_DISABLE_JIT=1` makes it a contract.** Without it a module that was
-  not precompiled is compiled on first use, silently. With it the server
-  refuses to compile and the first request that needs such a module fails with
-  an error naming it. `oasr jit status --require-prebuilt` checks every module
-  before traffic does.
+  not precompiled is compiled on first use, and only the log says so. With it
+  the server refuses to compile: a module with no stand-in (below) fails the
+  first request that needs it, with an error naming it. `oasr jit status
+  --require-prebuilt` checks the modules before traffic does. It lists the
+  CuTe-DSL kernels too, and does not fail on them.
 - **`--arch` takes the compute capability:** `7.5` (T4), `8.0` (A100), `8.6`
   (A10G), `8.9` (L4, L40S), `9.0a` (H100), `10.0f` (B200), `12.0a` (RTX 50).
   Each is its own directory, so one mount serves a mixed fleet.
@@ -112,10 +114,12 @@ docker run -d --name asr --gpus all --restart=on-failure \
   `OASR_SERVED_MODEL_NAME=whisper,large-v3`. For the `KEY=VALUE` flags
   (`--decode-option`, `--vad-option`, `--quantization-option`) a comma ends a
   pair only where another `KEY=` follows, so a value keeps its own commas:
-  `OASR_DECODE_OPTION=beam_size=8,blank_penalty=0.5`.
-- **With `--gpus`**, the replicas inherit the launcher's environment, apart
-  from the variables that make a launcher (`OASR_GPUS`,
-  `OASR_PROCESSES_PER_GPU`) and its two binds.
+  `OASR_DECODE_OPTION=beam_size=8,blank_penalty=0.5`. The sets of
+  `--replica-set` hold commas and spaces, so `OASR_REPLICA_SET` puts a `;`
+  between them.
+- **With `--gpus` or `--replica-set`**, the replicas inherit the launcher's
+  environment, apart from the variables that make a launcher (`OASR_GPUS`,
+  `OASR_PROCESSES_PER_GPU`, `OASR_REPLICA_SET`) and its two binds.
 - These are the server's flags only. The variables that switch a kernel or an
   engine path (`OASR_ATTN_BACKEND` and the others in
   [Environment variables](environment.md)) are read by the engine itself and
@@ -146,8 +150,8 @@ The server speaks plain HTTP/1.1 and HTTP/2 (gRPC). Put a proxy in front for
 TLS. Four things a proxy gets wrong by default:
 
 1. **Upload size.** The server takes bodies up to `--max-audio-mib` (256 MiB).
-   A proxy's default limit is far smaller (nginx: 1 MiB), and the client sees
-   the proxy's `413`, not the server's.
+   A proxy's default limit is far smaller (nginx: 1 MiB), and the client gets
+   the proxy's `413` for an upload the server would have taken.
 2. **Buffering.** `stream=true` answers with server-sent events. A proxy that
    buffers responses delivers them all at the end.
 3. **WebSocket upgrade.** `/v1/realtime` is a WebSocket and needs the upgrade
@@ -163,7 +167,7 @@ Certificates are obtained and renewed automatically.
 ```
 asr.example.com {
     request_body {
-        max_size 256MB
+        max_size 256MiB
     }
     reverse_proxy 127.0.0.1:8080 {
         flush_interval -1
@@ -198,7 +202,7 @@ server {
         proxy_set_header Host $host;
         proxy_set_header Upgrade $http_upgrade;             # /v1/realtime
         proxy_set_header Connection $connection_upgrade;
-        proxy_request_buffering off;    # start decoding while the upload arrives
+        proxy_request_buffering off;    # pass an upload on as it arrives
         proxy_buffering off;            # stream=true (server-sent events)
         proxy_read_timeout 330s;        # above --request-timeout-secs and --stream-idle-timeout-secs
         proxy_send_timeout 330s;
@@ -310,8 +314,10 @@ What the chart does, and why:
 - **A stop that loses nothing.** `preStopSeconds` (5) keeps the pod serving
   while the Service stops sending to it, then SIGTERM drains the requests in
   flight; `terminationGracePeriodSeconds` (60) covers both.
-- **Configuration through the environment.** `config` takes any server flag by
-  its name: `--set config.max-batch-size=48` becomes `OASR_MAX_BATCH_SIZE`.
+- **Configuration through the environment.** `config` takes a server flag by
+  its name: `--set config.max-batch-size=48` becomes `OASR_MAX_BATCH_SIZE`. It
+  refuses the flags the chart sets itself (the model, the two binds, the key)
+  and the two that start a replica per GPU (`gpus`, `processes-per-gpu`).
 - **Optional scraping and autoscaling.** `metrics.serviceMonitor.enabled` adds
   a Prometheus Operator `ServiceMonitor`. `autoscaling.enabled` adds a KEDA
   `ScaledObject` on the server's own numbers: `metric: queue` scales on
@@ -356,10 +362,10 @@ lists all of them.
   asks for the key when one is set.
   [serving.md § What to alert on](serving.md#what-to-alert-on) names the
   signals.
-- **Logs** go to stderr; `--log-format json` writes one object per line. A
-  request's line carries the length of its transcript, **not its text**:
-  reading the logs is not reading what was said. `--log-transcripts` changes
-  that, for debugging.
+- **Logs** go to stdout, and the error a server exits with to stderr;
+  `--log-format json` writes one object per line. A request's line carries the
+  length of its transcript, **not its text**: reading the logs is not reading
+  what was said. `--log-transcripts` changes that, for debugging.
 - **`oasr_requests_failed_total{stage}`** rising while the server stays ready
   is failure isolation working: individual requests failed and the rest did
   not. `/readyz` going 503 is the engine itself.

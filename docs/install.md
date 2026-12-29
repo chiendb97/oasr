@@ -31,7 +31,7 @@ machine.
 | Ada: L4, L40S, RTX 40 | 89 | yes | CUTLASS | CUTLASS | no |
 | Hopper: H100, H200 | 90 | yes, a native Hopper kernel | native Hopper kernel | native Hopper kernel | yes |
 | Blackwell: B200, GB200, B300 | 100, 103 | no, PyTorch SDPA | CUTLASS (native on B200) | native Blackwell kernel | no |
-| Blackwell: RTX 50, RTX PRO 6000 | 120 | yes | CUTLASS | CUTLASS | yes |
+| Blackwell: RTX 50, RTX PRO 6000 | 120 | yes | CUTLASS | CUTLASS, a native Blackwell kernel on large batches | yes |
 
 Every row runs every model. What differs is how fast: without fused attention,
 masked attention goes through PyTorch with the mask materialized, and without
@@ -85,9 +85,9 @@ Extras:
 | Extra | Adds |
 |---|---|
 | `audio` | `soundfile`, `soxr`, `librosa`: reading audio files from Python |
-| `attention` | The CuTeDSL compiler behind one of the two fused-attention lanes |
-| `serving` | Client libraries the benchmark scripts use |
-| `wfst` | `k2`, for exporting a WFST decoding graph offline; never needed to decode |
+| `attention` | The CuTeDSL compiler behind one of the two fused-attention lanes. It is the default lane on Ampere, Ada and the RTX 50 series, and without it attention runs on PyTorch there |
+| `serving` | `httpx`, `websockets`: what `oasr transcribe` and `oasr.client` reach a server with, and the benchmark scripts |
+| `wfst` | `k2` and `kaldilm`, for building a WFST decoding graph and exporting it to the `.img` the decoder reads. Decoding with an `.img` needs neither; an `HLG.pt` given as `fst_path` is exported when the engine first uses it, which needs `k2` |
 | `kaldifeat` | The opt-in kaldifeat feature backend (compiles from source) |
 | `all` | `audio`, `attention` and `serving` |
 
@@ -106,7 +106,7 @@ machine whose toolchain is installed elsewhere is not reused.
 
 ## From source
 
-For development, or to build for one architecture:
+For development:
 
 ```bash
 git clone https://github.com/chiendb97/oasr.git && cd oasr
@@ -116,8 +116,8 @@ pip install -e ".[all]"
 ```
 
 This needs, beyond the list above: CMake 3.18 or newer, a Rust toolchain and
-`protobuf-compiler`. `CUDA_ARCHITECTURES="80;90" pip install -e .` builds the
-compiled extension for those architectures only.
+`protobuf-compiler`. The build compiles no GPU code, so there is no architecture
+to choose: the kernels are compiled for your GPU on first use, as with `pip`.
 
 Each [release](https://github.com/chiendb97/oasr/releases) also attaches
 `oasr-X.Y.Z-src.tar.gz`, which includes the CUTLASS headers that GitHub's own

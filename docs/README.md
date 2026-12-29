@@ -53,7 +53,7 @@ components, algorithms, interfaces and operation. **New here? Start with the
 | [cache_manager.md](cache_manager.md) | Streaming caches: `BlockPool`, `AttentionCacheManager`, `SlotStateCache`, `StreamContext` |
 | [ctc_decoder_gpu.md](ctc_decoder_gpu.md) | GPU CTC prefix beam search: algorithm, kernel pipeline, paged mode, streaming lifecycle |
 | [wfst_decoder_gpu.md](wfst_decoder_gpu.md) | In-tree GPU WFST beam search: k2-parity semantics, graph image, lazy-commit memory model |
-| [autotuning.md](autotuning.md) | `oasr.tune`: the `autotune()` API and the JSON cache format |
+| [autotuning.md](autotuning.md) | `oasr tune`: how the kernel for each shape is chosen from measurements, the database shipped per architecture and your own, the benchmark protocol, the cost model, the `autotune()` API |
 
 ## Operations
 

@@ -11,7 +11,7 @@ Browser ──HTTP / WebSocket──▶ server.py ──HTTP / WebSocket──�
 `server.py` serves the page **and** relays its API calls, so the browser only ever talks to a
 single origin. That is what keeps the setup to one command wherever `oasr-server` happens to
 run: nothing to configure for CORS, and `oasr-server` needs no network exposure of its own —
-which matters, because it has no authentication.
+which matters, because the page sends no API key, so the demo needs a server running without one.
 
 The page exercises the same HTTP API any client would:
 

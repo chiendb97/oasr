@@ -37,8 +37,9 @@ streaming, from one engine built on custom CUDA/CUTLASS kernels, and serves them
 - **A self-hosted, OpenAI-compatible speech-to-text API.** Clients of `/v1/audio/transcriptions`,
   including the official `openai` SDKs and plain `curl`, work after a base-URL change, with SRT/VTT
   subtitles, word timestamps and streamed output.
-- **Real-time streaming recognition.** Partial transcripts arrive over a WebSocket, server-sent
-  events or gRPC bidirectional streaming, with concurrent streams batched dynamically on the GPU.
+- **Real-time streaming recognition.** Partial transcripts arrive over a WebSocket or gRPC
+  bidirectional streaming, with concurrent streams batched dynamically on the GPU. An upload can
+  stream its transcript back as server-sent events.
 - **One server for models from many toolkits.** WeNet, icefall/k2, FunASR and Hugging Face
   checkpoints load as released, with no ONNX or TensorRT export step.
 - **Efficient GPU use.** Custom kernels, dynamic batching, CUDA-graph capture, paged caches, GPU
@@ -165,16 +166,13 @@ pip install "torch>=2.12,<2.13"
 # Editable install — kernels are JIT-compiled on first use
 pip install -e .
 
-# Target specific GPU architectures
-CUDA_ARCHITECTURES="80;86;90" pip install -e .
-
 # Optional extras
 pip install -e ".[all]"         # audio + hub + tokenizers + attention + serving
 pip install -e ".[audio]"       # soundfile, soxr, librosa
 pip install -e ".[kaldifeat]"   # the opt-in kaldifeat feature backend (compiles from source)
 pip install -e ".[attention]"   # CuTeDSL fused attention (SDPA fallback without it)
 pip install -e ".[serving]"     # client libs for the benchmark scripts
-pip install -e ".[wfst]"        # k2 — offline WFST graph export only, never at decode time
+pip install -e ".[wfst]"        # k2 — to build a WFST graph and export it; decoding an .img needs none
 
 # Optional: standalone server binary at rust/target/release/oasr-server
 cd rust && cargo build --release
@@ -265,23 +263,31 @@ stream and offline otherwise (Whisper, Paraformer, a speech-LLM); `engine.servic
 ### Offline transcription
 
 ```python
+import soundfile as sf             # soundfile and soxr: pip install "oasr-server[audio]"
+import soxr
 from oasr.engine import ASREngine, EngineConfig
 
 engine = ASREngine(EngineConfig(ckpt_dir="/path/to/checkpoint", service_mode="offline"))
 
+# The engine takes waveforms, not files: mono float32 at the model's sample rate
+def wav(path):
+    audio, rate = sf.read(path, dtype="float32", always_2d=True)
+    audio = audio.mean(axis=1)
+    return audio if rate == engine.sample_rate else soxr.resample(audio, rate, engine.sample_rate)
+
 # Single file
-text = engine.transcribe_offline("audio.wav")
+text = engine.transcribe_offline(wav("audio.wav"))
 
 # Batch — dynamic length-bucketed micro-batches
-texts = engine.transcribe_offline(["a.wav", "b.wav", "c.wav"])
+texts = engine.transcribe_offline([wav(p) for p in ("a.wav", "b.wav", "c.wav")])
 
 # Word timings and confidences (offline; the families that cannot align refuse)
 from oasr.engine import DecodingOptions
 
 (out,) = engine.transcribe_outputs(
-    [wav], streaming=False, decoding=DecodingOptions(word_timestamps=True)
+    [wav("audio.wav")], streaming=False, decoding=DecodingOptions(word_timestamps=True)
 )
-for w in out.words:
+for w in out.words or ():
     print(f"{w.start:6.2f}-{w.end:6.2f}  {w.confidence:.2f}  {w.word}")
 ```
 
@@ -292,8 +298,8 @@ from oasr.engine import ASREngine, EngineConfig
 
 engine = ASREngine(EngineConfig(ckpt_dir="/path/to/checkpoint", service_mode="streaming"))
 
-# Attached-audio streaming — chunk-by-chunk decode, paged KV cache
-texts = engine.transcribe(["a.wav", "b.wav", "c.wav"])
+# Attached-audio streaming — chunk-by-chunk decode, paged KV cache (`wav` as above)
+texts = engine.transcribe([wav(p) for p in ("a.wav", "b.wav", "c.wav")])
 
 # Real-time feed loop
 rid = engine.add_streaming_request()
@@ -354,8 +360,9 @@ oasr-server \
 | gRPC    | `oasr.speech.v1.Speech/StreamingRecognize`     | Bidi streaming (streaming mode).         |
 | gRPC    | `grpc.health.v1.Health/Check` and `Watch`      | Standard gRPC health checking.           |
 
-`oasr-server` has no authentication and does not terminate TLS. Keep it on a private network or
-behind a reverse proxy; see [`SECURITY.md`](SECURITY.md).
+`oasr-server` answers anyone who can reach it unless an API key is set (`OASR_API_KEY` or
+`--api-key`), and it does not terminate TLS. Keep it on a private network or behind a reverse
+proxy; see [`SECURITY.md`](SECURITY.md).
 
 ### Point an existing client at it
 
@@ -371,9 +378,9 @@ client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="unused")
 client.audio.transcriptions.create(model="whisper-1", file=open("meeting.mp3", "rb")).text
 ```
 
-Streaming has three transports: the `/v1/realtime` WebSocket (browsers and scripts), SSE via
-`stream=true`, and the gRPC `StreamingRecognize` RPC (lowest overhead).
-[`examples/web`](examples/web) is a browser client against the first.
+Streaming has three transports: the `/v1/realtime` WebSocket (browsers and scripts), the gRPC
+`StreamingRecognize` RPC (lowest overhead), and SSE via `stream=true`, for the transcript of an
+upload. [`examples/web`](examples/web) is a browser client against the first.
 
 ### gRPC streaming
 

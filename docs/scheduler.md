@@ -1,11 +1,12 @@
 # Scheduler
 
 The scheduler (`oasr/engine/scheduler.py`) is the admission-control and
-batching policy module of the ASR engine. Each engine `step()` calls
-`Scheduler.schedule()` exactly once; the returned `SchedulerOutput`
-specifies which offline requests should be forwarded as a batch this step,
-which streaming requests should be promoted from waiting to running, and
-which streaming requests are currently active.
+batching policy module of the ASR engine. An engine serves one mode, and that
+mode's executor asks the scheduler for work in its `step()`: `OfflineExecutor`
+calls `schedule_offline()`, which returns the offline requests to forward as one
+batch, and `StreamingExecutor` calls `schedule_streaming()`, which returns the
+streaming requests promoted from waiting to running and all that are currently
+active.
 
 ## 1. Purpose and Responsibilities
 
@@ -36,22 +37,22 @@ model.
         ▼                              ▼
   _streaming_waiting (deque)      _offline_waiting (deque)
         │                              │
-        │              schedule()      │
-        │       ┌──────────┴──────┐    │
-        │       │                 │    │
-        ▼       ▼                 ▼    ▼
-   admit()  build_offline_batch()      ─── forced flush gate
-        │       │                 │
-        ▼       ▼
-  _running   offline_batch
-  (OrderedDict<id, Request>)    (List[Request])
-
-  schedule() → SchedulerOutput {running_streams, newly_admitted, offline_batch}
+  schedule_streaming()            schedule_offline()
+        │                              │  promote_overdue()  ─── §4.5
+        ▼                              ▼
+  _admit_streaming()              BatchingPolicy.select_offline_batch()
+        │                              │
+        ▼                              ▼
+  _running                        batch (List[Request])
+  (OrderedDict<id, Request>)           │
+                                       ▼
+                                  split_offline_batch() → micro-batches
 ```
 
 `_streaming_waiting`, `_offline_waiting`, and `_running` are kept consistent
-via `_index: Dict[str, Request]` so `find_request(rid)` and `abort_request(rid)`
-are O(1) regardless of which queue the request is in.
+via `_index: Dict[str, Request]` so `find_request(rid)` is O(1) regardless of
+which queue the request is in. `abort_request(rid)` is O(1) for a running
+stream and scans the waiting queues for anything else.
 
 ## 3. Internal Structure
 
@@ -62,8 +63,10 @@ are O(1) regardless of which queue the request is in.
 | `_streaming_waiting` | `Deque[Request]` | Streaming requests not yet admitted. Priority-aware insertion; FIFO within the same priority (§4.4). |
 | `_offline_waiting` | `Deque[Request]` | Offline requests awaiting a batched forward pass. |
 | `_running` | `OrderedDict[str, Request]` | Admitted streaming requests with allocated KV cache. Iteration order = admission order. |
-| `_index` | `Dict[str, Request]` | O(1) lookup across all three queues. Kept in sync on every add / finish / abort. |
+| `_index` | `Dict[str, Request]` | O(1) lookup across all three queues. Kept in sync on every add / offline selection / finish / abort: an offline request leaves it when it is selected. |
 | `_next_stream_id` | `int` | Monotonic stream ID counter assigned during streaming admission. |
+| `_offline_promote_at` | `float` | When the offline wait bound next has work (§4.5). |
+| `_batching_policy`, `_partition_policy` | `BatchingPolicy`, `PartitionPolicy` | The configured policies from `oasr/engine/batching/`: which offline requests form a batch, and how it splits into micro-batches. |
 
 ### `SchedulerOutput`
 
@@ -71,34 +74,46 @@ are O(1) regardless of which queue the request is in.
 @dataclass
 class SchedulerOutput:
     running_streams: List[Request]   # all currently-active streaming requests
-    newly_admitted:  List[Request]   # promoted to RUNNING this step
+    newly_admitted:  List[Request]   # promoted to RUNNING, offline batch included
     offline_batch:   List[Request]   # one length-bucketed offline batch
 ```
 
-The engine's step loop reads:
+`schedule()` returns it, for tests that drive both queues through one
+scheduler. The executors call the two halves:
 
-- `offline_batch` → forwarded through `OfflineExecutor.run` and finalised.
-- `newly_admitted` (streaming subset) → `ModelRunner.allocate_stream`.
-- `running_streams` → drives the per-step fbank-extract / forward / decode
-  passes; the engine, not the scheduler, decides per request whether to
-  run feature extraction, an encoder chunk, or finalisation.
+- `schedule_offline()` → the batch `OfflineExecutor` splits into
+  micro-batches, forwards and finalises.
+- `schedule_streaming()` → `(newly_admitted, running_streams)`.
+  `StreamingExecutor` allocates caches for the first
+  (`ModelRunner.allocate_streams`) and drives the second through the per-step
+  fbank-extract / forward / decode passes; the executor, not the scheduler,
+  decides per request whether to run feature extraction, an encoder chunk, or
+  finalisation.
 
 ## 4. Core Algorithms
 
-### 4.1 Offline batching: `_build_offline_batch`
+### 4.1 Offline batching: `schedule_offline`
+
+`schedule_offline(limit, backlog)` moves overdue requests to the head of the
+queue, then hands it to the `BatchingPolicy` registered under
+`schedule_policy`. `limit` is the executor's own cap for the call: the decode
+slots and KV budget an autoregressive family has left, the width it backs off to
+after an out-of-memory batch, or the pipeline share below. The two steps in one
+listing:
 
 ```
 q = _offline_waiting
-if q empty: return []
-cap = max(1, max_batch_size)
-policy = config.schedule_policy
+if now >= _offline_promote_at:               # §4.5: only when the bound has work
+    _offline_promote_at = promote_overdue(q) # overdue requests to the head
 
-if now >= promote_at:                        # §4.5: only when the bound has work
-    promote_at = promote_overdue(q)          # overdue requests to the head
+if q empty: return []
+cap = max(1, min(max_batch_size, limit))
+policy = config.schedule_policy
 force_flush = q[0].waited_for >= max_wait_time
+cost(r) = r.num_frames                       # a fixed-window frontend: the window
 
 if policy == "fcfs":
-    return [popleft() up to cap]
+    batch = [popleft() up to cap]
 
 if policy == "window":                       # the default; see §4.1.1
     window = up to cap * length_window_factor requests from the head:
@@ -107,36 +122,39 @@ if policy == "window":                       # the default; see §4.1.1
     q[0] and pass the guards below (and max_batch_frames), take the one
     with the least padding (max_len * cap - sum_len); if none passes,
     cap -= 1 and look again (the anchor alone always ships)
-    return that run, in arrival order
+    batch = that run, in arrival order
 
 if policy == "sjf" and not force_flush:
-    sort q by (priority, num_frames)        # ascending length
+    sort q by (priority, num_frames)         # ascending length
 
-# "bucket" and "sjf" share length-aware selection:
-anchor = q.popleft()                         # oldest (or shortest if SJF)
-batch  = [anchor]
-min_len, max_len = anchor.num_frames, anchor.num_frames
+if policy in ("bucket", "sjf"):              # length-aware selection
+    anchor = q.popleft()                     # oldest (or shortest if SJF)
+    batch  = [anchor]
+    min_len = max_len = cost(anchor)
 
-if force_flush:
-    return _fill_batch_fifo(batch, q, cap)   # strict FIFO refill
+    if force_flush:
+        fill_batch_fifo(batch, q, cap)       # strict FIFO refill, no guards
+    else:
+        for cand in q, until len(batch) == cap:
+            new_min = min(min_len, cost(cand))
+            new_max = max(max_len, cost(cand))
+            padded  = new_max * (len(batch) + 1)
+            useful  = sum(cost(r) for r in batch) + cost(cand)
 
-for cand in q:
-    new_min = min(min_len, cand.num_frames)
-    new_max = max(max_len, cand.num_frames)
+            # bucket guard: shortest / longest row of the batch
+            if length_bucket_ratio > 0 and new_min/new_max < length_bucket_ratio:
+                continue
+            # padded-frame budget
+            if max_batch_frames is not None and padded > max_batch_frames:
+                continue
+            # pad-waste guard: reject if padded/useful would exceed max_offline_pad_ratio
+            if max_offline_pad_ratio > 0 and padded/useful > max_offline_pad_ratio:
+                continue
 
-    # bucket guard: candidates within length_bucket_ratio of anchor
-    if length_bucket_ratio > 0 and new_min/new_max < length_bucket_ratio:
-        continue
-    # pad-waste guard: reject if padded/useful would exceed max_offline_pad_ratio
-    useful = sum(r.num_frames for r in batch) + cand.num_frames
-    padded = new_max * (len(batch) + 1)
-    if max_offline_pad_ratio > 0 and padded/useful > max_offline_pad_ratio:
-        continue
+            batch.append(cand)
+            min_len, max_len = new_min, new_max
 
-    batch.append(cand)
-    min_len, max_len = new_min, new_max
-    if len(batch) == cap: break
-return batch
+return snap_offline_batch(batch)             # every policy: preferred sizes, §4.6
 ```
 
 Two independent guards bound padded-compute waste, in every length-aware
@@ -165,14 +183,15 @@ policy (`"window"`, `"bucket"`, `"sjf"`):
 
   A configured `max_offline_pad_ratio` tighter than it is kept. `None` turns
   it off.
-- **Neither guard applies under sequence packing.** When the packed forward
+- **Neither padding ratio applies under sequence packing.** When the packed forward
   serves the engine (`enable_sequence_packing`, a family that reads log-probs or
   decodes the hidden states in one shot, an encoder that packs), no layer computes a padded frame, so the engine switches the
   scheduler to padding-free selection (`Scheduler.set_offline_padding_free`):
   the policy sees `max_offline_pad_ratio = 0` and no backlog guard, and a batch
   is as wide as `max_batch_size`, the partitioner's `max_packed_frames` and the
-  pipeline share below allow. `max_batch_frames` and every other bound still
-  apply, and the policy reads the rest of the configuration live.
+  pipeline share below allow. `length_bucket_ratio`, `max_batch_frames` and every
+  other bound still apply, and the policy reads the rest of the configuration
+  live.
 - **A packed selection takes its share of the pipeline.** The pipelined offline
   tick forwards the batch staged last tick, stages the next and collects the one
   before, so a closed loop's requests sit in three groups that move up a stage
@@ -237,8 +256,9 @@ may narrow batches the host could have run for free. Measure both settings
 before relying on them for another architecture.
 
 The scheduler passes the guard (a `PadGuard`) only to a policy that declares
-`takes_pad_guard`. The three length-aware built-ins declare it. `"fcfs"` and a
-policy that does not declare it keep their own guard at every load.
+`takes_pad_guard`. The three length-aware built-ins declare it. `"fcfs"` has no
+padding guard, and a policy that does not declare it keeps its own at every
+load.
 
 #### 4.1.1 Why `"window"` is the default
 
@@ -258,18 +278,20 @@ choosing the least-padded length-run of `max_batch_size` that contains it:
   needs no flush to guarantee progress, and a request can be passed over only
   while it is still inside the window;
 - **a no-op below capacity** — with fewer than `max_batch_size` requests
-  waiting there is nothing to choose, so light load sees FIFO exactly;
+  waiting there is nothing to choose, so light load sees FIFO unless a guard
+  below narrows the batch;
 - **one priority class at a time** — the window is the best class waiting,
   plus any request that has waited out `max_wait_time`, whatever its class.
 
 With the default factor of 4 the padding falls to ~1.11× (simulated on 2048
-LJSpeech arrivals; no request delayed more than 8 batches). The accuracy gate's
-five offline entries are error-for-error identical under it. `max_batch_frames`,
-`max_offline_pad_ratio` (or `max_offline_pad_ratio_backlogged`, under a backlog)
-and `length_bucket_ratio` bound its runs as they bound the other policies'
-batches: a run that breaks one is not a candidate, and the batch narrows until one
-fits. Below the backlog threshold none of them changes a batch on the LJSpeech
-benchmark workloads at their defaults.
+LJSpeech arrivals; no request delayed more than 8 batches). The five offline
+entries the accuracy gate had when this was measured were error-for-error
+identical under it. `max_batch_frames`, `max_offline_pad_ratio` (or
+`max_offline_pad_ratio_backlogged`, under a backlog) and `length_bucket_ratio`
+bound its runs as they bound the other policies' batches: a run that breaks one
+is not a candidate, and the batch narrows until one fits. Below the backlog
+threshold none of them changes a batch on the LJSpeech benchmark workloads at
+their defaults.
 
 ### 4.2 Streaming admission: `_admit_streaming`
 
@@ -298,23 +320,23 @@ return admitted
 
 ### 4.3 Heterogeneous-offset batching
 
-`_forward_batched_paged` (in `oasr/engine/model_runner.py`) uses PyTorch
-**FlexAttention** over the paged KV pool. FlexAttention accepts a
-`block_mask` built from each stream's `cache_seqlens` and a `score_mod`
-that adds the Conformer rel-pos bias `matrix_bd / sqrt(d_k)`. Because
-both per-stream lengths and per-stream pos_emb are expressed inside the
-fused kernel, streams with **different** `(offset, cache_seqlens)`
-batch into a single forward — there is no cohort-admit gate.
+`PagedStreamingBackend._forward_batched_paged` (in
+`oasr/engine/streaming_backend/paged.py`) runs one encoder forward over every
+stream that has a full window. Its attention is `oasr.fmha` over the paged KV
+pool: the kernel finds each row's pages through `block_table`, masks the keys
+past that row's own length, and adds the Conformer rel-pos bias
+`matrix_bd / sqrt(d_k)`. Because both per-stream lengths and per-stream
+positions are inputs of that one call, streams with **different**
+`(offset, cache_seqlens)` batch into a single forward — there is no
+cohort-admit gate.
 
 Practical consequences:
 
-- New requests join an in-flight pool at any time. The "freed slot is
-  filled immediately" behaviour — previously available only with
-  `streaming_cohort_admit=False` — is now the default for *all*
-  policies.
-- `streaming_cohort_admit=True` no longer gates admission on
-  `offset == 0`; it only sorts the waiting queue by length so each
-  batched forward sees length-similar utterances (less padded-compute
+- New requests join an in-flight pool at any time: the next step fills a
+  freed slot under every policy, unless `preferred_batch_size` holds it
+  back (§4.6).
+- `streaming_cohort_admit=True` only sorts the waiting queue by length so
+  each batched forward sees length-similar utterances (less padded-compute
   waste from a single very-long stream stretching the chunk-attention
   context for the rest of the cohort).
 - That sort is bounded by `max_wait_time`, like every offline policy. A
@@ -323,9 +345,11 @@ Practical consequences:
   stream that had waited longest came last: once more streams waited than
   there were free slots, every newer arrival overtook it on every tick
   and its backlog grew for as long as the load lasted.
-- The encoder's positional embedding is built per-stream when offsets
-  differ (`RelPositionalEncoding.position_encoding(offsets_tensor, …)`),
-  collapsing to broadcast when they happen to match.
+- A row's keys start at position `offset - cache_seqlens`, which is 0 until
+  the stream has evicted history. A pool that never evicts therefore shares
+  one position table across the batch, whatever the offsets. With bounded or
+  recycled history the encoder builds one per stream
+  (`RelPositionalEncoding.position_encoding` with a `(B,)` tensor of starts).
 
 ### 4.4 Priority handling
 
@@ -379,16 +403,21 @@ place: removing a request never does, and while the head is overdue every
 policy leaves what it does not take in order (the `BatchingPolicy` contract;
 `sjf` sorts only when nothing is overdue).
 
-When the oldest offline request has been waiting too long:
+When the oldest offline request has been waiting too long, `"bucket"` and
+`"sjf"`:
 
 - Skip the SJF re-sort (it would push this request back).
 - Skip bucket and pad-waste guards — fill the batch via FIFO from the
   current head.
 
-This guarantees that under sustained heavy load no request waits longer
-than ~`max_wait_time + step_duration`. The default `max_wait_time=0.2s`
-keeps p99 latency bounded while still letting normal-load batches
-collect ideal length-similar peers.
+`"window"` keeps its guards, because its anchor is that head and always ships
+(§4.1.1). Every policy skips the preferred-size trim (§4.6).
+
+This guarantees that once a request is overdue, the one that has waited
+longest is in the next batch, whatever its length or priority. It does not
+bound the wait itself: under overload a request still waits for the overdue
+ones ahead of it. The default `max_wait_time=0.2s` keeps that point early
+while still letting normal-load batches collect ideal length-similar peers.
 
 ### 4.6 Preferred batch sizes (Triton-style)
 
@@ -408,10 +437,11 @@ if n_admit == 0:
     if oldest waiting >= max_wait_time: n_admit = n_avail   # force-flush
     else: n_admit = 0
 
-# Offline batch (applied after _build_offline_batch finishes):
-target = largest preferred <= len(batch)
-if target == 0 and not force_flush: requeue everything, return []
-if target < len(batch):           requeue overflow to head of queue
+# Offline batch (snap_offline_batch, the last step of every built-in policy):
+if force_flush: return batch
+target = largest preferred <= len(batch)            # 0 if below min preferred
+if target == 0:          requeue everything, return []
+if target < len(batch):  requeue overflow to head of queue
 ```
 
 `max_wait_time` is the escape valve: when no preferred grouping is
@@ -422,43 +452,46 @@ deadline outranks the size constraint.
 
 When set, `preferred_batch_size` also:
 
-- Drives the encoder CUDA-Graph pre-warm in `ASREngine.__init__`
-  (`ModelRunner.prewarm_encoder_graphs(...)`) so the first real chunk at
-  each preferred B replays a captured graph instead of paying capture
-  latency on the request path.
-- Defaults `feature_graph_batch_buckets` to the same list, so the
-  encoder graph cache and the feature graph cache share one B ladder.
+- Sets the widths an offline engine warms up in `ASREngine.__init__`
+  (`_prewarm_offline`, one silent batch per value), and the batch widths its
+  encoder graphs are captured at unless `offline_graph_batch_buckets` is set,
+  so a preferred batch is never padded up to a wider graph. A streaming
+  engine takes its pre-warm widths from its graph batch ladder instead.
+- Defaults `feature_graph_batch_buckets` to the same list: the widths a streaming
+  engine captures its feature graphs at under `use_feature_cuda_graphs`.
 - Snaps `Scheduler.split_offline_batch` to the preferred sizes — each
   micro-batch is the largest preferred value `<= remaining`, falling
-  back to the remainder for the (rare) trailing odd chunk.
+  back to the remainder for the (rare) trailing odd chunk. Under
+  `max_batch_frames` or sequence packing the split follows that frame budget
+  instead.
 
 ## 5. Data Flow
 
 ```
-                add_request                 step()
-                     │                        │
-                     ▼                        ▼
-              ┌──────────────┐         ┌─────────────┐
-   streaming → _streaming_w │         │ schedule()  │
-   offline   → _offline_w   │ ──────▶ │             │
-              │ _running    │         │             │
-              │ _index      │         └──────┬──────┘
-              └──────────────┘                │
-                                              ▼
-                                      SchedulerOutput
-                                              │
-                                              ▼
-                                  ┌─────────────────────┐
-                                  │  Engine step loop   │
-                                  │  (allocate / fbank / │
-                                  │   forward / decode) │
-                                  └──────────┬──────────┘
-                                             │
-                                             ▼
-                              finish_request | abort_request
-                                             │
-                                             ▼
-                                   _running.pop, _index.pop
+                 add_request                    step()
+                     │                            │
+                     ▼                            ▼
+          ┌─────────────────────┐     ┌───────────────────────┐
+streaming → _streaming_waiting  │     │ schedule_streaming()  │
+offline   → _offline_waiting    │ ──▶ │          or           │
+          │ _running            │     │ schedule_offline()    │
+          │ _index              │     └───────────┬───────────┘
+          └─────────────────────┘                 │
+                                                  ▼
+                              newly_admitted, running_streams  or  batch
+                                                  │
+                                                  ▼
+                                      ┌───────────────────────┐
+                                      │     Executor step     │
+                                      │  (allocate / fbank /  │
+                                      │   forward / decode)   │
+                                      └───────────┬───────────┘
+                                                  │
+                                                  ▼
+                              finish_request (streaming) | abort_request
+                                                  │
+                                                  ▼
+                                       _running.pop, _index.pop
 ```
 
 ## 6. Configuration Options
@@ -467,25 +500,28 @@ All scheduler-relevant knobs live on `EngineConfig`:
 
 | Option | Default | Effect |
 |--------|---------|--------|
-| `max_batch_size` | 32 | Encoder forward batch size — caps the running streaming pool **and** is the GPU forward width of the offline batch. Offline admission per step is capped at `max_batch_size` (one length-bucketed batch per `step()`). Remains the hard cap on resources when `preferred_batch_size` is set. |
-| `preferred_batch_size` | `None` | Triton-style preferred B values. When set, streaming admission and offline batch construction snap to one of these sizes; `max_wait_time` is the escape valve. Also drives encoder CUDA-Graph pre-warm and defaults `feature_graph_batch_buckets`. All values must be `<= max_batch_size`. `None` keeps the legacy "admit greedily" behaviour. |
+| `max_batch_size` | 32 | Encoder forward batch size — caps the running streaming pool **and** is the GPU forward width of the offline batch. An offline selection is capped at `max_batch_size` rows. Remains the hard cap on resources when `preferred_batch_size` is set. |
+| `preferred_batch_size` | `None` | Triton-style preferred B values. When set, streaming admission and offline batch construction snap to one of these sizes; `max_wait_time` is the escape valve. Also sets the offline warm-up and encoder-graph batch widths and defaults `feature_graph_batch_buckets` (§4.6). All values must be `<= max_batch_size`. `None` admits greedily. |
 | `length_bucket_ratio` | 0.0 | Soft floor on `min_len/max_len` inside a bucket. `0` disables. |
 | `max_offline_pad_ratio` | 4.0 | Hard cap on `(max_len × B) / sum_len`. `0` disables. |
 | `max_offline_pad_ratio_backlogged` | 1.25 | The same cap while `offline_backlog_requests` offline requests are held, for a batch padded past `offline_backlog_pad_free_frames`, when it is tighter (§4.1). `None` keeps `max_offline_pad_ratio` at every load. |
 | `offline_backlog_requests` | 32 | Offline requests held (waiting, selected, in the forward or its read-back, and still in a front-end's intake) from which `max_offline_pad_ratio_backlogged` applies. |
 | `offline_backlog_pad_free_frames` | 32768 | Under a backlog, a selection whose batch under `max_offline_pad_ratio` pads to at most this many frames (width × longest row) ships it: a forward that small is host-bound. Past it, the selection narrows to `max_offline_pad_ratio_backlogged`. `None` narrows every selection under a backlog. |
+| `max_batch_frames` | `None` | Cap on `max_len × B`, in feature frames before subsampling, for a selected batch and for each micro-batch of the split. A request longer than it runs alone. `"fcfs"` applies it in the split only. `None` disables. |
+| `enable_sequence_packing` | `False` | Offline: each micro-batch runs as one gapless row, the padding ratios above do not apply (§4.1), and the split follows `max_packed_frames`. |
+| `max_packed_frames` | 8192 | Encoder frames (after subsampling) in one packed micro-batch. |
 | `max_wait_time` | 0.2 s | Starvation bound: oldest offline request triggers forced flush, and a streaming request waiting this long is admitted ahead of the length-sorted rest. |
-| `schedule_policy` | `"window"` | One of `"fcfs"`, `"window"`, `"bucket"`, `"sjf"`. |
+| `schedule_policy` | `"window"` | One of `"fcfs"`, `"window"`, `"bucket"`, `"sjf"`, or a registered one (§10). It selects offline batches; streaming admission reads it only for `"sjf"` (§4.2). |
 | `length_window_factor` | 4 | `"window"`: batches are chosen from the oldest `max_batch_size × factor` requests. Larger removes more padding and reorders more. |
-| `streaming_cohort_admit` | `True` | Length-bucket the waiting queue before admission so each batched paged forward sees length-similar utterances; streams past `max_wait_time` go first, oldest first. **No longer gates on offset alignment** (FlexAttention handles per-stream `cache_seqlens` natively). |
+| `streaming_cohort_admit` | `True` | Length-bucket the waiting queue before admission so each batched paged forward sees length-similar utterances; streams past `max_wait_time` go first, oldest first. It does not gate on offset alignment (§4.3). `False` admits by priority, then arrival, unless `schedule_policy="sjf"`. |
 
 ### Choosing a policy
 
 | Workload | Recommended policy |
 |----------|-------------------|
-| Ordering matters (live transcription, real-time pipelines) | `fcfs` |
+| Ordering matters (real-time pipelines) | `fcfs`; for streams, `streaming_cohort_admit=False` |
 | Mixed length, throughput-sensitive (default) | `window` |
-| Anchor plus first-fit peers from the whole queue (the previous default) | `bucket` |
+| Anchor plus first-fit peers from the whole queue | `bucket` |
 | Heavy backlog of mixed lengths, latency-tolerant for outliers | `sjf` |
 
 `sjf` can starve long requests indefinitely without `max_wait_time` —
@@ -498,28 +534,32 @@ The scheduler is owned by `ASREngine`; users do not construct it
 directly. Direct interaction is mostly useful in tests or in a custom
 engine.
 
-### 7.1 Inside the engine step loop
+### 7.1 Inside the executors' steps
 
 ```python
-sched: SchedulerOutput = self._scheduler.schedule()
+# StreamingExecutor.step
+newly_admitted, running = self._scheduler.schedule_streaming()
+if newly_admitted:
+    self._open_streams(newly_admitted, outputs)   # caches, decoder state, VAD
+# ... extract, forward and decode `running`; then, for each stream that ended:
+self._scheduler.finish_request(req.request_id)
 
-for req in sched.newly_admitted:
-    if req.streaming:
-        self._model_runner.allocate_stream(req)
-
-if sched.offline_batch:
-    outputs.extend(self._run_offline_batch(sched.offline_batch))
-
-for req in sched.running_streams:
-    # extract, forward, decode, finalise...
+# OfflineExecutor
+batch = self._scheduler.schedule_offline(limit=limit, backlog=self._offline_backlog())
+chunks, orig_indices = self._scheduler.split_offline_batch(batch)
+# ... collate, forward and decode each chunk; orig_indices restores arrival order
 ```
 
 ### 7.2 Aborting a request
 
+`ASREngine.abort_request(rid)` reaches a request wherever it is held. For a
+stream it ends in:
+
 ```python
-req = engine._scheduler.abort_request(rid)
-if req is not None and req.stream_context is not None:
-    engine._model_runner.free_stream(req)
+req = self._scheduler.abort_request(request_id)
+if req is not None and req.stream_id is not None:   # it had been admitted
+    self._op.free_session(req)                      # decoder state
+    self._mr.free_stream(req)                       # encoder caches
 ```
 
 ### 7.3 Looking up a request by id (e.g. for `feed_chunk`)
@@ -527,8 +567,8 @@ if req is not None and req.stream_context is not None:
 ```python
 req = self._scheduler.find_request(request_id)   # O(1)
 if req is None:
-    raise KeyError(f"unknown or finished request_id {request_id!r}")
-self._input_processor.append_streaming_chunk(req, chunk, is_last=is_last)
+    raise KeyError(f"feed_chunk: unknown or finished request_id {request_id!r}")
+self._inp.append_streaming_chunk(req, chunk, is_last=is_last)
 ```
 
 ### 7.4 Custom direct usage (test scenarios)
@@ -540,8 +580,9 @@ for r in requests:
 
 while sched.has_pending():
     out = sched.schedule()
-    # ... drive forward, then mark finished:
-    for req in finished:
+    # ... drive the forward, then retire the streams that finished.  An offline
+    # request has already left the scheduler: it does when it is selected.
+    for req in finished_streams:
         sched.finish_request(req.request_id)
 ```
 
@@ -551,11 +592,11 @@ while sched.has_pending():
 |-----------|-----------|
 | `finish_request(rid)` for an id not in `_running` | `KeyError` from `OrderedDict.pop`. The engine ensures finishes only target running streams. |
 | `abort_request(rid)` for an unknown id | Returns `None` — caller decides whether to raise. |
-| Empty waiting queues | `schedule()` returns an empty `SchedulerOutput` (no offline batch, no admissions). `running_streams` may still be non-empty. |
+| Empty waiting queues | `schedule_offline()` returns `[]` and `schedule_streaming()` admits nothing. `running_streams` may still be non-empty. |
 | `max_batch_size == len(_running)` | No streaming admission this step (`budget <= 0`). |
-| Cohort-admit gate blocking | Empty `newly_admitted` list with non-zero waiting queue — recover when running pool drains. |
-| `length_bucket_ratio=0` and `max_offline_pad_ratio=0` | Effectively disables bucketing; behaves like FCFS within each step but still respects cap. |
-| Forced flush fires | All bucket guards skipped; the resulting batch may be highly padded. |
+| No preferred size reachable (§4.6) | Nothing is admitted or selected although requests wait — until more arrive or the oldest has waited `max_wait_time`. |
+| `length_bucket_ratio=0` and `max_offline_pad_ratio=0` | `"bucket"` then behaves like FCFS within each selection but still respects cap. Under a backlog `max_offline_pad_ratio_backlogged` still applies unless it is `None`. |
+| Forced flush fires | `"bucket"` and `"sjf"` skip every guard; the resulting batch may be highly padded. `"window"` keeps them. |
 | Priority insert into already long queue | O(N) walk from the back, but only when priorities differ. |
 | Negative `priority` | Clamped to `0` by `Request`. |
 
@@ -571,34 +612,43 @@ while sched.has_pending():
    (§4.5): once per burst of one class, not once per selection. Unsorted
    streaming admission runs it every time; SJF and cohort admission add one
    O(N log N) sort.
-3. **`find_request` / `abort_request` are O(1)** thanks to `_index`.
+3. **`find_request` is O(1)** thanks to `_index`, and so is `abort_request`
+   for a running stream. Aborting a waiting request scans the queues.
 4. **No GPU work.** The scheduler is pure Python on dataclasses; it is
-   rarely the bottleneck. Profile with NVTX (`engine.step → schedule`)
-   to confirm.
-5. **Cohort admission trades latency for throughput.** On backlog
-   workloads it is a large throughput win, because
-   `_forward_batched_paged` can take the full `B` path on every step.
-   On low-concurrency or interactive workloads it adds idle time at
-   cohort boundaries — measure both on your traffic before deciding.
-6. **Offline admission is one `max_batch_size` batch per step.**
-   The scheduler admits a single length-bucketed batch of up to
-   `max_batch_size` requests, which `OfflineExecutor` runs as one offline
-   forward (GPU fbank → forward → decode). For larger batches, raise
-   `max_batch_size`.
+   rarely the bottleneck. Profile a streaming engine with NVTX
+   (`engine.step → streaming.schedule`) to confirm; an offline selection has
+   no range of its own.
+5. **Cohort admission is an order, not a wait.** It decides which waiting
+   streams take the free slots, so it matters only when more wait than there
+   are slots. It then groups streams of similar length, and can hold a longer
+   one back for up to `max_wait_time`.
+6. **An offline selection is one batch of at most `max_batch_size`.**
+   `OfflineExecutor` runs it as one offline forward (GPU fbank → forward →
+   decode), or as one per micro-batch where `split_offline_batch` divides it
+   (preferred sizes, `max_batch_frames`, sequence packing). For larger
+   batches, raise `max_batch_size`.
 
 ## 10. Extension Points
 
-- **Custom policy.** Add a new `schedule_policy` value and branch in
-  `_build_offline_batch` / `_admit_streaming`. Keep the `force_flush`
-  invariant so starvation stays bounded.
+- **Custom policy.** Subclass `BatchingPolicy`, implement
+  `select_offline_batch(queue, config, limit)`, and register it with
+  `@register_batching_policy("<name>")` (`oasr/engine/batching/`); that name is
+  then a `schedule_policy` value. An unregistered name raises
+  `NotImplementedError` when the engine is built. Keep the queue in order while
+  its head is overdue (§4.5) so starvation stays bounded. A package outside
+  the repository registers through the `oasr.batching` entry-point group. The
+  split has its own base, `PartitionPolicy`; which one runs follows from
+  `enable_sequence_packing` and `max_batch_frames`, not from a name.
 - **Custom priorities.** Replace `_insert_ordered` with a heap if you
   need many priority levels and large queues. Keep the `_index`
-  invariant — `feed_chunk` depends on it.
+  invariant — `feed_chunk` depends on it — and hand the batching policies a
+  deque in priority order, which is what they read.
 - **Multi-tenant fairness.** Add a per-tenant `Request` field and group
   the offline batch by tenant before length bucketing. Cohort admission
   could be scoped per tenant similarly.
-- **Preemption.** The current scheduler has no preempt path: if the
-  block pool runs out, the engine fails. A real preemption policy would
+- **Preemption.** The current scheduler has no preempt path for streams: one
+  that has used its share of the block pool is finalized with
+  `finish_reason="length"`. A real preemption policy would
   swap a low-priority running stream out of `_running`, free its
   blocks, and reinsert it into `_streaming_waiting` — implementable
   here without touching the engine if you also expose a hook for
@@ -608,10 +658,14 @@ while sched.has_pending():
 
 ```text
 add_request(req)        # route to streaming/offline waiting queue
-schedule() → output     # one-step decision
+schedule_offline(limit=None, backlog=0)   # select one batch, drop it from index
+split_offline_batch(batch)                # → (micro-batches, original indices)
+schedule_streaming()                      # → (newly_admitted, running)
+schedule() → output     # both halves in one call (tests)
 finish_request(rid)     # running → finished, drop from index
 abort_request(rid)      # remove from any queue, return req or None
 find_request(rid)       # O(1) lookup across all queues
-has_pending()           # any waiting or running? (engine loop guard)
+has_pending()           # any waiting or running?
+oldest_offline_wait()   # seconds, or None when no offline request waits
 num_waiting / num_waiting_streaming / num_waiting_offline / num_running
 ```

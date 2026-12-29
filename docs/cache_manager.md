@@ -5,7 +5,8 @@ for chunk-by-chunk Conformer inference: paged attention KV cache, fixed-size
 CNN left-context cache, and per-stream CTC decoder state. It is the
 foundation that lets the engine run many concurrent streaming requests on a
 single shared GPU memory pool without tearing down or re-allocating buffers
-between chunks.
+between chunks. The fixed-extent state of the other streaming encoders and the
+decoder KV of the autoregressive families live here too (§10).
 
 ## 1. Purpose and Responsibilities
 
@@ -16,62 +17,68 @@ The cache manager exists to:
 2. **Page** the attention KV cache so that a fixed pool of physical blocks
    can be shared across many concurrent streams (vLLM-style).
 3. **Track per-stream state** (logical block lists, frame counters,
-   `block_table` / `cache_seqlens` tensors for paged attention) and keep it
+   `block_table` / `cache_seqlens` rows for paged attention) and keep it
    in sync with what the model writes into the pool.
 4. **Evict** old context once a stream exceeds its left-context window.
 5. **Pool** lightweight CTC decoder states so allocating a new stream does
    not require a fresh GPU buffer.
-6. **Expose a single per-stream handle** (`StreamContext`) so engine code
-   can interact with all three caches without juggling stream IDs.
+6. **Expose a single per-stream handle** (`StreamContext`) so a caller
+   can interact with a stream's caches without juggling stream IDs.
 
 ## 2. High-Level Architecture
 
 ```
-                         ┌────────────────────────────┐
-                         │      CacheConfig            │
-                         │  (one shared dataclass)     │
-                         └──────────────┬─────────────┘
-                                        │
-                ┌───────────────────────┼───────────────────────┐
-                │                       │                       │
-                ▼                       ▼                       ▼
-     ┌────────────────────┐  ┌────────────────────┐  ┌────────────────────┐
-     │     BlockPool      │  │  CnnCacheManager   │  │ CtcStateCacheMgr   │
-     │ (shared K/V pool)  │  │ (per-stream tensor)│  │ (1 decoder + pool) │
-     └─────────┬──────────┘  └─────────┬──────────┘  └─────────┬──────────┘
-               │                       │                       │
-               ▼                       │                       │
-     ┌────────────────────┐            │                       │
-     │AttentionCacheMgr   │            │                       │
-     │ (per-stream block  │            │                       │
-     │  table + seqlens)  │            │                       │
-     └─────────┬──────────┘            │                       │
-               │                       │                       │
-               └───────────────────────┴────┬──────────────────┘
-                                            ▼
-                                  ┌──────────────────┐
-                                  │  StreamContext   │
-                                  │  (one per req)   │
-                                  └──────────────────┘
+              ┌────────────────────────────┐          ┌──────────────────────┐
+              │        CacheConfig         │          │   GpuDecoderConfig   │
+              │   (one shared dataclass)   │          │  (beam, blank, ...)  │
+              └─────────────┬──────────────┘          └──────────┬───────────┘
+                ┌───────────┴───────────┐                        │
+                ▼                       ▼                        ▼
+     ┌─────────────────────┐  ┌────────────────────┐  ┌──────────────────────┐
+     │      BlockPool      │  │  CnnCacheManager   │  │ CtcStateCacheManager │
+     │  (shared K/V pool)  │  │  (a row per slot)  │  │  (1 decoder + pool)  │
+     └──────────┬──────────┘  └─────────┬──────────┘  └──────────┬───────────┘
+                ▼                       │                        │
+     ┌─────────────────────┐            │                        │
+     │AttentionCacheManager│            │                        │
+     │   (block table and  │            │                        │
+     │seqlens rows by slot)│            │                        │
+     └──────────┬──────────┘            │                        │
+                └───────────────────────┼────────────────────────┘
+                                        ▼
+                               ┌──────────────────┐
+                               │  StreamContext   │
+                               │  (one per req)   │
+                               └──────────────────┘
 ```
 
 `BlockPool` is the only object holding the large preallocated K and V
 tensors. `AttentionCacheManager` consumes block IDs from it; `CnnCacheManager`
-allocates a small per-stream tensor of its own; `CtcStateCacheManager`
+owns one small buffer of its own, with a row per stream slot (the engine builds
+its generic form, a `SlotStateCache` that also holds whatever else the encoder
+declares, §10.1); `CtcStateCacheManager`
 delegates to a single shared `GpuStreamingDecoder` engine and pools per-stream
 `StreamState` objects. `StreamContext` is a thin facade that bundles a
-`stream_id` with all three managers.
+`stream_id` with the managers. The CTC one is optional: the engine passes the
+two encoder caches, and its CTC decode strategy owns the `CtcStateCacheManager`.
 
 ## 3. Internal Structure and Key Classes
 
 | File | Class / Type | Responsibility |
 |------|--------------|----------------|
-| `types.py` | `CacheConfig` | Master configuration dataclass (layers, heads, dims, chunk size, block size, pool capacity, dtype, device) and derived helpers (`max_logical_blocks`, `cnn_cache_frames`, `kv_last_dim`). |
+| `types.py` | `CacheConfig` | Master configuration dataclass (layers, heads, dims, chunk size, block size, pool capacity, dtype, device) and derived helpers (`max_logical_blocks`, `blocks_per_stream`, `cnn_cache_frames`). |
 | `block_pool.py` | `BlockPool` | Two large GPU tensors (`_k_pool`, `_v_pool`) of shape `(num_layers, max_num_blocks, block_size_frames, n_kv_head, head_dim)` plus a thread-safe free list of physical block IDs. |
-| `attention_cache.py` | `AttentionCacheManager`, `_StreamKVState` | Per-stream logical-to-physical block mapping; supports both **dense** (`commit` + `get_stacked_cache`) and **paged** (`prepare_chunk` + `commit_chunk_paged` + `PagedKVCache`) modes; handles eviction. |
-| `cnn_cache.py` | `CnnCacheManager` | Per-stream tensor of shape `(num_layers, 1, kernel_size - 1, hidden_dim)` overwritten in place each chunk (no paging needed — fixed size per stream). |
+| `attention_cache.py` | `AttentionCacheManager`, `_StreamKVState` | Per-stream logical-to-physical block mapping, held in two persistent tensors (`block_table`, `cache_seqlens`) with a row per stream slot; advances one stream (`prepare_chunk` + `commit_chunk_paged`) or a whole cohort (`prepare_chunks_batched` + `commit_chunks_paged_batched`); handles eviction. |
+| `paged_kv.py` | `PagedKVCache` | One layer's K/V pool views plus the shared paging tensors; the attention layer writes a chunk's K/V into the pool through `write_kv_chunk`. |
+| `state.py` | `StreamStateSpec`, `SlotTensor`, `SlotStateCache` | Fixed-extent state, declared per tensor and addressed by stream slot (§10.1). |
+| `cnn_cache.py` | `CnnCacheManager` | The convolution cache as a single-spec `SlotStateCache`: one tensor of shape `(num_layers, max_batch_size, kernel_size - 1, hidden_dim)`, a stream's rows overwritten in place each chunk (no paging needed — fixed size per stream). |
+| `slot_cnn.py` | `SlotCnnCache` | Alias of `SlotTensor`: the name the convolution cache's descriptor has in the chunk forwards. |
+| `slot_pool.py` | `StreamSlotPool` | Hands out the slot ids `[0, max_batch_size)`. |
 | `ctc_state.py` | `CtcStateCacheManager` | Single shared `GpuStreamingDecoder` plus a pool of `StreamState` objects; exposes a `StreamHandle` per call site so callers see the same API as a stand-alone decoder. |
-| `stream.py` | `StreamContext` | Per-request facade that ties the three managers together using a single `stream_id`. |
+| `stream.py` | `StreamContext` | Per-request facade that ties the managers together using a single `stream_id`. |
+| `decoder_kv.py` | `DecoderKVCacheManager` | The pages an autoregressive decoder's rows hold in a `BlockPool` of their own: admission, growth, swap to host memory (§10). |
+| `decoder_state.py` | `DecoderKv`, `PagedDecoderKv` | The per-row decoder KV a decode group carries, on dense buffers or on those pages (§10). |
+| `recurrent_state.py` | `RecurrentStateCache`, `RecurrentContinuousBatcher` | LSTM/RNN `h` / `c` by stream slot, for `LSTM.step` / `RNN.step`, and a batcher that advances the active rows one timestep at a time. No engine path uses them. |
 
 ### `CacheConfig` highlights
 
@@ -85,8 +92,12 @@ class CacheConfig:
     kernel_size: int = 15           # depthwise conv kernel
     chunk_size: int = 16            # encoder output frames per chunk
     num_left_chunks: int = -1       # -1 = unlimited history
+    recycle_streaming_history: bool = False  # evict at the ceiling, don't end the stream
+    stream_states: tuple = ()       # fixed-extent states beyond the conv cache (§10.1)
+    prefill_kv_window: bool = False  # hand out the whole window at admission (§10.2)
     block_size_frames: int = 16     # frames per physical block
     max_num_blocks: int = 1024      # total pool size
+    max_batch_size: int = 32        # stream slots
     max_blocks_per_seq: int = 512   # block_table capacity per stream
     device: torch.device = ...
     dtype:  torch.dtype  = torch.bfloat16
@@ -94,12 +105,11 @@ class CacheConfig:
 
 Derived properties of interest:
 
-- `kv_last_dim → head_dim * 2` — K and V are packed along the last dim
-  in the dense API.
 - `cnn_cache_frames → kernel_size - 1` — left-context frames stored by the
   causal depthwise conv per layer.
 - `max_logical_blocks → ceil(chunk_size * num_left_chunks / block_size_frames)`
-  or `None` when history is unlimited.  The cap counts the chunk being
+  or `None` when history is unlimited (`blocks_per_stream` when it is recycled,
+  `recycle_streaming_history=True`).  The cap counts the chunk being
   forwarded: eviction runs before its page is allocated, so a forward attends to
   `max_logical_blocks - 1` pages of history plus its own.  That is why
   `EngineConfig.streaming_cache_geometry` builds this config with
@@ -114,102 +124,109 @@ Derived properties of interest:
   ceiling per stream.
 
 With eviction enabled (`num_left_chunks ≥ 0`) memory is bounded by construction:
-size the pool so `max_num_blocks ≥ max_batch_size * max_logical_blocks`, with
-headroom for short-lived oversubscription during cohort transitions.  Or don't
+size the pool so `max_num_blocks ≥ max_batch_size * max_logical_blocks`.  It
+needs no headroom beyond that, because a stream gives its oldest block back
+before it takes the next one.  Or don't
 size it at all: `EngineConfig.max_num_blocks=None` derives the block count from
 free VRAM at engine construction and, with eviction on, reduces to *checking*
 that the retained history fits (see [engine.md §6.1](engine.md#61-vram-aware-capacity-sizing)).
 
 **With unlimited history (`num_left_chunks = -1`, the default) eviction is off,
 so every stream has a finite ceiling** — `max_stream_frames`, logged at INFO when
-the config is built (at the shipped defaults: 64 blocks ≈ 1024 encoder frames
-≈ 41 s of audio at 4× subsampling). A stream that reaches it is **finalized
+the config is built (at the shipped defaults, on a card whose free VRAM holds the
+whole pool: 512 blocks = 8192 encoder frames ≈ 328 s of audio at 4× subsampling).
+A stream that reaches it is **finalized
 cleanly** with the transcript decoded so far and `finish_reason="length"`:
 `AttentionCacheManager.at_capacity(stream_id)` is consulted by the streaming
-backend *before* it dispatches a chunk, so the allocator can no longer raise
-`BlockPool exhausted` from inside the encoder forward (which the serving
-dispatcher used to fan out to every in-flight request). Raise `max_num_blocks` to
-lift the ceiling, or set `num_left_chunks` to bound history by eviction instead.
+backend *before* it dispatches a chunk, so the allocator does not raise
+`BlockPool exhausted` from inside the encoder forward. To lift the ceiling, raise
+the one of `max_blocks_per_seq` and `max_num_blocks` that sets
+`blocks_per_stream`. To keep a stream running instead of ending it, set
+`num_left_chunks` to bound history by eviction, or
+`recycle_streaming_history=True` to evict only once the ceiling is reached.
 
-`CacheConfig.__post_init__` rejects two geometries outright:
+`CacheConfig.__post_init__` rejects four configurations outright:
 
+- `prefill_kv_window=True` with `num_left_chunks < 0` — unlimited history has no
+  window to prefill.
 - `chunk_size > block_size_frames` — one block is allocated per chunk, so a wider
   chunk would spill into the next logical block, which `PagedKVCache`'s two-block
   write path reads as the *following* chunk's page (silent KV corruption).
 - `max_blocks_per_seq < max_logical_blocks` — the block table cannot address the
   history the config asks for.
+- `max_num_blocks < max_batch_size * blocks_per_stream` with `num_left_chunks ≥ 0`
+  — eviction turns the per-stream capacity check off, so the pool must hold every
+  stream's retained history.
 
 ## 4. Core Algorithms and Workflows
 
 ### 4.1 Paged KV-cache lifecycle (per stream)
 
-Paged mode is the production path used by `ASREngine`. For each new chunk:
+Two persistent `int32` tensors, `block_table` `(max_batch_size,
+max_blocks_per_seq)` and `cache_seqlens` `(max_batch_size,)`, hold a row per
+stream slot. A stream's rows are zeroed when it is admitted. For each new chunk:
 
 ```
-prepare_chunk(stream_id):
-    if stream is new:
-        allocate per-stream block_table (zeros, int32, max_blocks_per_seq)
-        allocate per-stream cache_seqlens (zeros, int32, shape (1,))
-    block_id = pool.allocate(1)
-    state.logical_blocks.append(block_id)
-    state.block_table[0, len(logical_blocks) - 1] = block_id
+prepare_chunks_batched(stream_ids):             # before the forward
+    if max_logical_blocks is not None:          # bounded history
+        evict each stream down to max_logical_blocks - 1 blocks
+    block_ids = pool.allocate(len(stream_ids))
+    for state, block_id in zip(states, block_ids):
+        state.logical_blocks.append(block_id)
+    block_table[slots, logical_idx] = block_ids # one scatter
 
-# Model writes K/V directly into pool[block_id] via _paged_write_kv.
+# The attention layer writes K/V into the pool through PagedKVCache.write_kv_chunk.
 
-commit_chunk_paged(stream_id, chunk_frames):
-    state.num_committed_frames += chunk_frames
-    state.cache_seqlens[0] = state.num_committed_frames
-    while len(state.logical_blocks) > max_logical_blocks:
-        evicted = state.logical_blocks.pop(0)
-        pool.free([evicted])
-        # shift block_table left by one slot
-        # adjust num_committed_frames + cache_seqlens
+commit_chunks_paged_batched(stream_ids, chunk_frames):
+    for state in states:
+        state.num_committed_frames += chunk_frames
+    cache_seqlens[slots] += chunk_frames        # one scatter
+    while a stream holds more than max_logical_blocks blocks:   # bounded history
+        pool.free([state.logical_blocks.pop(0)])
+        # shift its block_table row left by one column
+        # num_committed_frames = cache_seqlens = len(logical_blocks) * block_size
 ```
+
+`prepare_chunk(stream_id)` and `commit_chunk_paged(stream_id, chunk_frames)` do
+the same for one stream, except that `prepare_chunk` does not evict first.
 
 Key invariants:
 
-- The model never sees a physical block ID — it walks the per-stream
-  `block_table` indexed by logical block.
-- `cache_seqlens[0]` is *the* source of truth for paged attention; the
+- The model never sees a physical block ID — it walks the stream's
+  `block_table` row, indexed by logical block.
+- `cache_seqlens[slot]` is *the* source of truth for paged attention; the
   manager keeps it consistent across commit and eviction.
-- Eviction is left-shift, preserving FIFO order. A stream's history is
-  always the most recent `num_left_chunks` chunks.
+- Eviction is left-shift, preserving FIFO order. With bounded history a chunk
+  attends to the most recent `EngineConfig.num_left_chunks` chunks and itself.
 
-### 4.2 Dense KV-cache mode (legacy / `forward_chunk`)
-
-Dense mode is kept for the non-paged code path and for tests. `commit()`
-allocates one block per chunk, splits packed `(K|V)` into K and V slabs,
-writes them into the pool, then `get_stacked_cache()` gathers all blocks
-back into a contiguous `(num_layers, n_kv_head, T, head_dim*2)` tensor —
-the shape `ConformerEncoder.forward_chunk` expects. Eviction is identical
-to paged mode.
-
-### 4.3 Batched paged forward path
+### 4.2 Batched paged forward path
 
 `AttentionCacheManager.prepare_chunks_batched(stream_ids)` performs a
 single `BlockPool.allocate(B)` call, then writes the resulting block IDs
-into each stream's own `block_table[0, idx]`. The engine
-(`ModelRunner._forward_batched_paged`) then concatenates each stream's
-`(block_table, cache_seqlens)` views (via `get_paged_state_views`) into
-batched `(B, max_blocks_per_seq)` and `(B,)` tensors and constructs one
-`PagedKVCache` per layer that all `B` streams share.
+into the streams' `block_table` rows with one scatter. The paged streaming
+backend (`PagedStreamingBackend._forward_batched_paged`) then selects the active
+slots' rows (`get_batched_paged_caches(slot_ids)`) into
+batched `(B, max_blocks_per_seq)` and `(B,)` tensors and passes the encoder one
+`PagedKVCache` per layer that all `B` streams share. A captured graph does the
+same selection into buffers of its own.
 
 This is the most performance-critical path: it amortises ~`num_layers` ×
 several kernel launches across all in-flight streams.
 
-### 4.4 CNN cache update
+### 4.3 CNN cache update
 
 CNN cache is fixed-size per stream and overwritten in place every chunk:
 
 ```
-allocate_stream(sid):
-    caches[sid] = zeros(num_layers, 1, cnn_cache_frames, hidden_dim)
+allocate_stream(sid, slot_id):
+    buffer[:, slot_id] = 0   # (num_layers, max_batch_size, cnn_cache_frames, hidden_dim)
 
-update(sid, new_cnn_cache):
-    caches[sid].copy_(new_cnn_cache)   # shape-checked; in-place
+# in the encoder's chunk forward, through the SlotCnnCache descriptor
+left_context = cnn_cache.gather()     # (num_layers, B, cnn_cache_frames, hidden_dim)
+cnn_cache.scatter(new_tails)          # in-place, once per chunk for all layers
 ```
 
-### 4.5 CTC state pooling
+### 4.4 CTC state pooling
 
 ```
 allocate_stream(sid, batch, vocab_size):
@@ -231,43 +248,44 @@ pair as a single object whose `decode_chunk` / `finalize_stream` /
 ## 5. Data Flow and Component Interaction
 
 ```
-                ┌──────────── Caller (e.g. ASREngine.step) ────────────┐
+                ┌───────────────── Caller (one stream) ─────────────────┐
                 │                                                       │
                 │    1. attention.prepare_chunk(sid)                    │
-                │    2. att_caches  = attention.get_paged_caches(sid)   │
-                │    3. cnn_cache   = cnn.get_cache(sid)                │
-                │    4. logits, new_cnn = model.forward_chunk_paged(    │
+                │    2. att_caches = attention.get_paged_caches(sid)    │
+                │    3. cnn_cache  = cnn.views(slot_ids)["conv"]        │
+                │    4. log_probs  = model.forward_chunk_paged(         │
                 │            xs, offset, att_caches, cnn_cache, ...)    │
                 │    5. attention.commit_chunk_paged(sid, frames)       │
-                │    6. cnn.update(sid, new_cnn)                        │
-                │    7. ctc.get_decoder(sid).decode_chunk(logits)       │
+                │    6. ctc.get_decoder(sid).decode_chunk(log_probs)    │
                 │                                                       │
                 └───────────────────────────────────────────────────────┘
                            ▲           ▲                ▲           ▲
                            │           │                │           │
                            │ allocate  │ get_kv_view    │ blocks    │ pool/restore
                            ▼           │                ▼           │
-                     ┌──────────────────────────┐  ┌─────────────────┐
-                     │       BlockPool          │  │ GpuStreaming    │
-                     │  K/V tensors + freelist  │  │ Decoder + state │
-                     └──────────────────────────┘  └─────────────────┘
+                     ┌──────────────────────────┐  ┌─────────────────────┐
+                     │       BlockPool          │  │ GpuStreamingDecoder │
+                     │  K/V tensors + freelist  │  │    + StreamState    │
+                     └──────────────────────────┘  └─────────────────────┘
 ```
 
-`StreamContext` collapses steps 1–7 into a single `prepare_chunk()` /
-`commit_chunk_paged()` / `get_decoder()` interface so the engine's hot
-loop reads cleanly.
+`StreamContext` wraps these calls for one stream as `prepare_chunk()` /
+`get_att_caches()` / `get_cnn_cache()` / `commit_chunk_paged()` /
+`get_decoder()`. The engine makes the same calls for a whole cohort through the
+managers' batched methods (§4.2) and uses the context only to free the stream.
 
 ## 6. Configuration Options
 
-`EngineConfig.build_cache_config(model_config)` derives `CacheConfig` from
-the loaded model. The fields you typically tune:
+`EngineConfig.build_cache_config(cache_spec)` derives `CacheConfig` from
+the loaded model's `CacheSpec` (`model.cache_spec`). The fields you typically
+tune:
 
 | Field | Default | When to change |
 |-------|---------|----------------|
 | `chunk_size` | 16 | Must match training. Longer chunk = higher accuracy, higher per-chunk latency. |
-| `num_left_chunks` | -1 | -1 is unlimited; set to a positive value (e.g. 4) to bound memory in long-running streams. |
-| `block_size_frames` | 16 | Equal to `chunk_size` is simplest (one block per chunk). Smaller values reduce eviction granularity but increase block-table size. |
-| `max_num_blocks` | `None` in `EngineConfig` | Pool capacity. `EngineConfig` derives it from free VRAM by default, capped at `max_batch_size × max_blocks_per_seq`. An explicit value must cover all concurrent streams' worst-case logical block counts plus overhead; with unlimited history each stream is capped at `max_num_blocks // max_batch_size` blocks. |
+| `num_left_chunks` | -1 | -1 is unlimited; set to a positive value (e.g. 4) to bound memory in long-running streams. Ignored, with a warning, for an encoder that declares a trained attention window (§10.2). |
+| `block_size_frames` | 16 | An upper bound on the page: the pool pages by `min(block_size_frames, chunk_size)`, one block per chunk, and rejects a value below `chunk_size` (§3). With a trained attention window it always pages by `chunk_size`. |
+| `max_num_blocks` | `None` in `EngineConfig` | Pool capacity. `EngineConfig` derives it from free VRAM by default, capped at `max_batch_size × max_blocks_per_seq`. With bounded history an explicit value must cover `max_batch_size × max_logical_blocks`, or the config is rejected; with unlimited history each stream is capped at `max_num_blocks // max_batch_size` blocks. |
 | `max_blocks_per_seq` | 512 | Width of the per-stream `block_table`. Must be ≥ `max_logical_blocks`. |
 | `dtype` | `bfloat16` | `float16` takes the same memory with a narrower range. The K/V pool is the dominant memory consumer. |
 
@@ -306,22 +324,23 @@ att_mgr = AttentionCacheManager(pool, cfg)
 cnn_mgr = CnnCacheManager(cfg)
 ctc_mgr = CtcStateCacheManager(GpuDecoderConfig(beam_size=10))
 
-sid = 42
-att_mgr.allocate_stream(sid)
-cnn_mgr.allocate_stream(sid)
+sid, slot_id = 42, 0                          # slot ids come from a StreamSlotPool
+att_mgr.allocate_stream(sid, slot_id)
+cnn_mgr.allocate_stream(sid, slot_id)
 ctc_mgr.allocate_stream(sid, batch=1, vocab_size=5000)
 ctx = StreamContext(sid, att_mgr, cnn_mgr, ctc_mgr)
 
+offset = 0
 for chunk in audio_chunks:                    # produced by feature extractor
     ctx.prepare_chunk()
     att_caches = ctx.get_att_caches()         # List[PagedKVCache]
     cnn_cache  = ctx.get_cnn_cache()
     # cache_t1 is the history the stream *holds*, not its offset: with
     # num_left_chunks=4 the offset grows forever while the cache does not.
-    log_probs, new_cnn = model.forward_chunk_paged(
+    log_probs = model.forward_chunk_paged(
         chunk, offset, att_caches, cnn_cache,
         cache_t1=att_mgr.cached_frames([sid]))
-    ctx.commit_chunk_paged(log_probs.size(1), new_cnn)
+    ctx.commit_chunk_paged(log_probs.size(1))
     ctx.get_decoder().decode_chunk(log_probs)
     offset += log_probs.size(1)
 
@@ -329,93 +348,71 @@ result = ctx.get_decoder().finalize_stream()
 ctx.free()
 ```
 
-### 7.2 Dense mode (legacy)
+### 7.2 Batched paged forward (multi-stream, single encoder call)
 
 ```python
-ctx = StreamContext(sid, att_mgr, cnn_mgr, ctc_mgr)
+from oasr.utils.staging import to_device
 
-for chunk in audio_chunks:
-    att_cache = ctx.get_att_cache()
-    cnn_cache = ctx.get_cnn_cache()
-    log_probs, new_att, new_cnn = model.forward_chunk(
-        chunk, offset, required_cache_size, att_cache, cnn_cache)
-    new_kv_chunk = new_att[:, :, -chunk_size:, :]
-    ctx.commit_chunk(new_kv_chunk, new_cnn)
-    ctx.get_decoder().decode_chunk(log_probs)
-```
+# All B streams have a full window ready; their offsets may differ.
+sids = [req.stream_id for req in group]
+att_mgr.prepare_chunks_batched(sids)
 
-### 7.3 Batched paged forward (multi-stream, single encoder call)
+slot_ids = to_device([att_mgr.slot_of(sid) for sid in sids], dtype=torch.long, device=device)
+offsets  = to_device([req.offset for req in group], dtype=torch.int32, device=device)
 
-```python
-# All B streams share an offset and have a full window ready.
-att_mgr.prepare_chunks_batched([req.stream_id for req in group])
+# One PagedKVCache per layer, over the selected rows of the persistent tensors.
+batched_caches, _, _ = att_mgr.get_batched_paged_caches(slot_ids)
+cnn_cache = cnn_mgr.views(slot_ids)["conv"]
 
-block_tables, cache_seqlens = [], []
-for req in group:
-    bt, cs = req.stream_context.get_paged_state_views()
-    block_tables.append(bt); cache_seqlens.append(cs)
-
-batched_bt = torch.cat(block_tables, dim=0)
-batched_cs = torch.cat(cache_seqlens, dim=0)
-
-batched_caches = [PagedKVCache(
-    k_cache=pool.get_kv_view(l)[0],
-    v_cache=pool.get_kv_view(l)[1],
-    block_table=batched_bt, cache_seqlens=batched_cs,
-    block_size=cfg.block_size_frames, host_seqlen=offset)
-    for l in range(cfg.num_layers)]
-
-log_probs, new_cnn = model.forward_chunk_paged(
-    xs_stacked, offset, batched_caches, cnn_stacked,
-    cache_t1=att_mgr.cached_frames([req.stream_id for req in group]))
+log_probs = model.forward_chunk_paged(
+    xs_stacked, offsets, batched_caches, cnn_cache,
+    cache_t1=att_mgr.cached_frames(sids))
+att_mgr.commit_chunks_paged_batched(sids, log_probs.size(1))
 ```
 
 ## 8. Error Handling and Edge Cases
 
 | Condition | Where | Behaviour |
 |-----------|-------|-----------|
-| Pool exhausted (`pool.allocate(n)` with `len(free) < n`) | `BlockPool.allocate` | Raises `RuntimeError` with the requested vs. free count. Caller (engine) must currently treat this as fatal — there is no built-in preemption. |
-| Duplicate `allocate_stream(sid)` | All three managers | Raises `ValueError`. |
-| Operating on a freed / unknown stream id | All three managers | `KeyError` from `_get_state` / `caches[sid]` / `states[sid]`. |
-| `prepare_chunk` not called before `get_paged_caches` / `get_paged_state_views` | `AttentionCacheManager` | Raises `RuntimeError` — `block_table` is `None` until first prepare. |
-| Shape mismatch in `commit` / `update` | `AttentionCacheManager.commit`, `CnnCacheManager.update` | Raises `ValueError` with both expected and actual shapes. |
-| `chunk_frames > block_size_frames` in dense `commit` | `AttentionCacheManager.commit` | Raises `ValueError`. Dense mode requires one block per chunk. |
-| First-chunk `(0, 0, 0, 0)` placeholder cnn_cache in batched forward | `ModelRunner._forward_batched_paged` | Skips the per-stream stack and passes the placeholder; the model handles it layer-wise. |
-| Eviction inside batched forward | `commit_chunk_paged` | Per-stream eviction shifts each stream's `block_table` independently — no cross-stream interaction. |
+| Pool exhausted (`pool.allocate(n)` with `len(free) < n`) | `BlockPool.allocate` | Raises `RuntimeError` with the requested vs. free count. The engine does not let a chunk get that far: it asks `at_capacity` first and finalizes a stream that is full with `finish_reason="length"`. A stream whose admission cannot get its blocks (§10.2) is failed on its own. There is no preemption of a running stream. |
+| Duplicate `allocate_stream(sid)` | All three managers | Raises `ValueError`. The attention and CNN managers also raise it for a `slot_id` that is out of range or in use. |
+| Operating on a freed / unknown stream id | All three managers | Raises `KeyError`. |
+| `prepare_chunk` not called before `get_paged_caches` / `get_paged_state_views` | `AttentionCacheManager` | Not detected: the row's next entry is still 0, so the chunk's K/V go to physical block 0, whoever holds it. |
+| Shape mismatch in `update` | `CnnCacheManager.update` | Raises `ValueError` with both expected and actual shapes. |
+| Eviction inside batched forward | `evict_oldest_batched` | Runs before the chunk's block is allocated, and again at commit. It shifts each stream's `block_table` row independently — no cross-stream interaction. |
 
-`BlockPool.allocate` / `free` are guarded by a `threading.Lock`. The other
-managers are **not** thread-safe internally. They are expected to be called
-only from the engine's main step loop. `OfflineExecutor` runs CPU-side fbank
-on a producer thread but never touches the cache managers; only the consumer
-thread that performs the GPU forward calls into them.
+`BlockPool.allocate` / `free` are guarded by a `threading.Lock`. The streaming
+managers are **not** thread-safe internally. The engine calls them under its own
+lock, from `step()` and `abort_request()`. An offline engine builds none of them.
 
 ## 9. Performance Considerations
 
 1. **Pool over-provisioning.** Allocate enough `max_num_blocks` to cover
-   peak concurrent demand. Falling back into a `RuntimeError` mid-stream
-   is fatal; running out is the most common production failure mode.
+   peak concurrent demand. With unlimited history a pool that is too small does
+   not raise: it lowers every stream's ceiling, and longer streams end early with
+   `finish_reason="length"`. The engine only warns, when an explicit value gives a
+   stream fewer than 8 blocks.
    `EngineConfig.max_num_blocks=None` removes the hand-computation: it fills
    what free VRAM allows, capped at what the block table can address.
-2. **Avoid `cudaMalloc` in the hot loop.** Per-stream allocations
-   (`block_table`, `cache_seqlens`) are lazy — they happen on first
-   `prepare_chunk`. CTC states are pooled. The CNN cache tensor is
-   allocated once at `allocate_stream`. After that, the streaming step
-   does no allocator activity except the freelist popleft inside
+2. **Avoid `cudaMalloc` in the hot loop.** The pool, `block_table`,
+   `cache_seqlens` and the CNN cache are allocated once, when the managers are
+   built; admitting a stream only zeroes its rows. CTC states are pooled. Giving
+   a stream its next block is a freelist popleft inside
    `BlockPool.allocate`.
-3. **Use `prepare_chunks_batched`** when admitting or stepping a
-   `B`-stream cohort. One pool lock + one CPU-side popleft loop is
-   substantially cheaper than `B` independent prepares, even though the
-   per-stream block-table writes are unavoidable.
+3. **Use `prepare_chunks_batched`** when stepping a
+   `B`-stream cohort. One pool lock, one CPU-side popleft loop and one
+   block-table scatter are substantially cheaper than `B` independent prepares.
 4. **Cohort admission** (`EngineConfig.streaming_cohort_admit=True`)
    length-sorts the waiting streams, bounded by `max_wait_time` (see
-   [scheduler.md §4.2](scheduler.md)). It no longer gates on offsets:
+   [scheduler.md §4.2](scheduler.md)). It does not gate on offsets:
    `_forward_batched_paged` batches streams at any offset.
-5. **`gather_kv_blocks`** (dense mode) does an `index_select` per layer
-   and is O(num_layers × num_blocks). Paged mode avoids this entirely —
-   prefer it for long-context streams.
-6. **`block_size_frames == chunk_size`** is the simplest invariant: each
-   chunk is exactly one block, eviction matches chunk granularity, and
-   the dense `commit` shape check trivially holds.
+5. **No chunk gathers a stream's pages.** The attention kernel reads the pool
+   through the block table. Only a path that cannot page, such as the SDPA
+   reference, copies them into dense K/V first
+   (`oasr.functionals.attention.gather_paged_kv`).
+6. **One block per chunk** is what the engine builds: the page is
+   `min(block_size_frames, chunk_size)` frames, so eviction matches chunk
+   granularity.
 7. **No Python scalar is written through an index into a persistent tensor.**
    `block_table[slot, i] = block_id` and `block_table[slots_t, kept_t] = 0` both
    lower to a pageable 4-byte host-to-device copy, which waits for everything
@@ -443,7 +440,7 @@ decision:
 | | extent | addressing | eviction | examples |
 |---|---|---|---|---|
 | **Fixed, slot-addressed** (`oasr/cache/state.py`) | known when the engine is built; never grows | one persistent tensor per declaration, with the stream's `slot_id` as one of its axes | none — overwritten in place each chunk | convolutional left-context, a subsampling stage's tail, per-layer recurrent state |
-| **Growing, block-addressed** (`attention_cache.py`, `decoder_kv.py`) | grows with the stream | shared `BlockPool` + per-stream block table | LRU shift / recycle | attention K/V, AR decoder K/V |
+| **Growing, block-addressed** (`attention_cache.py`, `decoder_kv.py`) | grows with the stream | shared `BlockPool` + per-stream block table | oldest block first (attention K/V), none (AR decoder K/V) | attention K/V, AR decoder K/V |
 
 `StreamSlotPool` is the shared *addressing* primitive for both: the paged
 manager's `block_table` and `cache_seqlens` rows are slot-indexed too.
@@ -500,7 +497,7 @@ def forward_chunk_paged(self, xs, offset, att_caches, cnn_cache, att_mask, cache
     view.scatter(new_tail)            # in place, no per-chunk allocation
 ```
 
-Two things carry consequences:
+Three things carry consequences:
 
 - **`slot_axis` is per spec.** It is why the conv cache keeps its historical
   `(layers, slots, frames, dim)` layout — and therefore its buffer *address*,
@@ -545,8 +542,9 @@ Two things fall out for free, and one obligation:
 
 - **The per-layer conv cache is not re-declared as a `StreamStateSpec` by each
   encoder.** `conv_kernel_size` is already a declaration, just a compact one, and
-  it feeds `CacheConfig.cnn_cache_frames`, `CnnCacheManager.buffer` and the graph
-  cache's *address* capture. Rewriting three call sites for uniformity, on the
+  it feeds `CacheConfig.cnn_cache_frames`, the `conv_state_spec` the paged
+  backend allocates its buffer from, and the graph cache's *address* capture.
+  Rewriting three call sites for uniformity, on the
   one path with a known graph-capture invariant, buys nothing functional.
 
 ### 10.4 An encoder whose whole cache is fixed-extent — the slot runtime
@@ -568,9 +566,10 @@ device) so its order, shapes and batch axes cannot drift from the list API, and
 - a tick gathers the active slots into the list, runs one batched chunk forward
   through the list API, and scatters the new list back — bit-identical to the
   `"stateful"` runtime, which `cat`s every stream's lists together each tick.
-  `SlotStateCache.gather` / `scatter` move the whole list in one launch each
-  (`oasr.slot_state_gather` / `slot_state_scatter`), not an `index_select` and
-  an `index_copy_` per state: a Zipformer declares 98 states, and the per-state
+  `SlotStateCache.gather` / `scatter` move the whole list with one launch per 48
+  states (`oasr.slot_state_gather` / `slot_state_scatter`), not an `index_select`
+  and an `index_copy_` per state: a Zipformer declares 98 states, so three
+  launches each way, and the per-state
   pair was the largest single cost of its step graph.  Each tensor must be
   `[outer, rows, inner]` around its slot axis (`rows_dense`); a new state that
   is not takes `index_copy_`;
@@ -592,10 +591,10 @@ runtime, transcripts unchanged; see `docs/models.md` for the geometry.
 - **Custom stream identifiers.** Stream IDs are arbitrary integers — the
   engine assigns them monotonically, but external code can use any
   scheme as long as IDs are unique across active streams.
-- **Alternative pool layouts.** `BlockPool` exposes `get_kv_view(layer)`
-  and `get_kv_block_view(layer, block_id)` as the only tensor entry
-  points. A subclass could change the underlying storage (e.g. swap
-  K/V into separate per-layer tensors) without touching
+- **Alternative pool layouts.** `AttentionCacheManager` reaches the tensors
+  through `BlockPool.get_kv_view(layer)` and, for a prefilled window,
+  `zero_blocks(block_ids)`. A subclass could change the underlying storage (e.g.
+  swap K/V into separate per-layer tensors) without touching
   `AttentionCacheManager`.
 - **Custom decoders.** `CtcStateCacheManager` is hard-wired to
   `GpuStreamingDecoder`. To plug in a different decoder you would mirror
@@ -649,25 +648,27 @@ modes:
   room.
 - **Refused where it cannot be served**, at engine construction, by name: a
   decode family with no AR cache, a decoder that does not list the format in
-  `kv_cache_dtypes`, an fp32 model on CUDA, a head dim the fp8 gather cannot
-  tile, or `OASR_ATTN_BACKEND=cute|sdpa`.  The word-timing alignment pass is
-  one teacher-forced forward that stores nothing and keeps the served dtype.
+  `kv_cache_dtypes`, a model that declares no `decoder_cache_spec`, an fp32 model
+  on CUDA, a head dim the fp8 gather cannot tile, `OASR_ATTN_BACKEND=cute|sdpa`,
+  or `OASR_LAYERS_BACKEND=torch`.  The word-timing alignment pass is one
+  teacher-forced forward that stores nothing and keeps the served dtype.
 
 ## 11. Quick Reference
 
 ```text
-allocate_stream(sid)         # all three managers
-StreamContext(sid, ...)      # bundle them
+allocate_stream(sid, slot_id)             # attention and CNN managers
+allocate_stream(sid, batch, vocab_size)   # CTC manager
+StreamContext(sid, ...)                   # bundle them
 
 per chunk:
-  ctx.prepare_chunk()        # paged mode only
-  ctx.get_att_cache[s]()     # dense | paged
+  ctx.prepare_chunk()
+  ctx.get_att_caches()
   ctx.get_cnn_cache()
-  ... model.forward_chunk[_paged](...) ...
-  ctx.commit_chunk[_paged](...)
-  ctx.get_decoder().decode_chunk(logits)
+  model.forward_chunk_paged(...)
+  ctx.commit_chunk_paged(chunk_frames)
+  ctx.get_decoder().decode_chunk(log_probs)
 
 at end:
   ctx.get_decoder().finalize_stream()
-  ctx.free()                 # releases blocks, CNN cache, pools CTC state
+  ctx.free()                 # releases blocks and the CNN slot, pools CTC state
 ```

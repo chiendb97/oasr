@@ -25,29 +25,32 @@ architectures. The registry seams themselves are in
 | `encoder.subsampling_rate`, `encoder.right_context` | Streaming geometry inputs |
 | `load_weights(state_dict) → LoadReport` | Weight loading, reporting `mapped` / `dropped` / `missing` |
 
-`BaseEncoder.n_kv_head` and `head_dim` are **paged-streaming only** — they are
-non-abstract with a self-explaining raise, so an offline-only encoder implements
-neither.
+`BaseEncoder.n_kv_head` and `head_dim` are **streaming only** — `cache_spec` reads
+them for every `streaming_kind` but `"none"`. They are non-abstract with a
+self-explaining raise, so an offline-only encoder implements neither.
 
-### Three optional encoder declarations
+### Four optional encoder declarations
 
-All three default to "nothing declared", so an encoder that needs none of them is
+All four default to "nothing declared", so an encoder that needs none of them is
 unaffected by their existence. Together they are what makes a new streaming cache
 *data* rather than a new manager.
 
 | Declaration | What it says |
 |---|---|
 | `streaming_state_specs` | Extra fixed-extent per-stream tensors → `CacheSpec.stream_states`. See [cache_manager.md §10](cache_manager.md). |
+| `slot_state_specs` | The **whole** per-stream cache of a `"slot"` encoder, one `StreamStateSpec` per tensor in the order of `get_streaming_init_states`. The engine owns those tensors in a slot cache and captures the step. See [cache_manager.md §10](cache_manager.md). |
 | `fixed_attention_window` | A **trained** attention span. The engine pre-fills the paged K/V window so `cache_seqlens` is uniform across the cohort — the precondition for one *shared* relative-position table, since a Transformer-XL table's distances are `cache + i - j` and a per-row table would run the positional projection per row. It also makes `cache_t1` constant, so the graph cache captures one graph per batch size instead of one per `(B, cache_t1 bucket)`. |
 | `streaming_geometry(chunk_size)` | A front-end the generic `(chunk_size - 1) * sub + right_context + 1` window formula does not describe — a *cached causal* subsampling consumes exactly `chunk_size * sub` frames with no lookahead. Also the place to **refuse** a chunk size the encoder cannot serve; the backend calls it once at construction. |
 
-A fourth optional declaration is model-level: `quantization_layout()` returns a
-`QuantLayout` — the `SmoothGroup`s (which norm feeds which GEMMs, and how a
-SmoothQuant scale is absorbed) and the layers kept at full precision.  Pure data;
-the default declares nothing smoothable, and online round-to-nearest quantization
-works without it.  See [quantization.md](quantization.md).  A model that infers
-its dtype from a parameter uses `compute_dtype`, not `next(parameters()).dtype`,
-which reads int8 storage on a quantized model.
+One more optional declaration is model-level: `quantization_layout()` returns a
+`QuantLayout` — the `SmoothGroup`s (which layer feeds which GEMMs, and how a
+SmoothQuant scale is absorbed), the `GemmChain`s (a GEMM whose output only one
+other GEMM reads), the full-precision GEMMs to pin batch-invariant, and the layers
+kept at full precision.  Pure data; the default declares nothing smoothable, and
+online round-to-nearest quantization works without it.  See
+[quantization.md](quantization.md).  A model that infers its dtype from a
+parameter uses `compute_dtype`, not `next(parameters()).dtype`, which reads int8
+storage on a quantized model.
 
 `streaming_kind` must describe what *this config's weights* can actually do, not
 what the class implements. Returning `"none"` makes streaming service mode fail
@@ -77,9 +80,9 @@ This is the answer to "what must a model implement to support family X".
   adding one needs no registry edit. A broken plugin warns and is skipped rather
   than taking the built-ins down.
 - `oasr/models/loaders.py::from_pretrained` (re-exported as `oasr.from_pretrained`)
-  resolves a local directory or a Hugging Face Hub id. `load_pretrained`
-  additionally returns the tokenizer / feature / decoding specs plus a
-  `LoadReport`, and is what `ASREngine` uses.
+  resolves a local directory, a [catalogue](checkpoints.md#the-catalogue) name or a
+  Hugging Face Hub id. `load_pretrained` additionally returns the tokenizer /
+  feature / decoding specs plus a `LoadReport`, and is what `ASREngine` uses.
 
 ### Config deserialization
 
@@ -93,13 +96,15 @@ comes from the sibling `encoder_type`.
 
 `load_weights` returns a `LoadReport{mapped, dropped, missing}`, built via
 `LoadReport.build` (which folds `unexpected` into `dropped` and uses set
-membership). The registry then warns on dropped weights according to the
+membership). The registry then accounts for dropped weights according to the
 converter's declarations:
 
 | Converter declaration | Effect |
 |---|---|
 | `expected_unused_prefixes` | Silent — e.g. icefall `simple_*_proj` |
 | `capability_drop_hints` | Named warning — e.g. the U2++ `decoder.*` rescoring branch |
+| `required_prefixes` | Load error with the converter's reason — e.g. WeNet's `encoder.global_cmvn.*` |
+| *(none)*: any other dropped tensor | Warning that lists the first few names |
 | *(none)*: a model tensor left `missing` | Load error, carrying the drop hints that fired |
 
 ## Autoregressive decoder contracts
@@ -110,31 +115,39 @@ and `TransducerPredictor` — the transducer / AED / LLM extension points.
 Two batched decoder shapes exist, and both are driven from
 `oasr/engine/decode/`:
 
-- **Frame-synchronous** (transducer): `init_state` + `step`.
+- **Frame-synchronous** (transducer): the predictor's `init_state` / `predict` /
+  `advance` ([below](#the-transducer-predictor-state-is-opaque)) and a `Joiner`.
 - **Label-synchronous AR** (Whisper, speech-LLM): the incremental surface
-  `prefill` / `step` / `select` / `merge`. `select(state, idx)` is an
+  `prefill` / `step` / `select` / `merge`. On dense KV `select(state, idx)` is an
   `index_select`, so repeated indices are legal — which is what lets beam search
   both *expand* a prefilled batch into a `B × k` grid and reorder it onto each
-  slot's parent, with no new model method. `merge(a, b)` joins two prefilled
-  states into one forward, guarded by `can_merge`; it works because the KV is
-  indexed **per row** rather than off a shared generation offset (see
+  slot's parent, with no new model method. On paged KV it frees the dropped rows'
+  pages and refuses a repeated index, so a beam runs on dense KV. `merge(a, b)`
+  joins two prefilled states into one forward, guarded by `can_merge`; it works
+  because the KV is indexed **per row** rather than off a shared generation offset (see
   [decoding.md § Groups merge](decoding.md#groups-merge-so-arrival-order-stops-mattering)).
 
-  Two class-level declarations go with it, both answered by the decoder rather
+  Four class-level declarations go with it, all answered by the decoder rather
   than probed. `supports_paged_kv` says `prefill` accepts a `kv_manager` and will
   page its decoder KV out of that pool — for an AED, the cross-attention over
-  the encoder window as well (`build_cross_kv`); `supports_step_graphs` says a
-  step can be recorded into a CUDA graph — which requires that *everything* it
-  reads either lives at a process-stable address or is small enough to copy
-  into a static buffer per step. Whisper meets it only paged: dense, its
+  the encoder window as well (`build_cross_kv`) — whose geometry the model declares
+  as `decoder_cache_spec`; `supports_step_graphs` says a step can be recorded into
+  a CUDA graph — which requires that *everything* it reads either lives at a
+  process-stable address or is small enough to copy into a static buffer per step.
+  Whisper meets it only paged: dense, its
   cross-attention K/V is allocated per prefill and a graph would bake in a
   pointer to the batch it was captured on, so the graph cache refuses a dense
-  state whatever the class declares.
+  state whatever the class declares. `supports_prefill_graphs` says a paged prefill
+  splits into `prefill_state` (the allocation, eager) and `prefill_hidden` (the
+  prompt forward), with `project` for the logits, so the prompt forward is captured
+  as well. `kv_cache_dtypes` lists the quantized formats `prefill` can store
+  (`"fp8_e4m3"`); `quantization.kv_cache` is refused at construction for a decoder
+  that does not list it.
 
   `supports_step_graphs` also decides **storage** under the default
   `kv_storage="auto"`: paging is what makes a step capturable, and a cost
-  otherwise, so a decoder that declares it gets a paged pool and one that does
-  not keeps its dense capacity buffer. Declare it from what *this config's
+  otherwise, so on CUDA a decoder that declares it gets a paged pool and one that
+  does not keeps its dense capacity buffer. Declare it from what *this config's
   weights* can do, not from what the class implements — the failure mode is the
   same as over-claiming `streaming_kind`, an engine that builds and then
   misbehaves instead of one that refuses at construction.
@@ -169,6 +182,10 @@ Two consequences:
    states in one `(B, k, ctx)` buffer and gather-reorders them onto their
    parents — which only expresses a label window.
 
+A predictor may also hand its weights to the fused greedy kernels, as
+`stateless_tensors()` or `recurrent_tensors()`, and a joiner its own as
+`additive_tensors()`. The default is `None`, which keeps the op-by-op loop.
+
 `oasr/models/decoders/transformer_decoder.py` holds the WeNet/ESPnet-compatible
 `TransformerDecoder` / `BiTransformerDecoder` (state-dict keys mirror WeNet's
 `embed.0.weight` / `decoders.N.self_attn.linear_q.*` layout, so U2++ `decoder.*`
@@ -196,7 +213,7 @@ closed.
 
 | Registry key | Package | Decode families | Streaming | Source format |
 |---|---|---|---|---|
-| `conformer` | `models/conformer/` | `ctc`, `ctc_aed_rescoring` | paged | WeNet |
+| `conformer` | `models/conformer/` | `ctc`, `ctc_aed_rescoring` | paged (config-dependent) | WeNet |
 | `zipformer` | `models/zipformer/` | `ctc` | slot (config-dependent) | icefall |
 | `transducer` | `models/transducer/` | `transducer` | follows the encoder | icefall (**explicit only**) |
 | `nemotron` | `models/nemotron/` | `transducer` | paged | Hugging Face |
@@ -204,7 +221,7 @@ closed.
 | `paraformer` | `models/paraformer/` | `paraformer` | none | FunASR |
 | `speech_llm` | `models/speech_llm/` | `llm` | none | Hugging Face |
 
-`list_models()` prints this table's key column as the registry sees it at
+`list_models()` returns this table's key column as the registry sees it at
 runtime, including any out-of-tree architecture that arrived through the entry
 point group.
 
@@ -216,7 +233,8 @@ than going uncovered.
 
 ### Conformer (WeNet U2/U2++)
 
-`model.py`, `config.py`, `convert.py::WenetConverter`. `streaming_kind="paged"`;
+`model.py`, `config.py`, `convert.py::WenetConverter`. `streaming_kind` is `"paged"`
+for a checkpoint trained with `use_dynamic_chunk`, else `"none"`;
 supports [sequence packing](#sequence-packing) unless its attention groups KV heads.
 
 A U2/U2++ directory whose `train.yaml` declares a `(bi)transformer` decoder gets
@@ -224,8 +242,8 @@ the AED branch loaded as `self.decoder` (`decoder.left_decoder.*` keys map 1:1;
 plain-`transformer` `decoder.decoders.*` keys are remapped into `left_decoder`),
 giving `capabilities={"ctc", "ctc_aed_rescoring"}` with `default_decode_type="ctc"`.
 Rescoring is opt-in via `EngineConfig.decode_method`. The decoder config — including
-`sos`/`eos` (raw vocab − 1) and the trained `reverse_weight` — lives on
-`ConformerModelConfig.decoder`.
+`sos`/`eos` (from `tokenizer_conf.special_tokens`, else raw vocab − 1) and the
+trained `reverse_weight` — lives on `ConformerModelConfig.decoder`.
 
 The converter builds only a WeNet `asr_model` or `k2_model` with a
 `ConformerEncoder`, because OASR decodes through the CTC head those two train. It
@@ -316,18 +334,19 @@ forward reads them back, which waits for whatever is queued ahead of it. The
 hidden states are scattered back to `(B, T', D)` for the head and the decoders.
 
 With the engine's offline graphs on, the packed forward is captured by token
-count. Each bucket runs at a fixed capacity, and the padding that fills it
-forms segments of its own (`packing.PackedCapacity`). A batch runs at its
+count, a CTC head included: it runs on the packed row, and the log-probs are
+scattered back. Each bucket runs at a fixed capacity, and the padding that fills
+it forms segments of its own (`packing.PackedCapacity`). A batch runs at its
 bucket's capacity whether a graph serves it or not; see
 [engine.md](engine.md), *The packed forward is captured by token count*.
 Grouped-query attention is not packed
 (`supports_packing` is false), and for a decode family that reads the log-probs
 the engine refuses `enable_sequence_packing` at construction when the encoder
 cannot pack. A family that decodes from the hidden states in one shot (the
-transducers) packs where the encoder can, and otherwise runs the padded forward
-with a warning. The autoregressive families and CTC + AED rescoring always run
-the padded one. Nemotron's packed forward differs in its stem and its attention;
-see [below](#nemotron-asr-fastconformer--rnn-t).
+transducers and Paraformer) packs where the encoder can, and otherwise runs the
+padded forward with a warning. The autoregressive families and CTC + AED rescoring
+always run the padded one. Nemotron's packed forward differs in its stem and its
+attention; see [below](#nemotron-asr-fastconformer--rnn-t).
 `tests/models/arch/test_conformer_packing.py` checks each layer against a row
 of its own, and checks isolation by rewriting every other segment: a segment's
 output must not change by one bit.
@@ -374,18 +393,21 @@ represent the operation.
 `RelPositionMultiheadAttentionWeights` materializes the probabilities once and
 both `SelfAttention` and `NonlinAttention` consume the *same* tensor, so FMHA —
 which never materializes them — has no way to express the sharing. The five
-products per layer therefore go through `oasr.bmm`'s general lane: 4-D permuted
-views, an operand broadcast over the request batch, head dims of 32 / 4 / 12 and
-an always-odd relative-position extent. See
-[`kernels.md`](kernels.md) § "The BMM general lane"; the remaining fusion (score
-add, relative shift, masks, softmax) is the open item.
+products per layer therefore go through `oasr.bmm`'s general lane: permuted
+views, head dims of 32 / 4 / 12 and an always-odd relative-position extent. The
+position table is shared by the batch, so its product folds the query rows of
+every utterance into M, as one 3-D launch. See
+[`kernels.md`](kernels.md) § "The BMM general lane". The score add, relative
+shift, masks and softmax are one kernel, `oasr.masked_softmax`, which reads the
+shifted scores and the masks through their strides.
 
 ### Transducer (icefall RNNT)
 
 `model.py::TransducerModel`, `decoder.py` (stateless predictor), `joiner.py`,
 `config.py`, `convert.py::IcefallTransducerConverter`.
-`encoder_type ∈ {"conformer", "zipformer"}` selects the acoustic front-end, and
-streaming follows the encoder (paged, or slot for a causal Zipformer).
+`encoder_type ∈ {"conformer", "zipformer"}` selects the acoustic front-end (the
+converter builds a Zipformer one), and streaming follows the encoder (paged, or
+slot for a causal Zipformer).
 
 **Not auto-detected.** icefall directories sniff as `zipformer` (CTC) and hybrid
 checkpoints carry both branches, so load with
@@ -491,9 +513,9 @@ sum of encoder and decoder projections before the vocabulary head.
   turn reset, which rewinds what the encoder heard but not what the request
   asked for. `num_lookahead_tokens` is still fixed at construction: it changes
   the streaming geometry, not a per-row input.
-- `TokenizerSpec(kind="huggingface", special_ids=[blank])` — blank 13087 sits
-  *past* the tokenizer's 13087 pieces, so it must be filtered before the backend
-  sees it.
+- `TokenizerSpec(kind="huggingface", options={"special_ids": [blank]})` — blank
+  13087 sits *past* the tokenizer's 13087 pieces, so it must be filtered before the
+  backend sees it.
 
 Streaming carries four kinds of state, each on a declared axis rather than as a
 special case: the three subsampling-stage tails (`streaming_state_specs`), the
@@ -503,8 +525,9 @@ paged K/V window (`fixed_attention_window`), and the frontend frame grid (on the
 extractor, not here). The model adds a fifth slot state, the stream's prompt id,
 which describes the request rather than the audio.
 
-Two alignment preconditions, both silent if violated, both refused at engine
-construction by `streaming_geometry`:
+Two alignment preconditions, both silent if violated. `streaming_geometry` refuses
+the first at engine construction and meets the second by the window it returns,
+`chunk_size` times the subsampling factor:
 
 1. `chunk_size` must be a whole number of trained attention chunks
    (`num_lookahead_tokens + 1`) — the mask groups *absolute* frame positions, so
@@ -520,8 +543,11 @@ generation-control ids), `convert.py::HFWhisperConverter` (auto-detects
 `generation_config.json`).
 
 Offline-only (`streaming_kind="none"`), decoded by the incremental `aed` strategy
-with suppress / begin-suppress lists and the SOT prompt from the config. The
-decoder exposes a batched incremental `prefill` / `step` / `select` surface.
+with suppress / begin-suppress lists and the SOT prompt from the config, where a
+request's `task` and `language` replace their tokens and a language nobody names is
+detected if the checkpoint leaves it open
+([decoding.md](decoding.md#language-detection)). The decoder exposes a batched
+incremental `prefill` / `step` / `select` / `merge` surface.
 
 `fc1` / `fc2` stay flat because HF's layout puts them on the layer; `fc1` is an
 exact-erf `LinearActivation("gelu")`, which preserves the flat checkpoint keys
@@ -545,8 +571,8 @@ while applying GELU in the GEMM epilogue. The two frontend convs use standalone
   bf16 2.61 %. bf16 and fp32 are not touched.
 - `predictor.py` — `CifPredictor` (CifPredictorV2) with the vectorized `cif_v1`
   prefix-sum integrate-and-fire, always fp32. Sigmoid runs over the contiguous
-  aligned alpha head before selecting its real column; the post-sigmoid ReLU
-  was redundant and is omitted.
+  aligned alpha head before selecting its real column; a ReLU after the sigmoid
+  would be redundant, so there is none.
 - `decoder.py` — SANM NAR decoder: FFN-first layer order, FSMN-only self-attention,
   one parallel pass over the CIF acoustic embeddings. Cross-attention takes
   encoder **lengths**, not a mask.
@@ -566,10 +592,12 @@ CIF fire positions become per-token `RequestOutput.timestamps`.
   (`RMSNorm`, `NeoxRotaryEmbedding`, `GatedMLP`, `Attention`). RMSNorm accumulates
   in fp32 to the store where HF rounds before the weight multiply — the more
   accurate order, one rounding step apart under bf16. `prefill(inputs_embeds,
-  valid[, capacity])` / `step` / `select` handle **left-padded variable-length**
-  prompts (per-row positions = `cumsum(mask) − 1`, HF's masked-generate
-  convention). With `capacity`, the per-layer K/V buffers are preallocated and
-  each step writes its slot in place.
+  valid[, capacity, kv_manager])` / `step` / `select` / `merge` handle **left-padded
+  variable-length** prompts (per-row positions = `cumsum(mask) − 1`, HF's
+  masked-generate convention). With `capacity`, the per-layer K/V buffers are
+  preallocated and each step writes its slot in place; with a `kv_manager` too,
+  which the engine passes by default on CUDA, each row takes its pages from a shared
+  pool instead.
 - `model.py` — module names mirror HF 1:1 (`audio_tower` / `multi_modal_projector` /
   `language_model`); `load_weights` normalizes both the 4.x (`language_model.model.*`)
   and 5.x-resave (`language_model.model.model.*`) key layouts.
@@ -591,13 +619,14 @@ Checkpoint bundles load host-side (`map_location="cpu"`) with the dtype cast
 After both, and before quantized layers are bound, the loader calls
 `BaseAsrModel.adapt_to_compute_dtype()` once. The default does nothing. A model
 whose activations exceed the dtype's range overrides it with a transformation
-that leaves its function unchanged (Paraformer, below). The change lives in
+that leaves its function unchanged (Paraformer, above). The change lives in
 memory only.
 
-Pre-norm residual streams use the waist's fused add+norm operations: Whisper,
-the Qwen2-Audio tower, Paraformer, and Nemotron reuse add+LayerNorm, while the
-Qwen2 LM uses add+RMSNorm. The residual-returning forms carry the unnormalized
-sum into the next sublayer without a separate elementwise launch. Zipformer is
+Pre-norm residual streams use the waist's fused add+norm operations: the
+Conformer, Whisper, the Qwen2-Audio tower, Paraformer, and Nemotron reuse
+add+LayerNorm, while the Qwen2 LM uses add+RMSNorm. The residual-returning forms
+carry the unnormalized sum into the next sublayer without a separate elementwise
+launch. Zipformer is
 intentionally different: its learned bypass is a lerp and its endpoint is
 BiasNorm, so it cannot use the LayerNorm/RMSNorm fusion without changing model
 semantics.
@@ -609,9 +638,11 @@ brief:
 
 1. `class FooEncoder(BaseEncoder)` — `forward`, the introspection properties, and
    (for streaming) either `forward_chunk_paged` or
-   `get_streaming_init_states` / `streaming_forward`.
+   `get_streaming_init_states` / `streaming_forward`, with `slot_state_specs` where
+   every state tensor is fixed-extent.
 2. `class FooModel(BaseAsrModel)` with `from_config` + `load_weights`.
 3. A `CheckpointConverter` + `register_model("foo", ...)` in the package
-   `__init__` — or an `oasr.models` entry point, out of tree.
+   `__init__`, and the package in `_BUILTIN_PACKAGES` — or an `oasr.models` entry
+   point, out of tree.
 4. Build it from `oasr.layers` and add a tiny config to
-   `tests/models/test_layer_waist.py`.
+   `tests/models/test_layer_waist.py` and `tests/models/test_contract.py`.

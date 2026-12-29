@@ -17,9 +17,11 @@ oasr doctor
 ```
 
 - **The kernel cache rebuilds.** Its key covers the kernel sources, so the
-  first start after an upgrade compiles again, for a few minutes. An old
-  cache directory is never read by a new version and can be deleted
-  (`oasr jit prune`, or remove `~/.cache/oasr/jit`).
+  first start after an upgrade that changed them compiles again, for a few
+  minutes. What was built from the old sources is not read again and can be
+  deleted: `oasr jit prune` removes what nothing has loaded for 30 days
+  (`--unused-days 0` everything but each module's last-used build), or remove
+  `~/.cache/oasr/jit`.
 - **Native bundles keep loading.** A bundle written by `oasr-convert` or
   `oasr quantize` loads in later versions. Where a release adds something a
   bundle has to be converted again to get, it says so below.
@@ -120,17 +122,17 @@ the C++ lane instead.
 
 ### The default GEMM tile changed
 
-A GEMM with no tuning entry for its shape, and the GEMM inside the fused CTC
-head, run one configuration per GPU architecture, chosen from measurements on
-that architecture and held in one table for C++ and Python
-([kernels](kernels.md#one-default-configuration-per-architecture)). It was two
+A GEMM whose shape neither a tuning entry nor the cost model places, and the
+GEMM inside the fused CTC head, run one configuration per GPU architecture,
+chosen from measurements on that architecture and held in one table for C++ and
+Python ([kernels](kernels.md#one-default-configuration-per-architecture)). It was two
 tables, and neither tile was the measured one. On Ampere, Ada and the RTX 50
 series the old and the new default are both in the batch-invariant class, so
-outputs are bit-identical and only timing moves. On Hopper and Blackwell the
-default is a different CUTLASS 3.x kernel, whose rounding differs in the last
-bit as any two such kernels do. A tuning file built before the upgrade stays
-valid: an entry names its configuration explicitly, except `"default"`, which
-means this process's default and so follows the table.
+outputs are bit-identical and only timing moves. On Hopper and data-center
+Blackwell the default is a different CUTLASS 3.x kernel, whose rounding differs
+in the last bit as any two such kernels do. A tuning file built before the
+upgrade stays valid: an entry names its configuration explicitly, except
+`"default"`, which means this process's default and so follows the table.
 
 ### `OASR_DISABLE_JIT` degrades before it refuses
 
@@ -140,8 +142,9 @@ function, that one now serves and the log says so once: a portable module in
 place of a tuned one, the C++ attention lane in place of a missing CuTe-DSL
 kernel ([kernels](kernels.md#when-a-backend-cannot-be-had)). A kernel with no
 stand-in is refused as before. `oasr jit status --require-prebuilt` is
-unchanged and still fails on anything that is not the tuned module, which is
-the check for a deployment that wants no stand-in.
+unchanged: it still fails on a tuned module that would have to be compiled,
+stand-in or not, which is the check for a deployment that wants none. A missing
+CuTe-DSL kernel is listed and does not fail it.
 
 ### The container image has no default argument
 
@@ -157,6 +160,12 @@ Every field has a declared type and, where it has one, a range. A value outside
 them raises `TypeError` or `ValueError` naming the field, before the model
 loads. Code that built a configuration with a wrong-typed value and never hit
 the path that read it now fails at construction.
+
+### `long_form_overlap_seconds` is deprecated
+
+`EngineConfig.long_form_overlap_seconds` and `--long-form-overlap-seconds` are
+still accepted, do nothing and warn. They go in 0.3.0. Long-form windows are cut
+in pauses and share no audio, so there is no overlap to set: remove them.
 
 ### The kernel functions refuse a wrong operand
 

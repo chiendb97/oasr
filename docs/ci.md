@@ -1,20 +1,21 @@
 # CI and Testing
 
-Nine workflows under `.github/workflows/`, plus a pre-commit config that mirrors
+Ten workflows under `.github/workflows/`, plus a pre-commit config that mirrors
 the fast half of them locally. Every action they use is pinned to a commit, with
 its tag in a comment; `.github/dependabot.yml` proposes the next one each week,
-along with updates to the Rust lock file and the pinned Python tools.
+along with updates to the Rust lock file and the pinned Python tools, and newer
+base images for `docker/` each month.
 
 | Workflow | Runner | Trigger | Gates |
 |---|---|---|---|
-| `lint.yml` | GitHub-hosted | push to `main`, every PR | black, isort, ruff, the mypy ratchet, the release-metadata check, the sdist built from a clean clone, `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, `cargo deny check licenses` and a current `THIRD_PARTY_LICENSES.md` |
+| `lint.yml` | GitHub-hosted | push to `main`, every PR; manual | black, isort, ruff, the mypy ratchet, the GPU suite split, the release-metadata check, the generated blocks and the commands in the docs, the sdist built from a clean clone, `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, `cargo deny check licenses`, a current `THIRD_PARTY_LICENSES.md` and the Helm chart |
 | `build.yml` | GitHub-hosted (manylinux container) | PRs touching the packaging files (`setup.py`, `pyproject.toml`, `CMakeLists.txt`, `MANIFEST.in`, the `_C` sources, `rust/`, `ci/wheels/`); weekly; manual | the release build for one Python: the sdist, a cp312 wheel built from it by `ci/wheels/build.sh`, `ci/wheels/check_wheel.py` (static and in a clean install). Nothing is published |
-| `test-cpu.yml` | GitHub-hosted | push to `main`, every PR | `pytest tests/` on Python 3.10 + 3.12 with no GPU, behind a `--min-passed` coverage floor |
-| `aot.yml` | GitHub-hosted, in the CUDA devel image | PRs and pushes touching `csrc/`, `include/`, `oasr/jit/`, `oasr/aot.py` or `oasr/compilation_context.py`; manual | each portable kernel module compiles for five architectures at once, through `python -m oasr.aot`, and the provider it writes lists what was asked |
-| `test-gpu.yml` | self-hosted `oasr-gpu` | manual (the nightly schedule is off while no runner is registered) | the full suite **with `--strict-assets`**, split per family, plus the `slow` and `concurrent` markers |
-| `test-gpu-modal.yml` | GitHub-hosted → Modal GPU | manual only | the same per-family split, on one rented accelerator per architecture (sm_80 / 89 / 90 / 100 / 120) |
-| `docs.yml` | GitHub-hosted | PRs and pushes touching `docs/`, `mkdocs.yml` or the hook | `mkdocs build --strict` (broken links and anchors, pages missing from the nav); deploys the site to GitHub Pages from `main` |
-| `release.yml` | GitHub-hosted | a `v*` tag; manual (`testpypi` = a dev build to TestPyPI) | the sdist, manylinux_2_28 wheels for CPython 3.10–3.13 built from it, `ci/wheels/check_wheel.py` (static and in a clean install), then TestPyPI, and PyPI after a reviewer approves; the container image, built once from the cp312 wheel, pushed by commit and tagged with the version after that approval; the GitHub Release (source tarball with CUTLASS, the PyPI files, `SHA256SUMS`, notes from the CHANGELOG), drafted, then published last — see [releasing.md](releasing.md) |
+| `test-cpu.yml` | GitHub-hosted | push to `main`, every PR; manual | `pytest tests/` on Python 3.10 + 3.12 with no GPU, behind a `--min-passed` coverage floor; on a PR, the stable Python API against the base branch's record |
+| `aot.yml` | GitHub-hosted, in the CUDA devel image | PRs and pushes touching `csrc/`, `include/`, `oasr/jit/`, `oasr/aot.py`, `oasr/compilation_context.py`, `oasr/tune/prebuild.py` or `.gitmodules`; manual | each portable kernel module compiles for five architectures at once, through `python -m oasr.aot`, and the provider it writes lists what was asked |
+| `test-gpu.yml` | self-hosted `oasr-gpu` | manual (the nightly schedule is off while no runner is registered) | the full suite **with `--strict-assets`**, split per family and once more in one process, plus the `slow` and `concurrent` markers |
+| `test-gpu-modal.yml` | GitHub-hosted → Modal GPU | manual only | the same per-family split, on one rented sm_120 accelerator, or with `gpus=all` on one per architecture (sm_80 / 89 / 90 / 100 / 120) |
+| `docs.yml` | GitHub-hosted | PRs and pushes touching `docs/`, `mkdocs.yml`, `requirements-docs.txt` or the hook; manual | `mkdocs build --strict` (broken links and anchors, pages missing from the nav); deploys the site to GitHub Pages from `main` |
+| `release.yml` | GitHub-hosted | a `v*` tag; manual (`testpypi` = a dev build to TestPyPI, `image` = the container image pushed as `sha-<commit>`) | the sdist, manylinux_2_28 wheels for CPython 3.10–3.13 built from it, `ci/wheels/check_wheel.py` (static and in a clean install), then TestPyPI, and PyPI after a reviewer approves; the container image, built once from the cp312 wheel, pushed by commit and tagged with the version after that approval; the GitHub Release (source tarball with CUTLASS, the PyPI files, `SHA256SUMS`, notes from the CHANGELOG), drafted, then published last — see [releasing.md](releasing.md) |
 | `security.yml` | GitHub-hosted | weekly; manual; PRs touching `rust/Cargo.lock`, `rust/deny.toml` or `.gitleaksignore` | `cargo deny check advisories bans sources` and gitleaks over the whole history: the release workflow's `audit` job, on a schedule, because an advisory is published on its own date and not on a release's |
 | `scorecard.yml` | GitHub-hosted | push to `main`; weekly; a branch-protection change | OpenSSF Scorecard. Results go to code scanning and to the public Scorecard API. Not a gate |
 
@@ -26,24 +27,28 @@ pip install -r requirements-dev.txt
 black --check oasr/ tests/ benchmarks/ scripts/ ci/
 isort --check-only oasr/ tests/ benchmarks/ scripts/ ci/
 ruff check oasr/ tests/ benchmarks/ scripts/ ci/
+python ci/gpu_suites.py --check
 python scripts/mypy_ratchet.py
 python scripts/check_release_metadata.py
+python scripts/gen_docs.py --check
+python scripts/check_doc_commands.py
+ci/check_chart.sh                              # helm and kubeconform on PATH
 
-cd rust && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
-cd rust && cargo clippy -p oasr-core --lib -- -D warnings
+(cd rust && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)
+(cd rust && cargo clippy -p oasr-core --lib -- -D warnings)
 
 # Licenses (cargo install --locked cargo-deny; cargo install --locked cargo-about --features cli)
-cd rust && cargo deny check licenses
+(cd rust && cargo deny check licenses)
 python scripts/third_party_licenses.py --check
 ```
 
 `check_release_metadata.py` holds together the facts a release repeats: the
-version (`oasr/__init__.py` is the source; `rust/Cargo.toml`, `CITATION.cff`
-and the `CHANGELOG.md` entry must match it), the default CUDA architecture
-lists in `setup.py`, `CMakeLists.txt` and `oasr/jit/core.py`, and the Python
-classifiers against `requires-python`. The licenses job fails on a Rust crate
-whose license is not on `rust/deny.toml`'s reviewed allow-list, and on a
-`THIRD_PARTY_LICENSES.md` that no longer matches `Cargo.lock`; cargo-about is
+version (`oasr/__init__.py` is the source; `rust/Cargo.toml`, `CITATION.cff`,
+`charts/oasr/Chart.yaml` and the `CHANGELOG.md` entry must match it), the default
+CUDA architecture lists in `setup.py`, `CMakeLists.txt` and `oasr/jit/core.py`,
+and the Python classifiers against `requires-python`. The licenses job fails on a
+Rust crate whose license is not on `rust/deny.toml`'s reviewed allow-list, and on
+a `THIRD_PARTY_LICENSES.md` that no longer matches `Cargo.lock`; cargo-about is
 pinned there because its output is the file.
 
 Or install the hooks and let them run on commit:
@@ -61,10 +66,7 @@ upstream release with no change to this repo.
 A full local GPU run additionally needs the external assets exported:
 
 ```bash
-set -a; source .env; set +a                      # CKPT_DIR, AUDIO_DIR
-export WAV_DIR="$AUDIO_DIR"
-export AUDIO_PATH=$(ls "$AUDIO_DIR"/*.wav | head -1)
-export ZIPFORMER_CKPT=/path/to/icefall-asr-librispeech-zipformer-large-cr-ctc-...
+set -a; source .env; set +a                      # the asset paths .env.example lists
 
 pytest tests/ -m "not slow and not concurrent" -q -rs
 ```
@@ -145,8 +147,8 @@ evidence instead of at the runner's limit with none.
 
 ### Damaged audio
 
-`rust/crates/oasr-asr/tests/robustness.rs` damages every audio fixture a few
-hundred deterministic ways (cut short, bytes changed, a piece repeated or
+`rust/crates/oasr-asr/tests/robustness.rs` damages each container fixture in 150
+or 300 deterministic ways (cut short, bytes changed, a piece repeated or
 removed) and requires each to be refused or decoded: no panic, no fault, no
 sample that is not a number, no more audio than the cap. It runs in
 `cargo test`. `rust/fuzz/` holds coverage-guided targets for the same entry
@@ -155,7 +157,10 @@ behind a checksum or a length field; they are run by hand, not in CI.
 
 ### Adding a gated input
 
-Add an `Asset` to `tests/assets.py`; nothing else changes. Then, in the test:
+Add an `Asset` to `tests/assets.py`, its path to `.env.example`, and its source to
+`ci/modal_assets.py` (`SOURCES`, or `NO_PUBLIC_SOURCE` with the reason): a strict
+Modal run fails on an asset it has neither fetched nor allow-listed. Then, in the
+test:
 
 ```python
 @pytest.mark.requires_assets("MY_CKPT")      # class or function
@@ -243,9 +248,9 @@ denominator; `TestPerFamilyRates` checks that, and that its counts add up to its
 rate. The `llm` and `llm_kv_fp8` rows carry one for sm_90.
 
 An entry may pin `decode_options`, which is the decode configuration the rate was
-measured under. The `llm` row does: for a speech-LLM the prompt is part of what
-is being asked, and a different prompt moves the WER with no defect behind it.
-That row is also the family's only end-to-end check — its decode path is the one
+measured under. The four `llm*` rows do: for a speech-LLM the prompt is part of
+what is being asked, and a different prompt moves the WER with no defect behind
+it. Those rows are also the family's end-to-end check — its decode path is the one
 with per-row KV offsets, group merging, paged KV and step CUDA graphs behind it,
 and a graph that captured the wrong thing returns a *plausible transcript*, which
 is exactly what a tensor oracle cannot see.
@@ -289,7 +294,7 @@ import error rather than a merge).
 
 |  | self-hosted (`test-gpu.yml`) | Modal (`test-gpu-modal.yml`) |
 |---|---|---|
-| GPU | the reference box — one SM | one accelerator per architecture, `ARCH_SWEEP` |
+| GPU | the reference box — one SM | one sm_120 accelerator; one per architecture (`ARCH_SWEEP`) with `gpus=all` |
 | checkpoints | already on disk | a Volume the container fills itself |
 | cost | none | GPU-minutes per run |
 | when | on demand; nightly once a runner is registered again | on demand only — per PR, or when the box is busy or wedged |
@@ -309,8 +314,8 @@ What a matrix does *not* buy is coverage of the shape-aware rule tables. Those
 are pure functions of `(op, M, N, K, dtype, sm)` — `test_gemm_heuristic.py` used
 to skip its whole rule-table suite unless the running SM matched the rules, which
 meant an SM120 table nobody could validate anywhere else. It now checks every
-*registered* architecture's table from any box, and the matrix is left to do what
-only it can: run the kernels.
+*registered* architecture's table on any one GPU, and the matrix is left to do
+what only it can: run the kernels.
 
 Nothing triggers the Modal workflow automatically — no schedule, no
 `pull_request` — because every run is rented GPU-minutes. Run it from
@@ -332,19 +337,20 @@ developer box:
 ```bash
 modal run ci/modal_app.py::main --gpus H100,B200 --dry-run    # the plan and its worst-case bill
 modal run ci/modal_app.py::main --gpus all --max-usd 100      # one per architecture (worst case ~$96)
-modal run ci/modal_app.py::main --gpus H100,B200              # a subset
+modal run ci/modal_app.py::main --gpus H100,B200 --max-usd 60 # a subset (worst case ~$52)
 modal run ci/modal_app.py::main --gpus L40S --suites kernels  # one arch, one family
 modal run ci/modal_app.py::main --gpus B200 --no-assets \
     --paths tests/kernels/test_fmha.py,tests/models/test_layer_waist.py
 ```
 
-`--gpus all` expands to `ARCH_SWEEP` in `ci/modal_app.py`: one accelerator per
-distinct SM rather than one per product, because two L40S-class cards run the
-same kernels. Every (gpu, suite) pair is a separate container and they all run
-concurrently.
+`--gpus all` expands to `ARCH_SWEEP` in `ci/modal_app.py`: one accelerator for
+each of sm_80 / 89 / 90 / 100 / 120 rather than one per product, because two
+L40S-class cards run the same kernels. `T4` and `A10G` run only when named. Every
+(gpu, suite) pair is a separate container and they all run concurrently.
 
 | accelerator | SM | notes |
 |---|---|---|
+| `T4` | sm_75 | Turing |
 | `A100-40GB` / `A100-80GB` | sm_80 | Ampere; matches the A30 dev box's arch |
 | `A10G` | sm_86 | |
 | `L4` / `L40S` | sm_89 | Ada |
@@ -400,15 +406,15 @@ same way on both.
 a Hub repo id, a URL, a handful of raw files out of a git tree — and
 
 ```bash
-modal run ci/modal_app.py::fetch_assets            # ~20 GiB, once
+modal run ci/modal_app.py::fetch_assets            # ~29 GiB, once
 modal run ci/modal_app.py::fetch_assets --dry-run  # the plan, first
 modal run ci/modal_app.py::fetch_assets --skip SPEECH_LLM_CKPT
 ```
 
 downloads them **inside the container**, straight into the Volume they will be
 read from. It is idempotent: an asset whose marker file is already in place costs
-one `stat`. The workflow runs it on every dispatch so a new source reaches CI
-without anybody remembering to.
+one `stat`. The workflow runs it on every dispatch that uses the checkpoints (the
+default), so a new source reaches CI without anybody remembering to.
 
 This replaced a 29 GiB upload from whichever developer machine had `.env` set.
 That upload was slow, it was not reproducible — whatever happened to be on that
@@ -421,8 +427,9 @@ Not everything has a public source. Four assets are listed in
 `modal_assets.NO_PUBLIC_SOURCE` with the reason — WeNet's librispeech
 `u2pp_conformer` release (`wenet.org.cn/downloads` now 404s for it, and the only
 Hub mirror ships an exported TorchScript `final.zip` the converter cannot read),
-the generated tiny Qwen2-Audio fixture, and a locally built k2 `HLG.pt`. Those
-are uploaded once, per asset:
+the generated tiny Qwen2-Audio fixture, a locally built k2 lang directory and the
+`HLG.pt` in it. All but the lang directory, which has no place in the Volume
+(`LANG_DIR` declares no `relpath`), are uploaded once, per asset:
 
 ```bash
 set -a; source .env; set +a
@@ -433,7 +440,9 @@ modal run ci/modal_app.py::seed_assets --only CKPT_DIR,SPEECH_LLM_TINY
 `ALLOW_MISSING` is derived from that same dict rather than written out again, so
 an asset that gains a public source drops off the allow-list by itself — an
 allow-list that outlives the gap it documented is the exact failure `--strict-assets`
-exists to prevent.
+exists to prevent. Four more names are listed beside it: the two oracles captured
+inside a checkpoint (`SPEECH_LLM_TINY_REF`, `OASR_PARAFORMER_REF`) and the two
+attention libraries the image does not install (`FLASH_ATTN_3`, `FLASHINFER`).
 
 A second Volume caches the JIT artifacts, partitioned per architecture under
 `/jit/sm<cc>`. Without it every run recompiles the kernels from cold, because
@@ -446,8 +455,8 @@ prefix.
 ### The image, and what is *not* in it
 
 One image serves every architecture. The CMake half of the build compiles no
-CUDA (`OASR_SOURCES` is six `.cc` files), so `CUDA_ARCHITECTURES` is the whole
-list `80;86;89;90;100;120` and costs nothing; the kernels that actually differ
+kernel (`OASR_SOURCES` is seven `.cc` files), so `CUDA_ARCHITECTURES` is a wide
+list, `80;86;89;90;100;120`, and costs nothing; the kernels that actually differ
 per arch are JIT-compiled for it, ahead of the GPU run. An image per arch would
 mean an image build per arch for no coverage.
 
@@ -456,31 +465,33 @@ out to `nvcc` at run time, and CUDA 13 because sm_100 is built for the
 `sm_100f` family target, which nvcc 12.8 rejects -- a 12.8 image compiled
 nothing for a B200. Torch is the release's: 2.12 from the `cu130` index, the
 build the PyPI wheels are made against, with torchcodec 0.13 beside it.
-torchaudio has no release for torch 2.12 (its last, 2.11, does not load against
-it), so the image builds it from the `v2.11.0` tag against that torch, CPU ops
-only, in a cached layer: the suite uses it as an oracle and to read audio, while
-OASR itself no longer imports it.
+torchaudio has no release for torch 2.12, and PyPI's wheel of its last, 2.11, does
+not load against it, so the image builds it from the `v2.11.0` tag against that
+torch, CPU ops only, in a cached layer: the suite uses it as an oracle and to read
+audio, while OASR serves without it, short of a Kaldi option its own frontend does
+not compute (`dither`, `snip_edges=False`, `use_energy`).
 
-**`3rdparty/cutlass` is not uploaded.** It is 26 069 files and 2.0 GiB, and it
-was going into the image context on every `modal run`, dwarfing the code change
-that prompted the run. The container fetches the pinned commit from GitHub as a
-source tarball in its own cached layer, keeps the two include roots
-`oasr/jit/env.py` collects, and symlinks it to `/repo/3rdparty/cutlass` — which
-is the only place that function looks. The sha comes from
-`git ls-tree HEAD 3rdparty/cutlass`, i.e. from the *index*, so it is correct
-whether or not the submodule is checked out. That is why the workflow's
+**`3rdparty/cutlass` is not uploaded.** It is 8 256 files and 181 MiB (2.0 GiB in
+a checkout that has also built it), and it was going into the image context on
+every `modal run`, dwarfing the code change that prompted the run. The container
+fetches the pinned commit from GitHub as a source tarball in its own cached
+layer, keeps the two include roots `oasr/jit/env.py` collects, and symlinks it to
+`/repo/3rdparty/cutlass` — which is the only place that function looks. The sha
+comes from `git ls-tree HEAD 3rdparty/cutlass`, i.e. from the *commit*, so it is
+correct whether or not the submodule is checked out. That is why the workflow's
 `actions/checkout` no longer asks for submodules.
 
 ### Security — this repo is public
 
-`test-gpu.yml` triggers on `schedule` and `workflow_dispatch` only. **Never add
+`test-gpu.yml` triggers on `workflow_dispatch` only. **Never add
 `pull_request`** — a fork PR would execute arbitrary code on the maintainer's
 machine. The Modal workflow does not have that problem: the GitHub-hosted job
 only holds a token and the GPU work happens in Modal's sandbox. It is dispatch-only, so
 only someone with write access can start it. A dispatch with `pr=<n>` for a PR
 from a fork is refused unless `allow_fork` is ticked: the GitHub-hosted job
 *imports* the checked-out `ci/modal_app.py` with the Modal token in its
-environment, so a fork's code could read that token. Review the diff first.
+environment, so a fork's code could read that token. Review the diff first, and
+pass the commit you read as `sha=`: the run is refused if the PR has moved past it.
 
 ## The one job that compiles kernels: `aot.yml`
 
@@ -530,7 +541,7 @@ directly.
 
 Files whose every test allocates on `device="cuda"` carry a module-level
 `pytestmark` skip, the tests that need the compiled `_C` gate on the `OASR_C`
-asset (see below), and `@pytest.mark.cuda` actually gates.
+asset (see above), and `@pytest.mark.cuda` actually gates.
 
 Three rules follow, each of which cost a red run to learn:
 
@@ -555,9 +566,9 @@ Three rules follow, each of which cost a red run to learn:
   locally: on CI the files are already absent, so there is nothing left to find.
 
 Python 3.10 is in the matrix because `pyproject.toml` declares
-`requires-python = ">=3.10"`, and a floor nobody tests is a guess. That floor is
-real: `oasr/decoder/wfst/graph_image.py` annotates defaults with PEP 604 unions
-(`np.ndarray | None`) and has no `from __future__ import annotations`, so
+`requires-python = ">=3.10,<3.14"`, and a floor nobody tests is a guess. That
+floor is real: `oasr/decoder/wfst/graph_image.py` annotates defaults with PEP 604
+unions (`np.ndarray | None`) and has no `from __future__ import annotations`, so
 importing it on 3.9 raises `TypeError` at def time.
 
 ## Why mypy is a ratchet, not a gate
@@ -617,8 +628,9 @@ it is in the baseline like any other.
 - **`oasr-core` allows `clippy::useless_conversion` at crate scope** — it fires
   inside `#[pyfunction]`'s own expansion, where a function-level `#[allow]` does
   not reach.
-- **`oasr-server-grpc` allows `clippy::result_large_err`** — `tonic::Status` is
-  176 bytes and is tonic's type, not ours.
+- **`oasr-server-grpc` and `oasr-server-http` allow `clippy::result_large_err`** —
+  `tonic::Status` is 176 bytes and is tonic's type, not ours; the HTTP helpers'
+  error is the rendered response, 128 bytes.
 
 ## Rust: never `cargo --workspace`
 
