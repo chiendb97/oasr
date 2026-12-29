@@ -309,6 +309,7 @@ class OASRClient(_BaseClient):
         prompt: Optional[str] = None,
         response_format: str = "json",
         temperature: Optional[float] = None,
+        timestamp_granularities: Optional[Iterable[str]] = None,
         timeout: Optional[float] = None,
     ) -> Transcription:
         """Translate speech to English.
@@ -316,7 +317,8 @@ class OASRClient(_BaseClient):
         Needs a checkpoint whose decode family has a task control (Whisper);
         anything else answers ``400`` naming the limitation rather than
         transcribing and calling it a translation.  ``language`` is the
-        **source** language hint.
+        **source** language hint; ``timestamp_granularities`` times the English
+        words.
         """
         return self._post(
             "/v1/audio/translations",
@@ -326,7 +328,7 @@ class OASRClient(_BaseClient):
             prompt=prompt,
             response_format=response_format,
             temperature=temperature,
-            timestamp_granularities=None,
+            timestamp_granularities=timestamp_granularities,
             timeout=timeout,
         )
 
@@ -414,6 +416,7 @@ class AsyncOASRClient(_BaseClient):
         prompt: Optional[str] = None,
         response_format: str = "json",
         temperature: Optional[float] = None,
+        timestamp_granularities: Optional[Iterable[str]] = None,
         timeout: Optional[float] = None,
     ) -> Transcription:
         """:meth:`OASRClient.translate`, awaited."""
@@ -425,7 +428,7 @@ class AsyncOASRClient(_BaseClient):
             prompt=prompt,
             response_format=response_format,
             temperature=temperature,
-            timestamp_granularities=None,
+            timestamp_granularities=timestamp_granularities,
             timeout=timeout,
         )
 

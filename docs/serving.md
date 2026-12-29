@@ -107,7 +107,13 @@ oasr convert /path/to/wenet /path/to/native        # forwards to oasr-convert
 
 `--ckpt-dir` switches from "call a server" to "load the engine in this process",
 which is the path `examples/recognize/local_engine.py` spells out; everything
-else uses `--url` (default `http://127.0.0.1:8080`).
+else uses `--url` (default `http://127.0.0.1:8080`). `oasr translate` takes the
+same options as `oasr transcribe`.
+
+The server writes the subtitles and cuts the segments. With `--ckpt-dir`, both
+commands therefore refuse `--response-format srt` and `vtt` and
+`--timestamp-granularity segment`, and `verbose_json` holds only `text` and, when
+asked for, `words`.
 
 ### `oasr.client`
 
@@ -120,6 +126,7 @@ print(client.translate("entretien.m4a", language="fr").text)
 
 # Word timings — `words` is empty unless asked for, and the request is
 # refused outright if the running decode family cannot align.
+# `translate` takes the same arguments, and times the English words.
 timed = client.transcribe(
     "meeting.mp3", response_format="verbose_json", timestamp_granularities=["word"]
 )
@@ -273,8 +280,9 @@ otherwise. `request_id` and `finish_reason` are OASR extensions.
 
 ### `POST /v1/audio/translations`
 
-Identical, minus `timestamp_granularities`, and it forces `task=translate`.
-`language` is the **source** language hint.
+It takes the same fields and forces `task=translate`. `language` is the
+**source** language hint, and `timestamp_granularities[]` times the English
+words.
 
 This needs a checkpoint whose decode family has a task control — Whisper today.
 Anything else answers `400` naming the limitation instead of transcribing and

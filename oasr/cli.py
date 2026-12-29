@@ -55,7 +55,7 @@ def _add_common_transcribe_args(p: argparse.ArgumentParser) -> None:
         "--response-format",
         default="text",
         choices=RESPONSE_FORMATS,
-        help="server-side rendering (default: text)",
+        help="how to print the result (default: text); `srt` and `vtt` need a server",
     )
     p.add_argument(
         "--timestamp-granularity",
@@ -64,8 +64,8 @@ def _add_common_transcribe_args(p: argparse.ArgumentParser) -> None:
         choices=("segment", "word"),
         help=(
             "request timestamps (repeatable); needs --response-format "
-            "verbose_json.  A decode family that cannot align rejects the "
-            "request rather than answering without them"
+            "verbose_json, and `segment` needs a server.  A decode family that "
+            "cannot align rejects the request rather than answering without them"
         ),
     )
     p.add_argument("-o", "--output", help="write to this file instead of stdout")
@@ -237,9 +237,43 @@ def _render(result: Transcription, response_format: str) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
+def _refused_with_ckpt_dir(args: argparse.Namespace) -> Optional[str]:
+    """Why an in-process run cannot give what *args* asks for; ``None`` if it can.
+
+    The front-end cuts the segments and writes the subtitles, not the engine, and
+    only ``verbose_json`` has a place for word times.  All three used to be
+    dropped: plain text in their place, exit 0.
+    """
+    use_a_server = (
+        "or start a server and leave out --ckpt-dir:\n"
+        "  oasr serve --ckpt-dir <dir> --service-mode offline"
+    )
+    granularities = args.timestamp_granularities or ()
+    if "segment" in granularities:
+        return (
+            "--timestamp-granularity segment is not available with --ckpt-dir: "
+            f"a server cuts the segments.\nAsk for `word` instead, {use_a_server}"
+        )
+    if granularities and args.response_format != "verbose_json":
+        # Before the subtitles: a server refuses this pair as well.
+        return "--timestamp-granularity word needs --response-format verbose_json"
+    if args.response_format in ("srt", "vtt"):
+        return (
+            f"--response-format {args.response_format} is not available with --ckpt-dir: "
+            "a server writes the subtitles.\n"
+            f"Ask for `text`, `json` or `verbose_json` instead, {use_a_server}"
+        )
+    return None
+
+
 def _cmd_transcribe(args: argparse.Namespace, *, task: str) -> int:
     args.task = task
     if args.ckpt_dir:
+        # Before the checkpoint is loaded, which takes much longer than the answer.
+        refused = _refused_with_ckpt_dir(args)
+        if refused:
+            print(f"error: {refused}", file=sys.stderr)
+            return 2
         results = _transcribe_locally(args)
     else:
         results = _transcribe_remotely(args, task=task)
@@ -269,15 +303,16 @@ def _transcribe_remotely(args: argparse.Namespace, *, task: str) -> List[Transcr
     call = client.translate if task == "translate" else client.transcribe
     out: List[Transcription] = []
     for path in args.audio:
-        kwargs = {
-            "language": args.language,
-            "prompt": args.prompt,
-            "response_format": args.response_format,
-            "temperature": args.temperature,
-        }
-        if task != "translate":
-            kwargs["timestamp_granularities"] = args.timestamp_granularities
-        out.append(call(path, **kwargs))
+        out.append(
+            call(
+                path,
+                language=args.language,
+                prompt=args.prompt,
+                response_format=args.response_format,
+                temperature=args.temperature,
+                timestamp_granularities=args.timestamp_granularities,
+            )
+        )
     return out
 
 

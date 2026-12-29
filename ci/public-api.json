@@ -237,6 +237,7 @@
           "kw:prompt?",
           "kw:response_format?",
           "kw:temperature?",
+          "kw:timestamp_granularities?",
           "kw:timeout?"
         ]
       }
@@ -269,6 +270,7 @@
           "kw:prompt?",
           "kw:response_format?",
           "kw:temperature?",
+          "kw:timestamp_granularities?",
           "kw:timeout?"
         ]
       }

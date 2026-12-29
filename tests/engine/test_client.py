@@ -212,6 +212,15 @@ class TestRequestShape:
     def test_translate_hits_the_other_route(self, server, wav):
         OASRClient(server).translate(wav, language="fr")
         assert _Stub.last["path"] == "/v1/audio/translations"
+        assert "timestamp_granularities[]" not in _Stub.last["fields"]["__all__"]
+
+    def test_translate_sends_the_timestamp_granularities(self, server, wav):
+        OASRClient(server).translate(
+            wav, response_format="verbose_json", timestamp_granularities=["word", "segment"]
+        )
+        assert _Stub.last["path"] == "/v1/audio/translations"
+        sent = _Stub.last["fields"]["__all__"]
+        assert sent["timestamp_granularities[]"] == ["word", "segment"]
 
     def test_a_default_model_is_applied_to_every_call(self, server, wav):
         OASRClient(server, model="whisper-1").transcribe(wav)
@@ -336,6 +345,19 @@ class TestAsyncClient:
 
         assert asyncio.run(go()).text == "hello world"
         assert _Stub.last["path"] == "/v1/audio/translations"
+
+    def test_async_translate_sends_the_timestamp_granularities(self, server, wav):
+        import asyncio
+
+        async def go():
+            async with AsyncOASRClient(server) as client:
+                return await client.translate(
+                    wav, response_format="verbose_json", timestamp_granularities=["word"]
+                )
+
+        asyncio.run(go())
+        assert _Stub.last["path"] == "/v1/audio/translations"
+        assert _Stub.last["fields"]["__all__"]["timestamp_granularities[]"] == ["word"]
 
 
 class TestRealtimeStreaming:
@@ -689,6 +711,18 @@ class TestCli:
         capsys.readouterr()
         assert _Stub.last["path"] == "/v1/audio/translations"
 
+    @pytest.mark.parametrize("command", ["transcribe", "translate"])
+    def test_timestamp_granularities_reach_the_server(self, server, wav, capsys, command):
+        """``translate`` took ``--timestamp-granularity`` and dropped it, exit 0."""
+        from oasr.cli import main
+
+        argv = [command, str(wav), "--url", server, "--response-format", "verbose_json"]
+        argv += ["--timestamp-granularity", "word", "--timestamp-granularity", "segment"]
+        assert main(argv) == 0
+        capsys.readouterr()
+        sent = _Stub.last["fields"]["__all__"]
+        assert sent["timestamp_granularities[]"] == ["word", "segment"]
+
     def test_several_files_in_one_invocation(self, server, wav, capsys):
         from oasr.cli import main
 
@@ -735,6 +769,54 @@ class TestCli:
         monkeypatch.setattr(cli, "_transcribe_locally", lambda args: [ok, failed])
         assert cli.main(["transcribe", str(wav), str(wav), "--ckpt-dir", "/x"]) == 1
         assert "1 of 2 file(s) failed" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("command", ["transcribe", "translate"])
+    @pytest.mark.parametrize(
+        "options, named",
+        [
+            ("--response-format verbose_json --timestamp-granularity segment", "segment"),
+            (
+                "--response-format verbose_json --timestamp-granularity word "
+                "--timestamp-granularity segment",
+                "segment",
+            ),
+            ("--response-format srt", "--response-format srt"),
+            ("--response-format vtt", "--response-format vtt"),
+            ("--timestamp-granularity word", "--response-format verbose_json"),
+            ("--timestamp-granularity word --response-format json", "verbose_json"),
+            # A server refuses this pair too, so the advice is not to start one.
+            ("--timestamp-granularity word --response-format srt", "verbose_json"),
+        ],
+    )
+    def test_what_ckpt_dir_cannot_serve_is_refused(
+        self, wav, monkeypatch, capsys, command, options, named
+    ):
+        """Each was dropped: plain text printed in its place, exit 0."""
+        import oasr.cli as cli
+
+        def loaded(args):
+            raise AssertionError("the engine was loaded for a request it cannot serve")
+
+        monkeypatch.setattr(cli, "_transcribe_locally", loaded)
+        assert cli.main([command, str(wav), "--ckpt-dir", "/x", *options.split()]) == 2
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert err.startswith("error: ") and named in err
+
+    @pytest.mark.parametrize("response_format", ["text", "json", "verbose_json"])
+    def test_what_ckpt_dir_can_serve_is_served(self, wav, monkeypatch, capsys, response_format):
+        import oasr.cli as cli
+
+        timed = Transcription(text="hello", words=[{"word": "hello", "start": 0.0, "end": 0.5}])
+        monkeypatch.setattr(cli, "_transcribe_locally", lambda args: [timed])
+        argv = ["transcribe", str(wav), "--ckpt-dir", "/x", "--response-format", response_format]
+        if response_format == "verbose_json":
+            argv += ["--timestamp-granularity", "word"]
+        assert cli.main(argv) == 0
+        out = capsys.readouterr().out
+        assert "hello" in out
+        if response_format == "verbose_json":
+            assert json.loads(out)["words"] == timed.words
 
     def test_in_process_audio_is_resampled_to_the_model_rate(self, tmp_path):
         """With soxr, not torchaudio: torchaudio's last release does not load
