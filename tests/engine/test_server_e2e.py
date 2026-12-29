@@ -1292,6 +1292,8 @@ class TestAServerWithAnApiKey:
         websockets = pytest.importorskip("websockets")
         import asyncio
 
+        from websockets.exceptions import InvalidHandshake
+
         from oasr.client import _ws_header_kwarg
 
         samples, rate = pcm
@@ -1311,7 +1313,7 @@ class TestAServerWithAnApiKey:
                     if event["type"].endswith("transcription.completed"):
                         return str(event["transcript"])
 
-        with pytest.raises(websockets.exceptions.InvalidHandshake) as refused:
+        with pytest.raises(InvalidHandshake) as refused:
             asyncio.run(session({}))
         assert "401" in str(refused.value)
         assert len(_words(asyncio.run(session(_bearer(KEY))))) >= 8

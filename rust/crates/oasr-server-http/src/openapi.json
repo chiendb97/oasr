@@ -299,6 +299,28 @@
                     "type": "boolean",
                     "default": false,
                     "description": "Answer with server-sent events. `json` and `text` formats only."
+                  },
+                  "timestamp_granularities[]": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "segment",
+                        "word"
+                      ]
+                    },
+                    "description": "With `response_format=verbose_json`: the times of the English words. `word` adds a `words` array; `segment` cuts `segments` into phrases. Refused by a model that does not time words."
+                  },
+                  "chunking_strategy": {
+                    "description": "`\"auto\"`, or a `server_vad` object as a JSON string. Needs a server started with `--vad-mode`. Whisper does not find spans of speech: under `observe` the one segment carries the file's `no_speech_prob`.",
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "object"
+                      }
+                    ]
                   }
                 }
               }

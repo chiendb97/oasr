@@ -1056,43 +1056,45 @@ async fn the_api_description_names_every_route_and_only_those() {
     }
 }
 
-/// The fields the description gives the upload route are the ones the route
+/// The fields the description gives each upload route are the ones the route
 /// itself says it takes, when it refuses one it does not know.
 #[tokio::test]
 async fn the_described_upload_fields_are_the_ones_the_route_takes() {
-    let audio = wav(1_600);
-    let (status, body) = send(
-        router(ServiceMode::Offline, &[]),
-        upload(
-            "/v1/audio/transcriptions",
-            &[("no_such_field", "1")],
-            Some(("a.wav", "audio/wav", &audio)),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    let message = json(&body)["error"]["message"].as_str().unwrap().to_owned();
-    let listed = message
-        .split_once("this route takes ")
-        .expect("the refusal lists the fields")
-        .1
-        .replace(" and ", ", ");
-    let mut takes: Vec<&str> = listed.split(", ").map(str::trim).collect();
-    takes.sort_unstable();
-
     let doc: serde_json::Value =
         serde_json::from_str(oasr_server_http::router::openapi_document()).unwrap();
-    let schema = &doc["paths"]["/v1/audio/transcriptions"]["post"]["requestBody"]["content"]
-        ["multipart/form-data"]["schema"];
-    let mut described: Vec<&str> = schema["properties"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    described.sort_unstable();
-    assert_eq!(described, takes);
-    assert_eq!(schema["additionalProperties"], false);
+    let audio = wav(1_600);
+    for path in ["/v1/audio/transcriptions", "/v1/audio/translations"] {
+        let (status, body) = send(
+            router(ServiceMode::Offline, &[]),
+            upload(
+                path,
+                &[("no_such_field", "1")],
+                Some(("a.wav", "audio/wav", &audio)),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        let message = json(&body)["error"]["message"].as_str().unwrap().to_owned();
+        let listed = message
+            .split_once("this route takes ")
+            .expect("the refusal lists the fields")
+            .1
+            .replace(" and ", ", ");
+        let mut takes: Vec<&str> = listed.split(", ").map(str::trim).collect();
+        takes.sort_unstable();
+
+        let schema =
+            &doc["paths"][path]["post"]["requestBody"]["content"]["multipart/form-data"]["schema"];
+        let mut described: Vec<&str> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        described.sort_unstable();
+        assert_eq!(described, takes, "{path}");
+        assert_eq!(schema["additionalProperties"], false, "{path}");
+    }
 }
 
 /// Every response names its request, whatever became of it: served, refused
