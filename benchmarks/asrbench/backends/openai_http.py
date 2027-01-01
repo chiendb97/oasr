@@ -32,6 +32,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -131,17 +132,26 @@ def parse_prometheus(text: str) -> Dict[str, float]:
 
 
 class _WsStream(StreamSession):
-    """One OpenAI-realtime transcription session over a WebSocket."""
+    """One OpenAI-realtime transcription session over a WebSocket.
+
+    The server completes each utterance as it ends, and the session stays open
+    for the next, so no ``completed`` says that it is the last.  A ``clear`` sent
+    behind the commit does: the server answers it when it is done with all of the
+    committed audio.
+    """
 
     def __init__(self, ws: Any) -> None:
         super().__init__()
         self.ws = ws
+        self._all_sent = False
         self._reader: Optional[asyncio.Task] = None
 
     def start(self) -> None:
         self._reader = asyncio.get_running_loop().create_task(self._read())
 
     async def _read(self) -> None:
+        current = ""  # the utterance under way
+        last: Optional[StreamEvent] = None  # the newest one that is over
         try:
             async for message in self.ws:
                 t = time.perf_counter()
@@ -149,26 +159,47 @@ class _WsStream(StreamSession):
                     continue
                 ev = json.loads(message)
                 kind = ev.get("type", "")
-                if kind.endswith("input_audio_transcription.delta"):
-                    # A delta extends the transcript; a revision arrives with
+                if kind == "input_audio_buffer.cleared":
+                    break
+                err = ev.get("error") or {}
+                is_delta = kind.endswith("input_audio_transcription.delta")
+                is_over = kind.endswith("input_audio_transcription.completed") or (
+                    # The server had ended the last utterance by itself, and the
+                    # commit found nothing behind it: settled, as of now.
+                    last is not None
+                    and err.get("code") == "input_audio_buffer_commit_empty"
+                )
+                if last is not None and (is_delta or is_over):
+                    self.push(replace(last, kind="partial"))  # more of the session followed
+                    last = None
+                if is_delta:
+                    # A delta extends the utterance; a revision arrives with
                     # ``text``, OASR's extension, which replaces it (even with "").
-                    prev = next((e.text for e in reversed(self.events) if e.kind == "partial"), "")
-                    text = ev["text"] if "text" in ev else prev + ev.get("delta", "")
-                    self.push(StreamEvent("partial", t, text))
-                elif kind.endswith("input_audio_transcription.completed"):
-                    self.push(StreamEvent("final", t, ev.get("transcript", ""), ev.get("words")))
-                    return
+                    current = ev["text"] if "text" in ev else current + ev.get("delta", "")
+                    self.push(StreamEvent("partial", t, self.transcript(current)))
+                elif is_over:
+                    self.utterances.append(ev.get("transcript", ""))
+                    current = ""
+                    last = StreamEvent("final", t, self.transcript())
                 elif kind == "error":
-                    err = ev.get("error") or {}
                     self.push(StreamEvent("error", t, str(err.get("message", err))))
                     return
+            # A server that holds one utterance per session closes it instead.
+            if last is None or not self._all_sent:
+                why = "the session closed before all of its audio was transcribed"
+                last = StreamEvent("error", time.perf_counter(), why)
+            self.push(last)
         except Exception as exc:  # noqa: BLE001 -- connection dropped
             self.push(StreamEvent("error", time.perf_counter(), f"{type(exc).__name__}: {exc}"))
 
     async def send(self, chunk: Any, is_last: bool) -> None:
+        if self._final.is_set():
+            return  # the session already ended (an error); the reader recorded why
         await self.ws.send(chunk)
         if is_last:
+            self._all_sent = True
             await self.ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+            await self.ws.send(json.dumps({"type": "input_audio_buffer.clear"}))
 
     async def wait_final(self, timeout: Optional[float]) -> StreamEvent:
         try:
@@ -804,7 +835,11 @@ class OasrServerBackend(OpenAIHttpBackend):
                 raise Unsupported("word timestamps are not requested over the streaming RPC")
             _, stub, pb = self._grpc
             return await GrpcStream.open(
-                stub, pb, self.sample_rate, str(self.options.get("language") or "")
+                stub,
+                pb,
+                self.sample_rate,
+                str(self.options.get("language") or ""),
+                native=self.server_mode == "streaming",
             )
         self.options["realtime"] = True
         return await super().open_stream(word_timestamps=word_timestamps)

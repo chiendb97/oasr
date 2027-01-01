@@ -425,12 +425,17 @@ python -m benchmarks.asrbench report <http-run-id> <grpc-run-id>
 | | `transport=http` (default) | `transport=grpc` |
 |---|---|---|
 | Offline request | `POST /v1/audio/transcriptions`, multipart WAV (PCM16) | Unary `Recognize`; by default the same WAV bytes (`-o grpc_encoding=linear16` or `linear32f` sends headerless PCM) |
-| Streaming session | `/v1/realtime` WebSocket, PCM16 chunks, then commit | Bidirectional `StreamingRecognize`: configuration, PCM16 chunks, then half-close |
+| Streaming session | `/v1/realtime` WebSocket, PCM16 chunks, then commit and clear | Bidirectional `StreamingRecognize`: configuration, PCM16 chunks, then half-close |
 | Back-pressure (counted as rejected) | HTTP 429 or 503 | `RESOURCE_EXHAUSTED` |
 | Attached server | `-o base_url=` | `-o base_url=` (mode probe and `/metrics`) and `-o grpc_addr=host:port` |
 
-In both transports the first final result ends a streaming session. gRPC
-stubs are compiled from `rust/proto/oasr_speech_v1.proto` when the backend
+A server started with `--vad-mode endpoint` ends an utterance at every pause.
+A WebSocket session then holds all of them
+([Streaming methodology](#streaming-methodology)). A gRPC call holds one: a
+session that the server ends at a pause is recorded as failed, because the rest
+of its audio was not transcribed.
+
+gRPC stubs are compiled from `rust/proto/oasr_speech_v1.proto` when the backend
 loads, which requires `grpcio` and `grpcio-tools`.
 
 **Client processes.** One Python process cannot keep a fast server busy:
@@ -627,6 +632,13 @@ chunk sent late is recorded as late (`chunk_lag_ms`, `late_chunk_pct`, with a
 default tolerance of `max(10 ms, 10 % of c)`) rather than shifting every later
 chunk. Concurrent sessions start staggered across one chunk period, as a
 population of independent clients would.
+
+A session is one recording, however many utterances the backend finds in it.
+Its transcript is all of them, joined by spaces, and every event carries that
+transcript so far. Only the last utterance brings the final result; the
+transcripts of the earlier ones are recorded as partial results. In process, an
+engine with `vad={mode: endpoint}` ends a request at each pause, and the session
+sends the audio after it in a new one.
 
 | Metric | Definition |
 |---|---|

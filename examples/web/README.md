@@ -18,12 +18,16 @@ The page exercises the same HTTP API any client would:
 | Mode | Call |
 |---|---|
 | Offline | `POST /v1/audio/transcriptions` — the file is uploaded **as-is**; the server decodes MP3 / M4A / FLAC / OGG / WAV |
-| Streaming | `WS /v1/realtime` — a `session.update` frame, then binary PCM chunks, then `input_audio_buffer.commit` |
+| Streaming | `WS /v1/realtime` — a `session.update` frame, then binary PCM chunks, then `input_audio_buffer.commit` and `input_audio_buffer.clear` |
 
 The Streaming tab works against either `--service-mode`: a `streaming` server decodes as the
 audio arrives, and an `offline` one buffers the utterance and streams the *text* back, so a
 speech-LLM still fills in token by token. The Offline tab needs an offline server: the upload
 route is refused with a 400 by a server running in streaming mode.
+
+A streaming server started with `--vad-mode endpoint` ends an utterance at every pause, and the
+page adds each to the transcript as it comes. The recording goes on until you stop it: the
+server's answer to the `clear` tells the page that the last utterance is in.
 
 ## Quick start
 

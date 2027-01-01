@@ -1591,6 +1591,41 @@ class TestAVoiceAgentsSession:
         assert len(paced) == 3 and all(len(_words(text)) >= 8 for text in paced), paced
         assert asyncio.run(utterances(3_600_000, 0.0)) == paced, "sent in one message"
 
+    def test_a_benchmark_session_is_every_utterance_or_a_failure(
+        self, streaming: _Server, pcm: Tuple[bytes, int]
+    ) -> None:
+        """asrbench recorded the first utterance as the transcript of the recording.
+        A realtime session holds them all; a gRPC call, which cannot, says so."""
+        import asyncio
+
+        import numpy as np
+
+        from benchmarks.asrbench import backends
+        from benchmarks.asrbench.audio import split_chunks
+
+        samples, rate = pcm
+        speech = np.frombuffer(samples, "<i2").astype(np.float32) / 32768
+        pause = np.zeros(int(2.5 * rate), np.float32)
+
+        async def transcript(times: int, **transport: str) -> str:
+            recording = split_chunks(np.concatenate([speech, pause] * times), rate // 2)
+            options = {"base_url": streaming.http, "sample_rate": rate, **transport}
+            backend = backends.create("oasr_server", options, "streaming")
+            await backend.load()
+            try:
+                session = await backend.open_stream()
+                for k, chunk in enumerate(recording, 1):
+                    await session.send(backend.prepare_chunk(chunk), is_last=k == len(recording))
+                    await asyncio.sleep(0.01)
+                return (await session.wait_final(60)).text
+            finally:
+                await backend.close()
+
+        once, thrice = (_words(asyncio.run(transcript(times))) for times in (1, 3))
+        assert len(once) >= 8 and len(thrice) >= 2.8 * len(once), (once, thrice)
+        with pytest.raises(backends.RequestFailed, match="one utterance"):
+            asyncio.run(transcript(3, transport="grpc", grpc_addr=streaming.grpc))
+
     def test_a_language_this_model_cannot_take_ends_the_session_saying_so(
         self, streaming: _Server, pcm24: bytes
     ) -> None:

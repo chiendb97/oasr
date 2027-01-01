@@ -100,10 +100,17 @@ class StreamEvent:
 
 
 class StreamSession(ABC):
-    """One streaming request.  Events accumulate in :attr:`events` as they arrive."""
+    """One recording, streamed.  Events accumulate in :attr:`events` as they arrive.
+
+    A server that detects where an utterance ends answers each one separately, so
+    a session can hold several.  An event's text is the session's transcript so
+    far, every utterance of it, and only the last one brings the ``final`` event.
+    """
 
     def __init__(self) -> None:
         self.events: List[StreamEvent] = []
+        #: The transcripts of the utterances that are over.
+        self.utterances: List[str] = []
         self._final = asyncio.Event()
         self.error: Optional[str] = None
 
@@ -113,6 +120,10 @@ class StreamSession(ABC):
             self.error = event.text
         if event.kind in ("final", "error"):
             self._final.set()
+
+    def transcript(self, current: str = "") -> str:
+        """The session's transcript so far, ending in the *current* utterance's."""
+        return " ".join(text for text in (*self.utterances, current) if text)
 
     @abstractmethod
     async def send(self, chunk: Any, is_last: bool) -> None:

@@ -156,31 +156,49 @@ async function postOffline(fileOrBlob, filename) {
 
 // ---- streaming (WebSocket) -------------------------------------------------
 
-function openStream(onFinalClose) {
+// A session holds every utterance of its audio: a server that detects where one
+// ends (--vad-mode endpoint) completes each as it does.  What ends the session is
+// the answer to endSession, or a failure.  The status line says which, and then
+// `onEnd` is called.
+function openStream(onEnd) {
   const ws = new WebSocket(WS_BASE + "/v1/realtime");
   ws.binaryType = "arraybuffer";
-  // The transcript so far, which is what a caption line shows.
+  // The current utterance so far, which is what a caption line shows.
   let sofar = "";
+  let ended = false;
+  const end = (msg, kind) => {
+    if (!ended) setStatus(msg, kind); // what came first is the reason
+    ended = true;
+  };
   ws.onmessage = (ev) => {
     let m;
     try { m = JSON.parse(ev.data); } catch { return; }
-    // `delta` extends the transcript.  A partial that revises it arrives with
+    // `delta` extends the utterance.  A partial that revises it arrives with
     // an empty delta and `text`, the corrected transcript, which replaces it.
     if (m.type && m.type.endsWith("input_audio_transcription.delta")) {
       sofar = m.text !== undefined ? m.text : sofar + (m.delta || "");
       setPartial(sofar);
     } else if (m.type && m.type.endsWith("input_audio_transcription.completed")) {
       commitFinal(m.transcript);
-      try { ws.close(); } catch {}
+      sofar = "";
+    } else if (m.type === "input_audio_buffer.cleared") {
+      end(committed ? "Done." : "Done (empty transcript).", "ok");
+      ws.close();
     } else if (m.type === "error") {
-      setStatus("Server error: " + ((m.error && m.error.message) || "unknown"), "error");
+      const err = m.error || {};
+      // Nothing was left to commit behind the last utterance: no failure.
+      if (err.code === "input_audio_buffer_commit_empty") return;
+      end("Server error: " + (err.message || "unknown"), "error");
     }
   };
-  ws.onerror = () => setStatus(SERVER
+  ws.onerror = () => end(SERVER
     ? `WebSocket error — is oasr-server running at ${SERVER} with --cors-allow-origin?`
     : `WebSocket error — is ${SERVER_LABEL} still up, and can it reach its ` +
       `--oasr-server? Its log names the reason.`, "error");
-  ws.onclose = () => onFinalClose && onFinalClose();
+  ws.onclose = () => {
+    end("The server closed the connection before the transcript was complete.", "error");
+    onEnd();
+  };
   return ws;
 }
 
@@ -192,9 +210,12 @@ function startSession(ws) {
   }));
 }
 
-function commitSession(ws) {
+// Ask for what is left.  The server turns to the `clear` once it is done with
+// the committed audio, so its answer comes behind the last utterance.
+function endSession(ws) {
   if (ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+    ws.send(JSON.stringify({ type: "input_audio_buffer.clear" }));
   }
 }
 
@@ -232,10 +253,9 @@ async function runFileStreaming(file) {
         ws.send(pcm.slice(i, i + step).buffer);
         await sleep(CHUNK_MS); // pace ~realtime so partials are visible
       }
-      commitSession(ws);
+      endSession(ws);
     }, { once: true });
   });
-  setStatus("Done.", "ok");
 }
 
 // ---- mic capture -----------------------------------------------------------
@@ -288,6 +308,12 @@ function exitRecordingUI() {
   if (recHint) recHint.textContent = "Tap to record";
 }
 
+async function releaseMic() {
+  try { micNodes.proc.disconnect(); micNodes.source.disconnect(); micNodes.mute.disconnect(); } catch {}
+  try { micStream.getTracks().forEach((t) => t.stop()); } catch {}
+  try { await micCtx.close(); } catch {}
+}
+
 async function startMic() {
   const reason = micUnavailableReason();
   if (reason) { setStatus(reason, "error"); return; }
@@ -311,9 +337,12 @@ async function startMic() {
   micChunks = [];
 
   if (mode === "streaming") {
-    micWs = openStream(() => {});
+    // A session that ends first takes the recording with it: its audio would
+    // go nowhere.
+    micWs = openStream(() => { setBusy(false); stopMic(); });
     await wsReady(micWs).catch(() => {});
-    if (micWs.readyState === WebSocket.OPEN) startSession(micWs);
+    if (micWs.readyState !== WebSocket.OPEN) return releaseMic();
+    startSession(micWs);
   }
 
   proc.onaudioprocess = (e) => {
@@ -341,14 +370,14 @@ async function stopMic() {
   const mode = getMode();
   recording = false;
   exitRecordingUI();
-
-  try { micNodes.proc.disconnect(); micNodes.source.disconnect(); micNodes.mute.disconnect(); } catch {}
-  try { micStream.getTracks().forEach((t) => t.stop()); } catch {}
-  try { await micCtx.close(); } catch {}
+  await releaseMic();
 
   if (mode === "streaming") {
-    if (micWs) commitSession(micWs);
-    setStatus("Finishing…", "busy");
+    if (micWs && micWs.readyState === WebSocket.OPEN) {
+      setBusy(true); // until the last utterance is in
+      setStatus("Finishing…", "busy");
+      endSession(micWs);
+    }
   } else {
     setBusy(true);
     try {

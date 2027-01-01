@@ -225,6 +225,11 @@ def test_streams_cross_the_process_boundary():
                     "type": "conversation.item.input_audio_transcription.delta",
                     "delta": "a", "text": "a" * (got // 3200),
                 }))  # fmt: skip
+                if any(msg):  # the server hears an utterance end here
+                    await ws.send(json.dumps({
+                        "type": "conversation.item.input_audio_transcription.completed",
+                        "transcript": "first",
+                    }))  # fmt: skip
             elif json.loads(msg).get("type") == "input_audio_buffer.commit":
                 await ws.send(json.dumps({
                     "type": "conversation.item.input_audio_transcription.completed",
@@ -232,10 +237,11 @@ def test_streams_cross_the_process_boundary():
                 }))  # fmt: skip
                 return
 
-    async def session(pool: ClientPool, chunks: int) -> Any:
+    async def session(pool: ClientPool, chunks: int, pause: int = -1) -> Any:
         s = await pool.open_stream()
         for k in range(chunks):
-            await s.send(pool.prepare_chunk(np.zeros(1600, np.float32)), is_last=k == chunks - 1)
+            chunk = np.full(1600, k == pause, np.float32)
+            await s.send(pool.prepare_chunk(chunk), is_last=k == chunks - 1)
         try:
             return s, await s.wait_final(5.0)
         except RequestFailed as exc:
@@ -247,9 +253,8 @@ def test_streams_cross_the_process_boundary():
             pool = await _pool(f"http://127.0.0.1:{port}", realtime=True)
             try:
                 t0 = time.perf_counter()
-                out = await asyncio.wait_for(
-                    asyncio.gather(session(pool, 3), session(pool, 3), session(pool, 5)), 20
-                )
+                sessions = (session(pool, 3), session(pool, 3), session(pool, 5))
+                out = await asyncio.wait_for(asyncio.gather(*sessions, session(pool, 3, 1)), 20)
                 t1 = time.perf_counter()
                 inflight = [h.inflight for h in pool.handles]
                 return out, t0, t1, inflight
@@ -265,6 +270,9 @@ def test_streams_cross_the_process_boundary():
         assert ts == sorted(ts) and t0 <= ts[0] and ts[-1] <= t1  # worker stamps, our clock
     s, err = out[2]
     assert isinstance(err, RequestFailed) and "too long" in str(err)
+    s, final = out[3]  # goes on behind the utterance that ended in the middle of it
+    assert [e.kind for e in s.events] == ["partial"] * 4 + ["final"]
+    assert final.text == "first bytes=9600"
     assert inflight == [0, 0]
 
 

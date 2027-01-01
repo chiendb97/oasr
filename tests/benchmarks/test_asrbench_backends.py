@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import time
 import wave
 
 import numpy as np
@@ -265,6 +266,194 @@ def test_realtime_websocket_session():
     assert [e.t for e in s.events] == sorted(e.t for e in s.events)
 
 
+class TestARealtimeSessionOfSeveralUtterances:
+    """A server that detects where an utterance ends completes each as it does, and
+    the session goes on.  It used to end at the first: a recording with a pause in
+    it was recorded as its first utterance, with a final latency of minus the rest."""
+
+    @staticmethod
+    def _run(pauses, chunks=5, *, closes_after=None, delay=0.0):
+        """Send ``w1`` ... ``w<chunks>``, one a chunk, to a server that ends an
+        utterance behind each chunk in *pauses*, and return the session with its
+        final event or its failure.  The server pauses for *delay* before it
+        answers the commit, and again before it answers the clear; with
+        *closes_after* it closes the socket behind that many finals."""
+        websockets = pytest.importorskip("websockets")
+        pytest.importorskip("httpx")
+        from benchmarks.asrbench.backends.openai_http import OpenAIHttpBackend
+
+        transcription = "conversation.item.input_audio_transcription"
+
+        async def server(ws):
+            await ws.recv()  # session.update
+            heard, finals, n = [], 0, 0
+
+            async def completed():
+                nonlocal finals
+                finals += 1
+                text = " ".join(heard)
+                heard.clear()
+                event = {"type": f"{transcription}.completed", "transcript": text}
+                await ws.send(json.dumps(event))
+                return finals == closes_after
+
+            async for msg in ws:
+                if isinstance(msg, bytes):
+                    n += 1
+                    delta = f" w{n}" if heard else f"w{n}"
+                    heard.append(f"w{n}")
+                    await ws.send(json.dumps({"type": f"{transcription}.delta", "delta": delta}))
+                    if n in pauses and await completed():
+                        return
+                elif json.loads(msg)["type"] == "input_audio_buffer.commit":
+                    await asyncio.sleep(delay)
+                    if heard:
+                        if await completed():
+                            return
+                    else:
+                        err = {"code": "input_audio_buffer_commit_empty", "message": "no audio"}
+                        await ws.send(json.dumps({"type": "error", "error": err}))
+                elif json.loads(msg)["type"] == "input_audio_buffer.clear":
+                    await asyncio.sleep(delay)
+                    await ws.send(json.dumps({"type": "input_audio_buffer.cleared"}))
+
+        async def go():
+            async with websockets.serve(server, "127.0.0.1", 0) as srv:
+                port = srv.sockets[0].getsockname()[1]
+                b = OpenAIHttpBackend({"base_url": f"http://127.0.0.1:{port}", "realtime": True})
+                await b.load()
+                s = await b.open_stream()
+                for k in range(chunks):
+                    await s.send(
+                        b.prepare_chunk(np.zeros(160, np.float32)), is_last=k == chunks - 1
+                    )
+                    await asyncio.sleep(0.01)
+                try:
+                    return s, await s.wait_final(5.0), time.perf_counter()
+                except RequestFailed as exc:
+                    return s, exc, time.perf_counter()
+                finally:
+                    await b.close()
+
+        return asyncio.run(go())
+
+    def test_it_ends_with_the_last_of_them(self):
+        s, final, returned = self._run({2, 3}, delay=0.1)
+        # Every event is the session so far, and the only final is the last.
+        assert [(e.kind, e.text) for e in s.events] == [
+            ("partial", "w1"),
+            ("partial", "w1 w2"),
+            ("partial", "w1 w2"),  # the first utterance is over
+            ("partial", "w1 w2 w3"),
+            ("partial", "w1 w2 w3"),  # and the second
+            ("partial", "w1 w2 w3 w4"),
+            ("partial", "w1 w2 w3 w4 w5"),
+            ("final", "w1 w2 w3 w4 w5"),
+        ]
+        assert final is s.events[-1]
+        assert [e.t for e in s.events] == sorted(e.t for e in s.events)
+        # Timed at its own transcript, not at the answer to the clear behind it.
+        assert returned - final.t > 0.08
+
+    def test_a_commit_with_nothing_left_settles_it(self):
+        s, final, _ = self._run({2, 5}, delay=0.1)
+        assert final.text == "w1 w2 w3 w4 w5" and s.error is None
+        before = s.events[-2]
+        assert (before.kind, before.text) == ("partial", final.text)
+        assert final.t - before.t > 0.08, "the session was not settled before the commit"
+
+    @pytest.mark.parametrize("closes_after", [1, 2], ids=["at the first", "at the second"])
+    def test_a_server_that_closes_early_is_a_failure(self, closes_after):
+        s, failure, _ = self._run({2, 3}, closes_after=closes_after)
+        assert isinstance(failure, RequestFailed), failure
+        assert "closed before all of its audio" in str(failure)
+        assert "final" not in [e.kind for e in s.events]
+
+    def test_a_server_of_one_utterance_per_session_may_close_behind_it(self):
+        s, final, _ = self._run(set(), closes_after=1)
+        assert final.kind == "final" and final.text == "w1 w2 w3 w4 w5"
+        assert [e.kind for e in s.events] == ["partial"] * 5 + ["final"]
+
+
+def _engine_stream(engine, chunks, **options):
+    """Send *chunks* through the in-process backend, over *engine*, as one session."""
+    from benchmarks.asrbench.backends.oasr_engine import OasrEngineBackend, _Pump
+
+    async def go():
+        b = OasrEngineBackend({}, "streaming")
+        b.engine, b.pump = engine, _Pump(engine)
+        b.pump.start()
+        try:
+            s = await b.open_stream(**options)
+            for k, chunk in enumerate(chunks):
+                await s.send(b.prepare_chunk(chunk), is_last=k == len(chunks) - 1)
+                await asyncio.sleep(0.002)
+            return s, await s.wait_final(5.0)
+        finally:
+            await b.pump.close()
+
+    return asyncio.run(go())
+
+
+@pytest.mark.parametrize("chunk", [160, 700, 16000], ids=["paced", "ragged", "at once"])
+@pytest.mark.parametrize(
+    "pauses", [(), (480, 1000), (480, 1600)], ids=["none", "two", "at the end"]
+)
+def test_an_engine_stream_goes_on_behind_an_endpoint(pauses, chunk):
+    """The engine ends a request at an endpoint and reads no further.  The session
+    failed there, on the next chunk, or passed its first utterance for all of it."""
+    pytest.importorskip("torch")
+    from oasr.engine.decode.alignment import WordTiming
+    from oasr.engine.request import RequestOutput
+
+    class Engine:
+        """Ends a request at each of *pauses*; a transcript names the samples read."""
+
+        num_running = num_waiting = 0
+
+        def __init__(self):
+            self.requests, self.ids = {}, iter("abc")
+
+        def add_streaming_request(self, decoding=None):
+            assert decoding == {"word_timestamps": True}
+            self.requests[rid := next(self.ids)] = ([], [])
+            return rid
+
+        def feed_chunk(self, rid, chunk, is_last=False):
+            samples, closed = self.requests[rid]  # a KeyError once it is finished
+            samples += chunk.tolist()
+            closed += [is_last]
+
+        def step(self):
+            return [self._read(rid, *req) for rid, req in [*self.requests.items()] if req[0]]
+
+        def _read(self, rid, samples, closed):
+            pause = next((p for p in pauses if samples[0] < p <= samples[-1] + 1), None)
+            read = samples if pause is None else samples[: int(pause - samples[0])]
+            text, seconds = f"{read[0]:.0f}-{read[-1]:.0f}", len(read) / 16000
+            out = RequestOutput(rid, text, [[]], audio_read=seconds)
+            if pause is not None or closed[-1]:
+                del self.requests[rid]
+                out.finished = True
+                out.words = [WordTiming(text, 0.0, seconds, 1.0)]
+                out.endpoint_reason = None if pause is None else "rule2"
+            return out
+
+    recording = np.arange(1600, dtype=np.float32)
+    chunks = [recording[i : i + chunk] for i in range(0, 1600, chunk)]
+    s, final = _engine_stream(Engine(), chunks, word_timestamps=True)
+    starts = [0, *(p for p in pauses if p < 1600)]
+    spans = list(zip(starts, [*starts[1:], 1600]))
+    # Each request begins at the very sample the one before it stopped at.
+    assert final.text == " ".join(f"{a}-{b - 1}" for a, b in spans)
+    assert [e.kind for e in s.events].count("final") == 1 and s.events[-1] is final
+    assert all(e.text.startswith(f"0-{spans[0][1] - 1}") for e in s.events[-len(spans) :])
+    # And its word times count from the start of the recording.
+    assert [(w["start"], w["end"]) for w in final.words] == [
+        (pytest.approx(a / 16000), pytest.approx(b / 16000)) for a, b in spans
+    ]
+
+
 def test_oasr_server_attach_takes_the_servers_mode_not_the_requested_one(monkeypatch):
     # One running server is one --service-mode, and a run attaches both of its
     # instances to it.  Labelling by the requested mode would call a buffered
@@ -420,6 +609,54 @@ def test_oasr_server_grpc_transport(monkeypatch):
     assert seen["stream_bytes"] == 3 * 3200
     assert [e.kind for e in s.events] == ["partial"] * 3 + ["final"]
     assert [e.text for e in s.events] == ["a", "aa", "aaa", "done"] and final.text == "done"
+
+
+@pytest.mark.parametrize("mode", ["streaming", "offline"])
+def test_a_grpc_session_the_server_cut_at_a_pause_fails(mode, monkeypatch):
+    """A call holds one utterance.  Ended by the endpointer it says "stop", and the
+    rest of the recording was recorded as if it had been transcribed."""
+    grpc = pytest.importorskip("grpc")
+    pytest.importorskip("grpc_tools")
+    pytest.importorskip("httpx")
+    pytest.importorskip("websockets")
+    from benchmarks.asrbench.backends import grpc_speech
+    from benchmarks.asrbench.backends.openai_http import OasrServerBackend
+
+    pb, pb_grpc = grpc_speech.stubs()
+
+    class Speech(pb_grpc.SpeechServicer):
+        async def StreamingRecognize(self, request_iterator, context):
+            async for _ in request_iterator:
+                pass
+            alt = pb.SpeechRecognitionAlternative(transcript="the first")
+            final = pb.StreamingRecognitionResult(
+                alternatives=[alt], is_final=True, finish_reason="stop"
+            )
+            yield pb.StreamingRecognizeResponse(results=[final])
+
+    monkeypatch.setattr(OasrServerBackend, "_served_model", lambda self: {"service_mode": mode})
+
+    async def go():
+        server = grpc.aio.server()
+        pb_grpc.add_SpeechServicer_to_server(Speech(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+        opts = {"base_url": "http://127.0.0.1:9", "transport": "grpc"}
+        b = OasrServerBackend({**opts, "grpc_addr": f"127.0.0.1:{port}"}, "streaming")
+        await b.load()
+        try:
+            s = await b.open_stream()
+            await s.send(b.prepare_chunk(np.zeros(160, np.float32)), is_last=True)
+            return await s.wait_final(5.0)
+        finally:
+            await b.close()
+            await server.stop(None)
+
+    if mode == "offline":  # decoded at once, by a model that says when it is done
+        assert asyncio.run(go()).text == "the first"
+    else:
+        with pytest.raises(RequestFailed, match="one utterance"):
+            asyncio.run(go())
 
 
 def test_oasr_server_grpc_options_are_validated():
