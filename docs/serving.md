@@ -149,7 +149,13 @@ async with AsyncOASRClient("http://127.0.0.1:8080") as client:
 ```
 
 `chunks` is any (async) iterable of raw PCM; frames go out as binary, skipping
-base64. Both clients need the `serving` extra (`pip install "oasr-server[serving]"`).
+base64. Utterances follow one another until the audio has ended and all of it is
+transcribed: `text` is the current one so far, and the event that closes it has
+`is_final` set. A server started with `--vad-mode endpoint` ends an utterance at
+every pause; any other takes all the audio for one. To stop after the first, leave
+the loop at its final event.
+
+Both clients need the `serving` extra (`pip install "oasr-server[serving]"`).
 
 An existing **OpenAI client** works too — see
 [`POST /v1/audio/transcriptions`](#post-v1audiotranscriptions).

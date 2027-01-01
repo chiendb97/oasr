@@ -91,17 +91,19 @@ class Transcription:
 class TranscriptEvent:
     """One update from a live session.
 
-    ``text`` is always the transcript **so far**, not the increment: a caller
-    rendering a caption wants to overwrite, and a caller accumulating deltas can
-    do so from ``delta``. Getting this backwards duplicates text on screen.
+    ``text`` is always the transcript of the utterance **so far**, not the
+    increment: a caller rendering a caption wants to overwrite, and a caller
+    accumulating deltas can do so from ``delta``. Getting this backwards
+    duplicates text on screen. Both start afresh after a final event.
     """
 
     text: str
     delta: str = ""
+    #: The utterance is complete.  The next event, if there is one, begins another.
     is_final: bool = False
-    #: On the final event, why decoding stopped when that is worth knowing:
-    #: ``"length"`` for a transcript cut at a decoder limit.  ``None`` for an
-    #: ordinary end.
+    #: On a final event, why decoding stopped when that is worth knowing:
+    #: ``"length"`` for a transcript cut at a decoder limit.  ``"stop"`` or
+    #: ``None`` for an ordinary end.
     finish_reason: Optional[str] = None
 
 
@@ -482,9 +484,17 @@ class AsyncOASRClient(_BaseClient):
         """Stream audio to ``/v1/realtime`` and yield transcript updates.
 
         ``chunks`` yields raw PCM in ``encoding`` at ``sample_rate``; they are
-        sent as **binary** frames, which skips base64's ~33% inflation.  The
-        iterator ends after the final event, whose ``is_final`` is ``True``, and
-        raises :class:`OASRClientError` if the session ends without one.
+        sent as **binary** frames, which skips base64's ~33% inflation.
+
+        Each utterance ends with one event whose ``is_final`` is ``True``.  A
+        server started with ``--vad-mode endpoint`` ends one at every pause; any
+        other takes all the audio for one.  Silence between utterances yields
+        nothing, and audio in which nothing is said yields a single final event
+        with no text.
+
+        The iterator ends once ``chunks`` has ended and all of it is transcribed,
+        and raises :class:`OASRClientError` if the server ends the session before
+        that.  For the first utterance alone, leave the loop at its final event.
 
         The audio is sent from a background task while events are read, so
         interim results arrive as the audio does.  A live source that blocks
@@ -517,17 +527,24 @@ class AsyncOASRClient(_BaseClient):
             if value:
                 session[key] = value
 
-        async with websockets.connect(self._ws_url(), **_ws_header_kwarg(self._headers())) as ws:
+        # `websockets` stops reading the socket once `max_queue` messages wait
+        # unread, and what it then does not see includes the server's pongs and
+        # its close.  A caller that took its time over one utterance while the
+        # next was being spoken lost the session to the keepalive, and one that
+        # left the loop early waited out the close timeout.
+        async with websockets.connect(
+            self._ws_url(), max_queue=None, **_ws_header_kwarg(self._headers())
+        ) as ws:
             await ws.send(json.dumps({"type": "session.update", "session": session}))
             # Sent while the events are read, not before: read only after the
-            # commit, a live session yielded nothing until its audio ended, and
-            # `websockets` stops reading the socket -- pongs included -- once 16
-            # messages wait unread, so a live session longer than ~40 s died of
-            # its own keepalive timeout.
+            # commit, a live session yielded nothing until its audio ended.
             source_failed: List[BaseException] = []
             sender = asyncio.get_running_loop().create_task(_send_audio(ws, chunks, source_failed))
             try:
-                text = ""
+                text: Optional[str] = None  # of the utterance under way, once it has any
+                final: Optional[TranscriptEvent] = None  # of the last turn the server ended
+                spoken = False  # whether any of its turns was an utterance
+                complete = False
                 async for message in ws:
                     if isinstance(message, bytes):
                         continue
@@ -540,7 +557,7 @@ class AsyncOASRClient(_BaseClient):
                         # beam) has no increment, so it arrives with an empty
                         # delta and the corrected transcript as `text`, an OASR
                         # extension.  Test for the key: a revision to "" is one.
-                        text = event["text"] if "text" in event else text + delta
+                        text = event["text"] if "text" in event else (text or "") + delta
                         yield TranscriptEvent(text=text, delta=delta, is_final=False)
                     elif kind.endswith("input_audio_transcription.completed"):
                         reason = event.get("finish_reason")
@@ -550,26 +567,48 @@ class AsyncOASRClient(_BaseClient):
                             raise OASRClientError(
                                 "realtime session failed: the engine could not decode it"
                             )
-                        text = event.get("transcript", text)
-                        yield TranscriptEvent(
-                            text=text, delta="", is_final=True, finish_reason=reason
+                        final = TranscriptEvent(
+                            text=event.get("transcript", text) or "",
+                            is_final=True,
+                            finish_reason=reason,
                         )
-                        return
+                        # A server ends a turn after some seconds of silence too.
+                        # That is no utterance, unless part of one was shown or a
+                        # limit cut it short.
+                        if final.text or text is not None or reason == "length":
+                            spoken = True
+                            yield final
+                        text = None
+                    elif kind == "input_audio_buffer.cleared":
+                        complete = True
+                        break
                     elif kind == "error":
                         detail = event.get("error", {})
+                        if final and detail.get("code") == "input_audio_buffer_commit_empty":
+                            # The server had ended the last turn by itself, and
+                            # the commit found nothing behind it.
+                            continue
                         raise OASRClientError(
                             f"realtime session failed: {detail.get('message', detail)}"
                         )
-                # The socket closed with no final.  If the audio source failed,
-                # that is why, and its own exception is what the caller gets.
+                # If the audio source failed, that is why the socket closed, and
+                # its own exception is what the caller gets.
                 if source_failed:
                     raise source_failed[0]
-                raise OASRClientError("the realtime session closed before the final transcript")
+                # A server from before a session could hold several turns closes
+                # it after its one final, having been sent everything.
+                complete = complete or (sender.done() and sender.exception() is None)
+                if final is None or not complete:
+                    raise OASRClientError(
+                        "the realtime session closed before all the audio was transcribed"
+                    )
+                if not spoken:
+                    yield final
             finally:
-                # A final, an error or a caller that stopped iterating can all
-                # arrive while audio is still going out.  `wait` rather than
-                # `await sender`: it does not raise the sender's exception, and
-                # a cancellation of the caller's own task still propagates.
+                # An error or a caller that stopped iterating can arrive while
+                # audio is still going out.  `wait` rather than `await sender`:
+                # it does not raise the sender's exception, and a cancellation of
+                # the caller's own task still propagates.
                 sender.cancel()
                 await asyncio.wait({sender})
                 if not sender.cancelled():
@@ -606,7 +645,11 @@ async def _send_audio(
     chunks: Union[Iterable[bytes], AsyncIterator[bytes]],
     source_failed: List[BaseException],
 ) -> None:
-    """Send every chunk as a binary frame, then the commit.
+    """Send every chunk as a binary frame, then the commit, and a clear behind it.
+
+    A commit is followed by a final for each turn the server still makes of the
+    audio: several, or none if it had already ended the last one.  It answers the
+    clear when those are out, which is how the reader knows that it has them all.
 
     If the source raises, its exception goes into ``source_failed`` *before* the
     socket is closed, so the reader, which stops at the close, finds it there.
@@ -629,6 +672,7 @@ async def _send_audio(
         # reader would see nothing until the last chunk.
         await asyncio.sleep(0)
     await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+    await ws.send(json.dumps({"type": "input_audio_buffer.clear"}))
 
 
 async def _aiter(chunks: Union[Iterable[bytes], AsyncIterator[bytes]]) -> AsyncIterator[bytes]:
