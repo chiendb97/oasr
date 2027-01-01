@@ -54,6 +54,13 @@ CHANNEL_OPTIONS = [
     ("grpc.max_receive_message_length", -1),
 ]
 
+#: Why a session fails when the server's endpointer ended it.
+ENDED_AT_A_PAUSE = (
+    "the server ended the stream at a pause (--vad-mode endpoint), and a gRPC call "
+    "holds one utterance: the rest of the recording was not transcribed.  The "
+    "realtime WebSocket (-o transport=http) carries all of it"
+)
+
 _lock = threading.Lock()
 _stubs: Optional[Tuple[Any, Any]] = None
 
@@ -174,21 +181,27 @@ async def recognize(stub: Any, request: Any, timeout_s: float) -> Transcript:
 class GrpcStream(StreamSession):
     """One ``StreamingRecognize`` call: config first, then PCM16 chunks, then half-close.
 
-    The first ``is_final`` result ends the session, as the realtime WebSocket's
-    first ``completed`` event does.
+    A call holds one utterance: its first ``is_final`` result ends it.  A server
+    that ends one at a pause (``--vad-mode endpoint``) has then left the rest of
+    the recording untranscribed, and the result does not say from where, so that
+    the session fails instead of passing for the whole.
     """
 
-    def __init__(self, call: Any, pb: Any) -> None:
+    def __init__(self, call: Any, pb: Any, native: bool = True) -> None:
         super().__init__()
         self.call = call
         self.pb = pb
+        #: The server decodes as the audio arrives (``--service-mode streaming``).
+        self.native = native
         self._kind = "failed"
         self._reader: Optional[asyncio.Task] = None
 
     @classmethod
-    async def open(cls, stub: Any, pb: Any, sample_rate: int, language: str = "") -> "GrpcStream":
+    async def open(
+        cls, stub: Any, pb: Any, sample_rate: int, language: str = "", native: bool = True
+    ) -> "GrpcStream":
         call = stub.StreamingRecognize()
-        stream = cls(call, pb)
+        stream = cls(call, pb, native)
         cfg = pb.StreamingRecognitionConfig(
             config=recognition_config(pb, "LINEAR16", sample_rate, language),
             interim_results=True,
@@ -206,7 +219,12 @@ class GrpcStream(StreamSession):
                 for r in resp.results:
                     text = r.alternatives[0].transcript if r.alternatives else ""
                     if r.is_final:
-                        self.push(StreamEvent("final", t, text))
+                        # In a native stream only an endpoint is a "stop"; decoded
+                        # at once, it is an autoregressive model's ordinary end.
+                        if self.native and r.finish_reason == "stop":
+                            self.push(StreamEvent("error", t, ENDED_AT_A_PAUSE))
+                        else:
+                            self.push(StreamEvent("final", t, text))
                         return
                     self.push(StreamEvent("partial", t, text))
             self.push(StreamEvent("error", time.perf_counter(), "stream ended without a final"))

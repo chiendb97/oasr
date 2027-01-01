@@ -159,10 +159,10 @@ class _Pump:
                 )
                 self.streams.pop(rid, None)
             elif out.finished:
-                stream.push(StreamEvent("final", t, out.text or "", _words(out)))
                 self.streams.pop(rid, None)
+                stream.request_over(out, t)
             else:
-                stream.push(StreamEvent("partial", t, out.text or ""))
+                stream.push(StreamEvent("partial", t, stream.transcript(out.text or "")))
             return
         fut = self.waiters.get(rid)
         if fut is None or not out.finished:
@@ -223,14 +223,59 @@ def _fallbacks_by_reason(snap: Dict[str, Any]) -> Dict[str, float]:
 
 
 class _EngineStream(StreamSession):
-    def __init__(self, backend: "OasrEngineBackend", rid: str) -> None:
+    """One recording: an engine request, and another behind each endpoint.
+
+    An engine with ``vad={mode: endpoint}`` ends a request at the pause after an
+    utterance and reads no further.  The audio past that place goes into a new
+    request, which is what ``/v1/realtime`` does with it.
+    """
+
+    def __init__(self, backend: "OasrEngineBackend", decoding: Optional[Dict[str, Any]]) -> None:
         super().__init__()
         self.backend = backend
-        self.rid = rid
+        self.decoding = decoding
+        self.words: List[Dict[str, Any]] = []
+        #: Where in the recording the current request begins, and its audio.
+        self.start_s = 0.0
+        self.audio: List[Any] = []
+        self.all_sent = False
+        self._open()
+
+    def _open(self) -> None:
+        self.rid = self.backend.engine.add_streaming_request(decoding=self.decoding)
+        self.backend.pump.streams[self.rid] = self
+        self.backend.pump.kick()
 
     async def send(self, chunk: Any, is_last: bool) -> None:
-        self.backend.engine.feed_chunk(self.rid, chunk, is_last=is_last)
+        self.all_sent = is_last
+        self._feed(chunk)
+
+    def _feed(self, chunk: Any) -> None:
+        self.audio.append(chunk)
+        self.backend.engine.feed_chunk(self.rid, chunk, is_last=self.all_sent)
         self.backend.pump.kick()
+
+    def request_over(self, out: Any, t: float) -> None:
+        """Take a finished request's transcript, and go on if an endpoint finished it."""
+        import torch
+
+        self.utterances.append(out.text or "")
+        for word in _words(out) or []:
+            word["start"] += self.start_s
+            word["end"] += self.start_s
+            self.words.append(word)
+        rest = None
+        if out.endpoint_reason:
+            rest = torch.cat(self.audio)[round(out.audio_read * self.backend.sample_rate) :]
+        if rest is None or (self.all_sent and not len(rest)):
+            self.push(StreamEvent("final", t, self.transcript(), self.words or None))
+            return
+        self.push(StreamEvent("partial", t, self.transcript()))
+        self.start_s += out.audio_read
+        self.audio = []
+        self._open()
+        if len(rest):
+            self._feed(rest)
 
     async def abort(self) -> None:
         self.backend.pump.streams.pop(self.rid, None)
@@ -496,12 +541,7 @@ class OasrEngineBackend(Backend):
     async def open_stream(self, *, word_timestamps: bool = False) -> StreamSession:
         if self.mode != "streaming":
             raise Unsupported("this engine instance is offline-mode")
-        decoding = {"word_timestamps": True} if word_timestamps else None
-        rid = self.engine.add_streaming_request(decoding=decoding)
-        session = _EngineStream(self, rid)
-        self.pump.streams[rid] = session
-        self.pump.kick()
-        return session
+        return _EngineStream(self, {"word_timestamps": True} if word_timestamps else None)
 
     async def cancel(self, payload: Any) -> None:
         return None  # transcribe() aborts on cancellation itself
