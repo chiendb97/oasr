@@ -8,19 +8,25 @@
 //! router over TCP, because the bounds they check live on the socket.
 //!
 //! The pool has no workers, as in `routes.rs`, so opening an engine stream
-//! fails at once — which is how these tell *when* the server tried.
+//! fails at once — which is how these tell *when* the server tried.  In the
+//! last section the test is the engine.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use oasr_asr::DecodePool;
-use oasr_engine_client::EnginePool;
+use oasr_engine_client::dispatcher::CmdEnvelope;
+use oasr_engine_client::{EngineClient, EngineClientConfig, EnginePool};
 use oasr_server_http::{build_router, RouterLimits, ServerState, ServiceMode, SessionTracker};
-use serde_json::Value;
+use oasr_wire::{Cmd, Event, ModelInfo};
+use serde_json::{json, Value};
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Semaphore};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -30,8 +36,18 @@ type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const REPLY: Duration = Duration::from_secs(5);
 
 async fn serve(mode: ServiceMode, limits: RouterLimits) -> SocketAddr {
+    let nobody = EnginePool::new(Vec::new());
+    serve_on(nobody, ModelInfo::default(), mode, limits).await
+}
+
+async fn serve_on(
+    pool: EnginePool,
+    model: ModelInfo,
+    mode: ServiceMode,
+    limits: RouterLimits,
+) -> SocketAddr {
     let state = Arc::new(ServerState {
-        pool: Arc::new(EnginePool::new(Vec::new())),
+        pool: Arc::new(pool),
         prometheus: None,
         service_mode: mode,
         sample_rate: 16_000,
@@ -40,7 +56,7 @@ async fn serve(mode: ServiceMode, limits: RouterLimits) -> SocketAddr {
         decode_pool: DecodePool::new(2),
         served_model_names: Vec::new(),
         model_id: "/ckpt/test".into(),
-        model: oasr_wire::ModelInfo::default(),
+        model,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -651,4 +667,339 @@ async fn a_client_still_sending_is_told_why_its_session_ended() {
         }
         assert!(told, "the session ended and the client never read why");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Turns the engine ends, with the test for an engine
+// ---------------------------------------------------------------------------
+
+const RATE: usize = 16_000;
+
+/// An engine that hears sample numbers.  Every sample of a session is its own
+/// index, and a transcript is the range its stream read: `0..40000`.
+///
+/// It reads 0.64 s of each stream a tick.  The n-th it is given it ends after
+/// `ends[n]` samples, as a speech detector would; one past those, with its
+/// audio.
+struct Engine {
+    client: Arc<EngineClient>,
+    ends: VecDeque<usize>,
+    /// Whether it sends partials, which say how far it has read.
+    partials: bool,
+    streams: Vec<Stream>,
+    fed: Arc<Fed>,
+}
+
+struct Stream {
+    request_id: String,
+    end: usize,
+    audio: Vec<f32>,
+    read: usize,
+    closed: bool,
+}
+
+/// What an [`Engine`] was given.
+#[derive(Default)]
+struct Fed {
+    streams: AtomicUsize,
+    samples: AtomicUsize,
+    /// The most of one stream it held unread.
+    most_unread: AtomicUsize,
+}
+
+impl Engine {
+    async fn run(mut self, mut commands: mpsc::Receiver<CmdEnvelope>) {
+        let mut tick = tokio::time::interval(Duration::from_millis(2));
+        loop {
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(command) => self.take(command),
+                    None => return,
+                },
+                _ = tick.tick() => self.step().await,
+            }
+        }
+    }
+
+    fn take(&mut self, command: CmdEnvelope) {
+        match command.cmd {
+            Cmd::CreateStreaming { request_id, .. } => {
+                self.fed.streams.fetch_add(1, Ordering::Relaxed);
+                self.streams.push(Stream {
+                    request_id,
+                    end: self.ends.pop_front().unwrap_or(usize::MAX),
+                    audio: Vec::new(),
+                    read: 0,
+                    closed: false,
+                });
+            }
+            Cmd::FeedChunk {
+                request_id,
+                is_last,
+            } => {
+                let audio = command.payload.unwrap_or_default();
+                let audio = audio.as_chunks::<4>().0.iter().copied();
+                // One it has ended already may still be fed.
+                let mut live = self.streams.iter_mut();
+                if let Some(stream) = live.find(|s| s.request_id == request_id) {
+                    let before = stream.audio.len();
+                    stream.audio.extend(audio.map(f32::from_le_bytes));
+                    stream.closed |= is_last;
+                    let new = stream.audio.len() - before;
+                    self.fed.samples.fetch_add(new, Ordering::Relaxed);
+                    self.fed
+                        .most_unread
+                        .fetch_max(stream.audio.len() - stream.read, Ordering::Relaxed);
+                }
+            }
+            Cmd::Cancel { request_id } => self.streams.retain(|s| s.request_id != request_id),
+            other => panic!("not for a streaming engine: {other:?}"),
+        }
+    }
+
+    async fn step(&mut self) {
+        for mut stream in std::mem::take(&mut self.streams) {
+            let before = stream.read;
+            stream.read = (before + RATE * 64 / 100)
+                .min(stream.end)
+                .min(stream.audio.len());
+            let whole = stream.closed && stream.read == stream.audio.len();
+            let seconds = stream.read as f64 / RATE as f64;
+            let over = whole || stream.read == stream.end;
+            if over {
+                self.say(json!({
+                    "type": "Final",
+                    "request_id": stream.request_id,
+                    "text": range(&stream.audio[..stream.read]),
+                    "tokens": [],
+                    "speech_events": [
+                        {"kind": "speech_started", "time": 0.0},
+                        {"kind": "speech_stopped", "time": seconds},
+                    ],
+                    "audio_read_s": seconds,
+                }))
+                .await;
+                continue;
+            }
+            if self.partials && stream.read > before {
+                self.say(json!({
+                    "type": "Partial",
+                    "request_id": stream.request_id,
+                    "text": "",
+                    "tokens": [],
+                    "audio_read_s": seconds,
+                }))
+                .await;
+            }
+            self.streams.push(stream);
+        }
+    }
+
+    async fn say(&self, event: Value) {
+        let event: Event = serde_json::from_value(event).unwrap();
+        self.client.router().route(event).await;
+    }
+}
+
+/// The sample numbers of `audio`, as the range they are if they are one.
+fn range(audio: &[f32]) -> String {
+    let first = audio.first().map_or(0, |&v| v as usize);
+    match (first..).zip(audio).find(|(i, &v)| *i != v as usize) {
+        None => format!("{first}..{}", first + audio.len()),
+        Some((i, v)) => format!("{v} where {i} should be"),
+    }
+}
+
+/// A streaming server on an [`Engine`], and what that was given.
+async fn serve_engine(ends: &[usize], partials: bool, model: ModelInfo) -> (SocketAddr, Arc<Fed>) {
+    let (client, commands) = EngineClient::without_engine(EngineClientConfig::new("t"));
+    let client = Arc::new(client);
+    let fed = Arc::new(Fed::default());
+    let engine = Engine {
+        client: Arc::clone(&client),
+        ends: ends.iter().copied().collect(),
+        partials,
+        streams: Vec::new(),
+        fed: Arc::clone(&fed),
+    };
+    tokio::spawn(engine.run(commands));
+    let pool = EnginePool::new(vec![client]);
+    let limits = RouterLimits::default();
+    let addr = serve_on(pool, model, ServiceMode::Streaming, limits).await;
+    (addr, fed)
+}
+
+/// A session that sends sample numbers.
+async fn numbered(addr: SocketAddr, turn_detection: Value) -> Client {
+    let mut ws = connect(addr).await.unwrap();
+    send(
+        &mut ws,
+        json!({"type": "session.update", "session": {
+            "encoding": "LINEAR32F", "sample_rate": RATE, "turn_detection": turn_detection,
+        }}),
+    )
+    .await;
+    let updated = next_event(&mut ws).await.unwrap();
+    assert_eq!(updated["type"], "session.updated", "{updated}");
+    ws
+}
+
+fn server_vad() -> Value {
+    json!({"type": "server_vad"})
+}
+
+/// Send the session's samples `range`, `chunk` to a message.
+async fn send_samples(ws: &mut Client, range: Range<usize>, chunk: usize) {
+    for start in range.clone().step_by(chunk) {
+        let samples = start..(start + chunk).min(range.end);
+        let bytes: Vec<u8> = samples.flat_map(|i| (i as f32).to_le_bytes()).collect();
+        ws.send(Message::binary(bytes)).await.unwrap();
+    }
+}
+
+async fn commit(ws: &mut Client) {
+    send(ws, json!({"type": "input_audio_buffer.commit"})).await;
+}
+
+/// The session's next `n` transcripts.  Each must be of the item committed last
+/// before it, and its speech must be where in the session its samples were.
+async fn transcripts(ws: &mut Client, n: usize) -> Vec<String> {
+    let mut heard = Vec::new();
+    let (mut item, mut speech) = (Value::Null, (Value::Null, Value::Null));
+    while heard.len() < n {
+        let event = next_event(ws).await.expect("the session ended");
+        match event["type"].as_str().unwrap() {
+            "input_audio_buffer.speech_started" => speech.0 = event["audio_start_ms"].clone(),
+            "input_audio_buffer.speech_stopped" => speech.1 = event["audio_end_ms"].clone(),
+            "input_audio_buffer.committed" => item = event["item_id"].clone(),
+            "conversation.item.input_audio_transcription.completed" => {
+                assert_eq!(event["item_id"], item, "{event}");
+                let text = event["transcript"].as_str().unwrap();
+                let (from, to) = text.split_once("..").unwrap_or_else(|| panic!("{text}"));
+                let ms = |sample: &str| json!((sample.parse::<f64>().unwrap() / 16.0).round());
+                assert_eq!(speech.0.as_f64(), ms(from).as_f64(), "{text}");
+                assert_eq!(speech.1.as_f64(), ms(to).as_f64(), "{text}");
+                heard.push(text.to_owned());
+            }
+            _ => panic!("after {heard:?}: {event}"),
+        }
+    }
+    heard
+}
+
+/// Assert a commit now has nothing behind it.
+async fn assert_nothing_left(ws: &mut Client) {
+    commit(ws).await;
+    let err = next_event(ws).await.unwrap();
+    assert_eq!(
+        err["error"]["code"], "input_audio_buffer_commit_empty",
+        "{err}"
+    );
+}
+
+/// The engine ends a turn with more of the recording in its hands, and what it
+/// had not read went with it: a recording sent at once came back as its first
+/// utterance.
+#[tokio::test]
+async fn a_recording_is_heard_whole_at_any_pace() {
+    let total = 12 * RATE + 7;
+    let by_default = ModelInfo {
+        vad_mode: Some("endpoint".into()),
+        ..Default::default()
+    };
+    // Turns end for a session that asks for it, and on a server set to.
+    for (model, detection) in [
+        (ModelInfo::default(), server_vad()),
+        (by_default, Value::Null),
+    ] {
+        for partials in [true, false] {
+            for chunk in [total, RATE, 320] {
+                // The second is longer than the audio sent ahead of an engine
+                // that does not say how far it has read.
+                let ends = [40_000, 140_000, 8_000];
+                let (addr, _) = serve_engine(&ends, partials, model.clone()).await;
+                let mut ws = numbered(addr, detection.clone()).await;
+                send_samples(&mut ws, 0..total, chunk).await;
+                commit(&mut ws).await;
+                assert_eq!(
+                    transcripts(&mut ws, 4).await,
+                    [
+                        "0..40000",
+                        "40000..180000",
+                        "180000..188000",
+                        "188000..192007"
+                    ],
+                    "{detection}, partials {partials}, {chunk} samples to a message"
+                );
+                assert_nothing_left(&mut ws).await;
+            }
+        }
+    }
+}
+
+/// What is sent past the end of a turn is sent again in the next.  With nothing
+/// to bound it, sixty turns of two minutes sent at once are an hour of audio.
+#[tokio::test]
+async fn a_long_recording_is_not_sent_again_with_every_turn() {
+    let (turns, turn) = (60, 2 * RATE);
+    let (addr, fed) = serve_engine(&vec![turn; turns], true, ModelInfo::default()).await;
+    let mut ws = numbered(addr, server_vad()).await;
+    send_samples(&mut ws, 0..turns * turn, RATE).await;
+    let heard = transcripts(&mut ws, turns).await;
+    assert_eq!(heard[turns - 1], "1888000..1920000");
+
+    let ahead = 8 * RATE;
+    assert!(fed.most_unread.load(Ordering::Relaxed) <= ahead);
+    let samples = fed.samples.load(Ordering::Relaxed);
+    assert!(samples <= turns * (turn + ahead), "{samples} samples");
+}
+
+/// Nothing but its commit ends such a turn, so there is nothing to wait for.
+#[tokio::test]
+async fn a_turn_only_the_client_ends_is_sent_to_the_engine_at_once() {
+    let (addr, fed) = serve_engine(&[], false, ModelInfo::default()).await;
+    let mut ws = numbered(addr, Value::Null).await;
+    send_samples(&mut ws, 0..30 * RATE, 30 * RATE).await;
+    commit(&mut ws).await;
+    assert_eq!(transcripts(&mut ws, 1).await, ["0..480000"]);
+    assert_eq!(fed.most_unread.load(Ordering::Relaxed), 30 * RATE);
+}
+
+/// At real time a turn ends inside the client's last chunk.  What is left of
+/// that is the start of the next turn, which waits for the client: one opened on
+/// it would hold an engine stream for a client that may have said its last.
+#[tokio::test]
+async fn the_end_of_a_chunk_past_a_turn_begins_the_next() {
+    let (addr, fed) = serve_engine(&[40_000, 10_000], true, ModelInfo::default()).await;
+    let mut ws = numbered(addr, server_vad()).await;
+    send_samples(&mut ws, 0..38_400, 320).await;
+    send_samples(&mut ws, 38_400..44_000, 5_600).await;
+    assert_eq!(transcripts(&mut ws, 1).await, ["0..40000"]);
+    assert_quiet(&mut ws, Duration::from_millis(100)).await;
+    assert_eq!(fed.streams.load(Ordering::Relaxed), 1);
+
+    send_samples(&mut ws, 44_000..52_000, 320).await;
+    assert_eq!(transcripts(&mut ws, 1).await, ["40000..50000"]);
+    // A commit asks for what there is, short or not.
+    commit(&mut ws).await;
+    assert_eq!(transcripts(&mut ws, 1).await, ["50000..52000"]);
+    assert_nothing_left(&mut ws).await;
+}
+
+/// `clear` is of everything the client sent, whoever holds it.
+#[tokio::test]
+async fn clear_drops_what_no_finished_turn_has_read() {
+    let (addr, _) = serve_engine(&[40_000], true, ModelInfo::default()).await;
+    let mut ws = numbered(addr, server_vad()).await;
+    send_samples(&mut ws, 0..30 * RATE, RATE).await;
+    assert_eq!(transcripts(&mut ws, 1).await, ["0..40000"]);
+    send(&mut ws, json!({"type": "input_audio_buffer.clear"})).await;
+    let cleared = next_event(&mut ws).await.unwrap();
+    assert_eq!(cleared["type"], "input_audio_buffer.cleared", "{cleared}");
+    assert_nothing_left(&mut ws).await;
+
+    // The session's clock went on.
+    send_samples(&mut ws, 30 * RATE..32 * RATE, RATE).await;
+    commit(&mut ws).await;
+    assert_eq!(transcripts(&mut ws, 1).await, ["480000..512000"]);
 }

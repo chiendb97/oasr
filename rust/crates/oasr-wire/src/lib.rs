@@ -318,6 +318,10 @@ pub enum Event {
         /// renders by blanking the line.
         #[serde(default)]
         speech_events: Option<Vec<SpeechEvent>>,
+        /// Seconds of the request's audio the engine had read when it made
+        /// this partial.
+        #[serde(default)]
+        audio_read_s: Option<f64>,
     },
 
     /// Final transcript; no further events for this request.
@@ -377,6 +381,14 @@ pub enum Event {
         /// its socket open, so they are separate fields rather than one.
         #[serde(default)]
         endpoint_reason: Option<String>,
+        /// Seconds of the request's audio the engine read, which is where the
+        /// transcript ends.  Short of what was sent when the engine ended the
+        /// stream itself: at an endpoint, or with its cache full.  Audio past
+        /// it was not transcribed, and a front-end that goes on listening
+        /// sends it again in its next request.  `None` for an offline request,
+        /// which is read whole.
+        #[serde(default)]
+        audio_read_s: Option<f64>,
     },
 
     /// Per-request error (also used for shutdown / worker-lost notifications).
@@ -513,12 +525,23 @@ pub struct ModelInfo {
     /// timestamps can be built from word timings.
     #[serde(default)]
     pub word_timings: Vec<String>,
+    /// What the engine does with voice activity (`off`, `observe`, `endpoint`,
+    /// `segment`); absent when it was given no such setting.  Under `endpoint`
+    /// it ends a stream when its speaker stops, asked to or not.
+    #[serde(default)]
+    pub vad_mode: Option<String>,
 }
 
 impl ModelInfo {
     /// Whether the engine acts on the per-request option `name`.
     pub fn honours(&self, name: &str) -> bool {
         self.request_options.iter().any(|o| o == name)
+    }
+
+    /// Whether the engine ends a stream when its speaker stops, without the
+    /// request asking for it.
+    pub fn ends_streams(&self) -> bool {
+        self.vad_mode.as_deref() == Some("endpoint")
     }
 
     /// Whether the engine can time words in `mode` (`offline` or `streaming`).

@@ -181,13 +181,14 @@ Per step:
        _forward_batched_paged(all of them)   one forward, offsets may differ
        _forward_single(req)                  only a final window that is short
 3. For every running stream with pending audio:
+       a waveform detector, if one runs, closes the audio at an endpoint
        extract_streaming_batch  → batched fbank on _feat_stream
        (one GPU kernel call across all streams)
        main stream waits before it appends to feature_buffer
 4. For every stream forwarded in 2:
        decode_streaming_batch   → partial outputs
 5. For every stream whose audio is exhausted and feature_buffer is drained,
-   whose cache is full, or that an endpoint ended:
+   whose cache is full, or that an endpoint in the decoder's output ended:
        output = OutputProcessor.finalize_streaming_each
        free_session + free_stream + scheduler.finish_request
 ```
@@ -311,8 +312,14 @@ def step(self) -> List[RequestOutput]:
     if ready:
         enc_out_map = self._mr.forward_streaming_step(ready)
 
-    # 3. batched fbank across every active stream with pending audio, on the
-    #    dedicated _feat_stream so it overlaps the forward just issued.
+    # 3. a waveform detector reads the audio that arrived, and closes a
+    #    stream's audio at an endpoint before any past it is extracted.  (One
+    #    that gates the encoder runs ahead of 2 instead.)
+    if not self._audio_vad_gates:
+        self._advance_audio_vad(running)
+
+    #    Then batched fbank across every active stream with pending audio, on
+    #    the dedicated _feat_stream so it overlaps the forward just issued.
     #    extract_streaming_batch orders the producer->consumer hand-off
     #    itself: it appends into feature_buffer on *this* stream, after
     #    waiting for _feat_stream.
@@ -326,7 +333,7 @@ def step(self) -> List[RequestOutput]:
 
     # 5. finalise streams whose audio is exhausted and feature buffer drained
     #    (may happen the same step as the last forward), whose cache is full,
-    #    or that an endpoint ended
+    #    or that reached an endpoint the detector read off the decoder's output
     ending = [
         r for r in running
         if (r.audio_final and not r.has_pending_audio

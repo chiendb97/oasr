@@ -1455,6 +1455,19 @@ fn handle_nonadmit_cmd_locked<'py>(
             is_last,
         } => {
             let chunk = payload.unwrap_or_default();
+            // An engine that ends a stream itself ends it while its audio is
+            // still coming, so a chunk sent before the client read the final
+            // arrives after the request is gone.  Nobody is left to tell, and
+            // nothing went wrong.
+            if !shared.router.contains(&request_id) {
+                debug!(
+                    label = %shared.label,
+                    rid = %request_id,
+                    bytes = chunk.len(),
+                    "audio for a request that is over"
+                );
+                return;
+            }
             if let Err(e) = PyEngine::feed_chunk_locked(py, bound, &request_id, &chunk, is_last) {
                 warn!(label = %shared.label, rid = %request_id, "feed_chunk failed: {e}");
                 out_events.push(engine_error_event(&request_id, &e));

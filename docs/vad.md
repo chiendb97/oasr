@@ -78,12 +78,21 @@ encoder, and keeps going on the same connection; the client sees one transcript
 that keeps growing, with the turn structure reported as speech events and
 segments.
 
-**`endpoint` with `silero` or `energy` needs audio that arrives at real time.**
-A waveform detector judges audio as it is fed, ahead of the encoder, and the
-stream ends in the tick an endpoint is decided, whatever the encoder has still
-to read. A recording sent all at once therefore comes back cut short, or empty.
-The same holds for a request that sets `single_utterance`. An ASR-derived
-detector reads the encoder's own output, so its endpoint cannot run ahead.
+**An endpoint is a place in the audio, not a moment.** A waveform detector
+judges audio as it is fed, ahead of the encoder, so with audio sent faster than
+it was spoken it finds the endpoint while the encoder still has seconds to read.
+The stream's audio ends at the endpoint, and the stream when the encoder has
+read up to it: a recording sent all at once gets the transcript it would have got
+at real time. The same holds for a request that sets `single_utterance`. Audio
+past the endpoint is not transcribed. The final output's `audio_read` says where
+in the audio that was, and `/v1/realtime` begins the next turn there
+([serving.md](serving.md#get-v1realtime-websocket)).
+
+`energy` is the one detector whose verdicts depend on the pace. It measures
+loudness against the loudest frame it has heard, and hears audio that arrives
+together, up to 5 s of it, as one. A quiet word before the loudest of them can
+then pass for silence, so with a short `endpoint_silence_ms` a recording sent at
+once may end a turn in an earlier pause than the same audio at real time.
 
 ### What `segment` does to a stream
 
@@ -226,8 +235,11 @@ recurrence once over the padded batch, so utterances of different lengths do
 not cost one call each. In streaming, a detector that gates the encoder
 (`segment`) runs at the top of the tick, because the gate needs its verdict
 before the forward; any other waveform detector runs behind the forward, while
-the encoder is on the GPU, and an ASR-derived one after the decode. Events and
-endpoints land in the same tick either way.
+the encoder is on the GPU, and ahead of the feature extraction, which reads no
+audio past an endpoint; an ASR-derived one runs after the decode. Events land in
+the same tick either way. So does an ASR-derived endpoint; one a waveform
+detector found ends the stream when the encoder has read up to it, a tick or two
+later at real time.
 
 ### ASR-derived detectors and the silence floor
 
@@ -358,7 +370,7 @@ before the test sees it (0.1 s on each side for `ctc_blank`, 0.2 s for
 | gRPC `SpeechEventType` | `END_OF_SINGLE_UTTERANCE`, `SPEECH_ACTIVITY_BEGIN`, `SPEECH_ACTIVITY_END`, with `speech_event_offset`; `SPEECH_ACTIVITY_TIMEOUT` is declared and never sent |
 | `/v1/realtime` | `turn_detection: {"type": "server_vad", "silence_duration_ms": ...}` in `session.update`; `input_audio_buffer.speech_started` / `.speech_stopped` / `.committed` |
 | `/v1/audio/transcriptions`, `/v1/audio/translations` | `chunking_strategy`; per-segment rows and `no_speech_prob` in `verbose_json` (for Whisper only the `no_speech_prob`) |
-| `RequestOutput` | `segments`, `speech_events`, `no_speech_prob`, `endpoint_reason` |
+| `RequestOutput` | `segments`, `speech_events`, `no_speech_prob`, `endpoint_reason`, `audio_read` |
 
 Event offsets are **audio** time, never wall clock, so a jittery uplink
 cannot move a reported boundary.

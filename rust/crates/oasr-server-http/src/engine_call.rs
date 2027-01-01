@@ -188,6 +188,8 @@ fn conclude(
             // `segments`, and an endpoint reason has nothing to report against.
             speech_events: _,
             endpoint_reason: _,
+            // Read whole, as an offline request always is.
+            audio_read_s: _,
         } => (
             Ok(FinalTranscript {
                 request_id,
@@ -261,6 +263,7 @@ mod tests {
             no_speech_prob: None,
             language: None,
             endpoint_reason: None,
+            audio_read_s: None,
         }
     }
 

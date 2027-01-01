@@ -142,6 +142,16 @@ class Endpointer:
     # -- introspection -------------------------------------------------------
 
     @property
+    def consumed_frames(self) -> int:
+        """Frames read this turn, the one that decided it included."""
+        return self._frames
+
+    @property
+    def has_timeouts(self) -> bool:
+        """Whether a timeout is set, and with it what :meth:`note_speech_started` decides."""
+        return self._start_timeout is not None or self._end_timeout is not None
+
+    @property
     def trailing_silence(self) -> float:
         """Seconds since the last frame that qualified as real speech."""
         if self._frames == 0:

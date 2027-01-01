@@ -198,7 +198,8 @@
         "no_speech_prob?",
         "language?",
         "endpoint_reason?",
-        "search_overflow?"
+        "search_overflow?",
+        "audio_read?"
       ]
     },
     "oasr.client.AsyncOASRClient": {

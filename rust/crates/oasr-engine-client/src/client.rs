@@ -121,6 +121,24 @@ impl EngineClient {
         }
     }
 
+    /// A client with no engine and no dispatcher behind it, and the commands
+    /// it sends.
+    ///
+    /// For a front-end's tests, which are the engine: they read the commands
+    /// and answer them through [`Self::router`].  No Python is involved.
+    #[doc(hidden)]
+    pub fn without_engine(cfg: EngineClientConfig) -> (Self, mpsc::Receiver<CmdEnvelope>) {
+        let (cmd_tx, commands) = mpsc::channel(cfg.cmd_channel_cap);
+        let client = Self {
+            shared: Arc::new(DispatcherShared::new(cfg.label.clone(), None)),
+            cfg: Arc::new(cfg),
+            cmd_tx,
+            thread: Arc::new(parking_lot::Mutex::new(None)),
+            epoch: Instant::now(),
+        };
+        (client, commands)
+    }
+
     /// Ask the dispatcher to exit after its current tick.  Returns at once;
     /// [`Self::shutdown`] waits for it.
     pub fn stop(&self) {
@@ -494,15 +512,9 @@ mod tests {
     /// A client whose "dispatcher" is the returned receiver, so a test can
     /// fill, drain or drop the command channel itself.
     fn detached(cap: usize) -> (EngineClient, mpsc::Receiver<CmdEnvelope>) {
-        let (cmd_tx, cmd_rx) = mpsc::channel(cap);
-        let client = EngineClient {
-            cfg: Arc::new(EngineClientConfig::new("t")),
-            cmd_tx,
-            shared: Arc::new(DispatcherShared::new("t".into(), None)),
-            thread: Arc::new(parking_lot::Mutex::new(None)),
-            epoch: Instant::now(),
-        };
-        (client, cmd_rx)
+        let mut cfg = EngineClientConfig::new("t");
+        cfg.cmd_channel_cap = cap;
+        EngineClient::without_engine(cfg)
     }
 
     fn audio() -> Bytes {

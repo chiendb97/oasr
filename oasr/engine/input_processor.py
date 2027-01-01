@@ -11,7 +11,7 @@ import weakref
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Union
+from typing import Deque, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -868,26 +868,64 @@ class InputProcessor:
 
         request.audio_chunks.append(wav)
         request.samples_enqueued += wav.numel()
+        request.audio_samples = request.samples_enqueued
         if is_last:
-            # Flush the final word with trailing silence so the last
-            # real-audio encoder window is a FULL window rather than a short
-            # partial tail.  A partial final window (a) gives the CTC decoder
-            # too few frames to emit the last word's tokens — measured to
-            # truncate final words (WER 8.54%→6.89% on 100 LJSpeech utts) —
-            # and (b) is the only chunk that takes the sub-window encoder path,
-            # which the streaming CUDA-graph mis-encodes at B>1 (see
-            # ``ModelRunner._forward_single``).  One ``decoding_window`` of
-            # silence makes every real-audio window full (graph fast path) and
-            # decodes the trailing silence to blanks.  Opt out via
-            # ``EngineConfig.finalize_silence_pad = False``.
-            if getattr(self._config, "finalize_silence_pad", True):
-                pad_frames = self._finalize_pad_frames(request.samples_enqueued)
-                pad = pad_frames * self._feature_config.frame_shift_samples
-                request.audio_chunks.append(torch.zeros(pad, dtype=torch.float32))
-                request.samples_enqueued += pad
-            request.audio_final = True
+            self._close_streaming_audio(request)
         # Keep the scheduler's bucket estimate roughly in sync.  O(1) using
         # the running total instead of re-summing the deque per chunk.
+        request.num_frames = self._estimate_num_frames(request.samples_enqueued)
+
+    def _close_streaming_audio(self, request: Request) -> None:
+        """Mark a stream's queued audio as all there is, behind its closing silence.
+
+        Flush the final word with trailing silence so the last real-audio encoder
+        window is a FULL window rather than a short partial tail.  A partial final
+        window (a) gives the CTC decoder too few frames to emit the last word's
+        tokens — measured to truncate final words (WER 8.54%→6.89% on 100
+        LJSpeech utts) — and (b) is the only chunk that takes the sub-window
+        encoder path, which the streaming CUDA-graph mis-encodes at B>1 (see
+        ``ModelRunner._forward_single``).  One ``decoding_window`` of silence makes
+        every real-audio window full (graph fast path) and decodes the trailing
+        silence to blanks.  Opt out via ``EngineConfig.finalize_silence_pad =
+        False``.
+        """
+        assert request.audio_chunks is not None
+        if getattr(self._config, "finalize_silence_pad", True):
+            pad_frames = self._finalize_pad_frames(request.samples_enqueued)
+            pad = pad_frames * self._feature_config.frame_shift_samples
+            request.audio_chunks.append(torch.zeros(pad, dtype=torch.float32))
+            request.samples_enqueued += pad
+        request.audio_final = True
+
+    def end_streaming_audio(self, request: Request, at: int) -> None:
+        """End a stream's audio at sample ``at``, and drop what is queued past it.
+
+        For a stream the engine ends itself, at a speech endpoint.  What is left
+        is the stream the caller would have made by closing it at ``at``, closing
+        silence included, so it drains and finishes like any other, with the same
+        transcript however far ahead of it the audio had been sent.
+
+        Audio feature extraction has already read cannot be given back: a stream
+        read past ``at`` ends where the reading did.
+        """
+        if request.audio_chunks is None:
+            raise RuntimeError(
+                "end_streaming_audio called on a request that was not initialised "
+                "via prepare_streaming"
+            )
+        end = max(int(at), request.samples_taken)
+        if request.audio_final and end >= request.audio_samples:
+            return  # the caller closed it there, or before
+        request.audio_ended = True
+        kept: Deque[torch.Tensor] = deque()
+        left = end - request.samples_taken
+        while left > 0 and request.audio_chunks:
+            chunk = request.audio_chunks.popleft()
+            kept.append(chunk if chunk.numel() <= left else chunk[:left])
+            left -= kept[-1].numel()
+        request.audio_chunks = kept
+        request.samples_enqueued = request.audio_samples = end - left
+        self._close_streaming_audio(request)
         request.num_frames = self._estimate_num_frames(request.samples_enqueued)
 
     def _finalize_pad_frames(self, samples_enqueued: int) -> int:
@@ -1044,6 +1082,7 @@ class InputProcessor:
                     chunk = req.audio_chunks.popleft()
                     segments.append(chunk)
                     taken += chunk.numel()
+                req.samples_taken += taken
                 n = tail.numel() + taken
                 last = req.audio_final and not req.audio_chunks
                 flush = last and n >= frame_len

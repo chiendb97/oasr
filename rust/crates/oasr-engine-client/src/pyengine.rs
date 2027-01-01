@@ -579,6 +579,11 @@ impl PyEngine {
                 .ok()
                 .and_then(|x| x.extract::<Option<Vec<f32>>>().ok())
                 .unwrap_or(None);
+            let audio_read_s: Option<f64> = item
+                .getattr("audio_read")
+                .ok()
+                .and_then(|x| x.extract::<Option<f64>>().ok())
+                .unwrap_or(None);
             let evt = if finished {
                 let nbest_texts: Option<Vec<String>> = item
                     .getattr("nbest_texts")
@@ -663,6 +668,7 @@ impl PyEngine {
                     no_speech_prob,
                     language,
                     endpoint_reason,
+                    audio_read_s,
                 }
             } else {
                 Event::Partial {
@@ -671,6 +677,7 @@ impl PyEngine {
                     tokens,
                     scores,
                     speech_events: extract_speech_events(&item),
+                    audio_read_s,
                 }
             };
             events.push(evt);
@@ -1070,6 +1077,10 @@ fn collect_model_info(
         // What the decode family, as configured, can be asked per request.
         request_options: attr_or_default(engine, "request_options"),
         word_timings: attr_or_default(engine, "word_timing_modes"),
+        vad_mode: cfg
+            .getattr("vad")
+            .ok()
+            .and_then(|vad| attr_or_default(&vad, "mode")),
     })
 }
 

@@ -91,6 +91,7 @@ fn fold_partial(queued: &mut Event, newer: Event) -> Option<Event> {
                 tokens,
                 scores,
                 speech_events,
+                audio_read_s,
                 ..
             },
             Event::Partial {
@@ -98,12 +99,14 @@ fn fold_partial(queued: &mut Event, newer: Event) -> Option<Event> {
                 tokens: newer_tokens,
                 scores: newer_scores,
                 speech_events: newer_events,
+                audio_read_s: newer_read,
                 ..
             },
         ) => {
             *text = newer_text;
             *tokens = newer_tokens;
             *scores = newer_scores;
+            *audio_read_s = newer_read;
             if let Some(newer_events) = newer_events {
                 speech_events
                     .get_or_insert_with(Vec::new)
@@ -221,6 +224,11 @@ impl RouterActor {
     /// Remove the channel for `request_id`.  No-op if absent.
     pub fn remove(&self, request_id: &str) {
         self.inner.remove(request_id);
+    }
+
+    /// Whether `request_id` is still waiting for its terminal event.
+    pub fn contains(&self, request_id: &str) -> bool {
+        self.inner.contains_key(request_id)
     }
 
     /// Number of in-flight registrations.
@@ -422,6 +430,7 @@ mod tests {
             tokens: vec![],
             scores: None,
             speech_events: (!speech.is_empty()).then_some(speech),
+            audio_read_s: None,
         }
     }
 
@@ -441,6 +450,7 @@ mod tests {
             no_speech_prob: None,
             language: None,
             endpoint_reason: None,
+            audio_read_s: None,
         }
     }
 
