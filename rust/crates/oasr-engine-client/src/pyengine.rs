@@ -1081,6 +1081,9 @@ fn collect_model_info(
             .getattr("vad")
             .ok()
             .and_then(|vad| attr_or_default(&vad, "mode")),
+        // Settled by the size the cache pool came out at, often derived from
+        // the free VRAM.
+        max_stream_seconds: attr_or_default(engine, "max_stream_seconds"),
     })
 }
 

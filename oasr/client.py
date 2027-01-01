@@ -102,8 +102,9 @@ class TranscriptEvent:
     #: The utterance is complete.  The next event, if there is one, begins another.
     is_final: bool = False
     #: On a final event, why decoding stopped when that is worth knowing:
-    #: ``"length"`` for a transcript cut at a decoder limit.  ``"stop"`` or
-    #: ``None`` for an ordinary end.
+    #: ``"length"`` for a transcript cut at a limit.  If that was the server's
+    #: cache for the stream, the rest of the audio is the next utterance.
+    #: ``"stop"`` or ``None`` for an ordinary end.
     finish_reason: Optional[str] = None
 
 
@@ -488,9 +489,10 @@ class AsyncOASRClient(_BaseClient):
 
         Each utterance ends with one event whose ``is_final`` is ``True``.  A
         server started with ``--vad-mode endpoint`` ends one at every pause; any
-        other takes all the audio for one.  Silence between utterances yields
-        nothing, and audio in which nothing is said yields a single final event
-        with no text.
+        other takes all the audio for one, or as much as its cache for a stream
+        holds (``finish_reason="length"``) and the rest for the next.  Silence
+        between utterances yields nothing, and audio in which nothing is said
+        yields a single final event with no text.
 
         The iterator ends once ``chunks`` has ended and all of it is transcribed,
         and raises :class:`OASRClientError` if the server ends the session before

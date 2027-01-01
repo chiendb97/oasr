@@ -123,6 +123,11 @@ class Executor(ABC):
     # Observability
     # ------------------------------------------------------------------
 
+    @property
+    def max_stream_seconds(self) -> Optional[float]:
+        """See :attr:`ASREngine.max_stream_seconds`.  Default: no stream, so no limit."""
+        return None
+
     def record_gauges(self, metrics) -> None:
         """Refresh the point-in-time gauges this executor owns.
 

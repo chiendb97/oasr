@@ -2992,6 +2992,21 @@ class ASREngine:
         return int(self._config.feature_config.sample_rate)
 
     @property
+    def max_stream_seconds(self) -> Optional[float]:
+        """How much audio a stream can take before its cache is full, or ``None`` for no limit.
+
+        With unlimited history a stream keeps every frame it has encoded, and the
+        engine ends it where its share of the pool is used up, with
+        ``finish_reason="length"`` and the place in ``RequestOutput.audio_read``.
+        Under ``vad.mode="segment"`` a pause empties the cache, and the count
+        starts again there.
+
+        A front-end reads this to know that a stream can end before its audio
+        does, and to keep what it has sent past that place.
+        """
+        return self._executor.max_stream_seconds
+
+    @property
     def num_running(self) -> int:
         """Currently-active requests.
 

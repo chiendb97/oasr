@@ -152,8 +152,10 @@ async with AsyncOASRClient("http://127.0.0.1:8080") as client:
 base64. Utterances follow one another until the audio has ended and all of it is
 transcribed: `text` is the current one so far, and the event that closes it has
 `is_final` set. A server started with `--vad-mode endpoint` ends an utterance at
-every pause; any other takes all the audio for one. To stop after the first, leave
-the loop at its final event.
+every pause. Any other takes all the audio for one, up to
+[where its cache for a stream is full](#get-v1realtime-websocket): that event says
+`finish_reason="length"`, and the rest follows as the next. To stop after the first
+utterance, leave the loop at its final event.
 
 Both clients need the `serving` extra (`pip install "oasr-server[serving]"`).
 
@@ -400,19 +402,28 @@ Server → client. Every event carries an `event_id`; every event about a turn,
 | `{"type":"input_audio_buffer.committed","item_id":…,"previous_item_id":…}` | The turn's audio is closed: by the client's commit, or by the detector. |
 | `{"type":"input_audio_buffer.cleared"}` | The answer to `clear`. |
 | `{"type":"conversation.item.input_audio_transcription.delta","delta":"…"}` | Interim: `delta` extends the transcript. A partial that *revises* it instead (a beam re-ranked) carries `"delta":""` and `"text":"…"`, an OASR extension holding the whole transcript so far, which replaces what the client holds. |
-| `{"type":"conversation.item.input_audio_transcription.completed","transcript":"…"}` | The turn's final transcript. Carries `"finish_reason":"length"`, an OASR extension, when the engine cut the transcript short (the streaming encoder's cache filled, a CTC beam hit its token capacity, an AED/LLM hit `max_new_tokens`). A turn that failed inside the engine ends with an `error` event instead, never with an empty `completed` one (see [engine.md](engine.md) on failure isolation). |
+| `{"type":"conversation.item.input_audio_transcription.completed","transcript":"…"}` | The turn's final transcript. Carries `"finish_reason":"length"`, an OASR extension, when the engine stopped before the turn's audio did: the stream's cache filled, and the rest of the audio is the next turn (below), or the transcript hit a cap (a CTC beam's token capacity, an AED/LLM's `max_new_tokens`), and is cut short. A turn that failed inside the engine ends with an `error` event instead, never with an empty `completed` one (see [engine.md](engine.md) on failure isolation). |
 | `{"type":"error","error":{…}}` | A failure, which ends the session — except the empty-commit answer above. |
 
-**Audio past the end of a turn is the start of the next.** With server-side turn
-detection the engine ends a turn at a pause, and a client that sends faster than
-real time has sent more by then. The session keeps what the engine has not read,
-and the next turn begins with it, so every turn in a recording comes back, in
-order, however fast it is sent. The same goes for a server started with `--vad-mode
-endpoint`, which ends turns whether the session asks for it or not. A commit
-covers all the audio sent before it: every turn still to be made of that gets its
-own `committed` and `completed`, and the last one's transcript is empty when only
-silence was left. Messages sent after the commit are read once those are out, so
-the `cleared` that answers a `clear` sent right behind it marks the end of them.
+**Audio past the end of a turn is the start of the next.** A streaming engine can
+end a turn before the client does:
+
+- at a pause, with server-side turn detection, or on a server started with
+  `--vad-mode endpoint`, whether the session asks for it or not;
+- where the stream's cache is full, which is `info.max_stream_seconds` of
+  [`GET /v1/models`](#get-v1models) into the turn, 328 s at most by default. That
+  turn's `completed` says `"finish_reason":"length"`. The place is not a pause, so
+  a word spoken across it can be split between two turns. Memory sizing, under
+  [tuning knobs](#tuning-knobs-exposed-on-oasr-server), says how to move or lift
+  this limit.
+
+A client that sends faster than real time has sent more by then. The session keeps
+what the engine has not read, and the next turn begins with it, so all of a
+recording comes back, in order, however fast it is sent. A commit covers all the
+audio sent before it: every turn still to be made of that gets its own `committed`
+and `completed`, and the last one's transcript is empty when only silence was
+left. Messages sent after the commit are read once those are out, so the `cleared`
+that answers a `clear` sent right behind it marks the end of them.
 
 **The session object**, in `session.update`, in any of three spellings:
 
@@ -727,7 +738,8 @@ per-request `streaming` flag that disagrees with the engine's mode.
         "quantization": null,
         "request_options": [],
         "word_timings": ["offline", "streaming"],
-        "vad_mode": "off"
+        "vad_mode": "off",
+        "max_stream_seconds": null
       }
     }
   ]
@@ -743,8 +755,9 @@ server is never sent, since every client can read this route. `object: "list"` a
 carrying what the engine actually loaded.
 
 `service_mode` / `decode_method` / `capabilities` / `sample_rate` /
-`quantization` / `request_options` / `word_timings` / `vad_mode` are read back
-**from the engine**, not from the CLI flags: `--engine-config` JSON wins on the Python side
+`quantization` / `request_options` / `word_timings` / `vad_mode` /
+`max_stream_seconds` are read back **from the engine**, not from the CLI flags:
+`--engine-config` JSON wins on the Python side
 and several decode families are offline-only (`aed`, `llm`, `paraformer`,
 `ctc_aed_rescoring`), so the engine is the authority on what this process can
 serve. The front-ends configure themselves from the engine's `service_mode` and
@@ -758,7 +771,10 @@ time words (`offline`, `streaming`), which is also what decides whether
 subtitles and `verbose_json` segments are cut into phrases. `quantization` names
 the scheme the weights are served in (`int8_w8a8`); `null` is full precision.
 `vad_mode` is what the engine does with [voice activity](#voice-activity):
-`off`, `observe`, `endpoint` or `segment`.
+`off`, `observe`, `endpoint` or `segment`. `max_stream_seconds` is how much audio
+one stream can take before its cache is full and the engine ends it there, counted
+from the last pause under `segment`; `null` when nothing limits it, and in offline
+mode.
 
 ## gRPC
 
@@ -1140,9 +1156,17 @@ which derives it from free VRAM at startup (`--gpu-memory-utilization`, default
 0.90, is the share of the card it may occupy in total). That is what makes one
 launch command portable across card sizes, and it is also what an unset flag
 does: the engine default is `None`. An explicit count caps each stream at its
-share of the pool, `max_num_blocks / max_batch_size` blocks of 16 frames. The same profile sizes the AR decoder-KV ceiling: leave
-`--decode-kv-budget-gib` unset and it is derived, pass `0` to switch the byte
-budget off. Both derivations are logged with their full arithmetic — see
+share of the pool, `max_num_blocks / max_batch_size` blocks of 16 frames, and no
+stream gets more than `max_blocks_per_seq`, 512. The engine ends a stream that
+fills its share, with `finish_reason="length"`; `info.max_stream_seconds` of
+`GET /v1/models` says how much audio that is (328 s for 512 blocks of a Conformer).
+A gRPC stream is over there, and its transcript cut short. A realtime session goes
+on with the rest in a new turn. `--recycle-streaming-history` lifts the limit: a
+stream then forgets its oldest audio instead of ending.
+
+The same profile sizes the AR decoder-KV ceiling: leave `--decode-kv-budget-gib`
+unset and it is derived, pass `0` to switch the byte budget off. Both derivations
+are logged with their full arithmetic — see
 [engine.md §6.1](engine.md#61-vram-aware-capacity-sizing).
 
 **Quantization.** `--quantization int8_w8a8` quantizes the model's GEMMs at load
@@ -1412,7 +1436,7 @@ so a missed drain loses nothing and a repeated one double-counts nothing.
 | `oasr_engine_offline_graph_startup_capture_seconds` | gauge | Time the start-up plan took to capture. |
 | `oasr_engine_queue_wait_seconds{mode}` | histogram | Admission to first scheduled. A rising tail with a flat tick time means saturated, not slow. |
 | `oasr_engine_kv_blocks_{used,capacity}` | gauge | Paged streaming-encoder pool occupancy. Absent on the slot and stateful runtimes, which have no block pool. |
-| `oasr_engine_kv_exhausted_total` | counter | Streams finalized early because their encoder cache filled — a **truncated transcript**, ending with `finish_reason="length"`. Not "evictions": the pool does not evict, and its capacity gate means it is never asked for a block it cannot give. |
+| `oasr_engine_kv_exhausted_total` | counter | Streams finalized early because their encoder cache filled, with `finish_reason="length"` — a **truncated transcript** over gRPC; a realtime session goes on with the rest in a new turn. Not "evictions": the pool does not evict, and its capacity gate means it is never asked for a block it cannot give. |
 | `oasr_engine_decode_slots_{in_use,capacity}` | gauge | AR decode slots. A capacity of `0` means no ceiling applies — the family is one-shot and parks nothing. |
 | `oasr_engine_tokens_generated_total` | counter | Tokens on finished outputs, counted once per request. |
 | `oasr_engine_search_overflow_total` | counter | Finished results whose decoder search hit a capacity limit it could not recover from, so the transcript **may be missing or have wrong words** (`RequestOutput.search_overflow`; each is also logged). Only the WFST decoder has such limits, and it re-decodes an overflowed lane offline and restarts an overrun stream before counting here. A steady rate means its capacity is too small for the traffic. |
@@ -1512,7 +1536,7 @@ sum(rate(oasr_audio_seconds_total[5m]))
 sum by (engine) (oasr_engine_kv_blocks_used)
   / sum by (engine) (oasr_engine_kv_blocks_capacity)              > 0.9
 
-# Already truncating them — transcripts are being cut short.
+# Already truncating them: gRPC transcripts are cut short, realtime ones are split.
 sum(rate(oasr_engine_kv_exhausted_total[5m]))                     > 0
 
 # The engine is failing its steps. Three in a row already flips /readyz; alert before that.

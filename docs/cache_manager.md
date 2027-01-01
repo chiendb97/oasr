@@ -139,8 +139,11 @@ A stream that reaches it is **finalized
 cleanly** with the transcript decoded so far and `finish_reason="length"`:
 `AttentionCacheManager.at_capacity(stream_id)` is consulted by the streaming
 backend *before* it dispatches a chunk, so the allocator does not raise
-`BlockPool exhausted` from inside the encoder forward. To lift the ceiling, raise
-the one of `max_blocks_per_seq` and `max_num_blocks` that sets
+`BlockPool exhausted` from inside the encoder forward. The ceiling is
+`ASREngine.max_stream_seconds`, in seconds of audio, and the final output's
+`audio_read` is where the stream stopped: what was fed past that place can be sent
+in a new stream, which is what `/v1/realtime` does. To lift the ceiling, raise the
+one of `max_blocks_per_seq` and `max_num_blocks` that sets
 `blocks_per_stream`. To keep a stream running instead of ending it, set
 `num_left_chunks` to bound history by eviction, or
 `recycle_streaming_history=True` to evict only once the ceiling is reached.

@@ -317,6 +317,12 @@ class PagedStreamingBackend(StreamingEncoderBackend):
         return self._stride if self._exact_geometry else 0
 
     @property
+    def max_stream_chunks(self) -> Optional[int]:
+        """A stream's share of the pool, one block to a chunk, unless old ones are evicted."""
+        cfg = self._cache_config
+        return cfg.blocks_per_stream if cfg.max_logical_blocks is None else None
+
+    @property
     def block_pool(self) -> BlockPool:
         """The shared paged-KV block pool (used by memory-cleanup tests)."""
         return self._block_pool

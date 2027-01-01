@@ -1012,6 +1012,23 @@ def test_paged_backend_gates_capacity_exhausted_stream():
     assert req.cache_exhausted is True
 
 
+@pytest.mark.parametrize(
+    "kw, chunks",
+    [
+        ({}, 8),  # min(the 8 blocks a row of the table has, 32 blocks / 2 streams)
+        ({"max_batch_size": 8}, 4),
+        ({"num_left_chunks": 2}, None),
+        ({"recycle": True}, None),
+    ],
+    ids=["block table", "share of the pool", "bounded history", "recycled history"],
+)
+def test_only_a_cache_that_grows_limits_a_stream(kw, chunks):
+    """A front-end keeps what it sends past a place its stream may be ended at, so
+    it has to be told where that is, and that there is none."""
+    backend, _model = _paged_backend("log_probs", **kw)
+    assert backend.max_stream_chunks == chunks
+
+
 class TestPositionTableCoversTheStream:
     """Every position a stream can reach is in the encoder's positional table.
 

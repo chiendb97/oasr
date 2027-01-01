@@ -45,7 +45,7 @@
 //! | `{"type":"input_audio_buffer.committed","item_id":…,"previous_item_id":…}` | The turn's audio is closed, by the client's commit or by the detector. |
 //! | `{"type":"input_audio_buffer.cleared"}` | The answer to `clear`. |
 //! | `{"type":"conversation.item.input_audio_transcription.delta","delta":"…"}` | Interim transcript: the increment. A partial that revises what was sent instead carries `"delta":""` and `"text"`, the whole transcript so far (an OASR extension), which replaces it. |
-//! | `{"type":"conversation.item.input_audio_transcription.completed","transcript":"…"}` | The turn's final transcript. Carries `"finish_reason":"length"` (an OASR extension) when the transcript is a prefix. |
+//! | `{"type":"conversation.item.input_audio_transcription.completed","transcript":"…"}` | The turn's final transcript. Carries `"finish_reason":"length"` (an OASR extension) when the engine stopped before the turn's audio did. |
 //! | `{"type":"error","error":{…}}` | A failure, which ends the session -- except `code: "input_audio_buffer_commit_empty"`, the answer to a commit with no audio behind it. |
 //!
 //! A client that connects as OpenAI's do (`?intent=transcription`, or the
@@ -64,8 +64,9 @@
 //!
 //! ## Turns, and the pace of the audio
 //!
-//! The client ends a turn with a commit, or a streaming engine does, at a pause
-//! (server-side turn detection, or a server started with `--vad-mode endpoint`).
+//! The client ends a turn with a commit, or a streaming engine does: at a pause
+//! (server-side turn detection, or a server started with `--vad-mode endpoint`),
+//! or where its cache for the stream is full (`ModelInfo::max_stream_seconds`).
 //! An engine ends one at a place in the audio, and a client that sends faster
 //! than real time has sent more by then: a recording sent at once holds several
 //! turns.  The session keeps what the engine has not read and opens the next
@@ -1366,13 +1367,14 @@ impl Emitted {
 /// The final transcript of one turn, with the engine's `finish_reason` when it
 /// set one.
 ///
-/// `"length"` says the transcript is a prefix: the streaming encoder's cache
-/// filled, a CTC beam hit its token capacity, an AED/LLM hit
-/// `max_new_tokens`.  Dropped here, a 60-minute stream that stopped decoding at
-/// 30 read as complete.  An OASR extension, like `text` on a revising delta,
-/// and absent rather than `null` when unset, so the event is OpenAI's shape
-/// unless there is something to say.  A request the engine *failed* is not a
-/// `completed` event at all: see [`engine_failure_message`].
+/// `"length"` says the engine stopped before the turn's audio did: the
+/// streaming encoder's cache filled, and the rest of the audio is the next turn,
+/// or a CTC beam hit its token capacity or an AED/LLM `max_new_tokens`, and the
+/// rest is missing.  Dropped here, a transcript with its end cut off read as
+/// complete.  An OASR extension, like `text` on a revising delta, and absent
+/// rather than `null` when unset, so the event is OpenAI's shape unless there is
+/// something to say.  A request the engine *failed* is not a `completed` event at
+/// all: see [`engine_failure_message`].
 fn completed_event(text: &str, finish_reason: Option<&str>, item_id: &str) -> Value {
     let mut event = json!({
         "type": "conversation.item.input_audio_transcription.completed",
@@ -1438,7 +1440,13 @@ async fn chunked_turn(
     // What this turn runs with, whatever a `session.update` during it changes
     // for the next one.
     let interim_results = config.interim_results;
-    let engine_ends = config.turn_detection.is_some() || s.model.ends_streams();
+    // What of the turn the engine reads before it may end it by itself: it does
+    // at any pause, or where its cache for the stream is full.
+    let may_end_after = if config.turn_detection.is_some() || s.model.ends_streams() {
+        Some(0.0)
+    } else {
+        s.model.max_stream_seconds
+    };
     let decoding = config.decoding().map_err(|e| e.message)?;
     // The engine stream opens at a turn's first audio, not at the handshake: a
     // client that configured and went quiet used to hold an engine slot for as
@@ -1460,7 +1468,7 @@ async fn chunked_turn(
     // One block, so that every way the turn ends -- an early `?` included --
     // records its outcome below.
     let result: Result<TurnEnd, SessionEnd> = async {
-        input.begin_turn(engine_ends);
+        input.begin_turn(may_end_after);
         let mut committed = false;
         loop {
             feed(socket, &handle, input).await?;
@@ -1684,7 +1692,7 @@ async fn buffered_turn(
     // One block, so that every way the turn ends -- an early `?` included --
     // records its outcome below.
     let result: Result<TurnEnd, SessionEnd> = async {
-        input.begin_turn(false);
+        input.begin_turn(None);
         while !input.is_committed() {
             match next_message_within(socket, idle).await? {
                 ClientMessage::Audio(chunk) => {
