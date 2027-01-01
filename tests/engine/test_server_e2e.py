@@ -779,13 +779,19 @@ class TestOneEngineBehindThreeFrontDoors:
         assert any("e2e-rpc-42" in line for line in server.log_text().splitlines())
 
     def test_the_metrics_say_how_fast_a_final_is_and_how_many_sessions_are_open(
-        self, server: _Server
+        self, server: _Server, audio: str, pcm: Tuple[bytes, int]
     ) -> None:
         """What a deployment is watched and scaled by, and that nothing exported:
         how an upload's wall time compares with its audio, how long a final took
-        once the caller stopped, and how many sessions are open now.  By this
-        point the server has answered uploads and realtime sessions."""
+        once the caller stopped, and how many sessions are open now.  It counts
+        an upload and a turn of its own, so it does not need the tests above."""
         import asyncio
+
+        uploads = 'oasr_request_real_time_factor_count{api="openai",mode="offline"}'
+        faster = 'oasr_request_real_time_factor_bucket{api="openai",mode="offline",le="1"}'
+        finals = 'oasr_time_to_final_seconds_count{api="realtime"}'
+        sessions = 'oasr_sessions_active{api="realtime"}'
+        samples, rate = pcm
 
         def scrape() -> dict:
             status, body = _get(f"{server.http}/metrics")
@@ -797,23 +803,33 @@ class TestOneEngineBehindThreeFrontDoors:
                     series[name] = float(value)
             return series
 
-        seen = scrape()
-        assert seen['oasr_request_real_time_factor_count{api="openai",mode="offline"}'] >= 1
-        # Whisper tiny on a GPU transcribes far faster than it is spoken.
-        assert seen['oasr_request_real_time_factor_bucket{api="openai",mode="offline",le="1"}'] >= 1
-        assert seen['oasr_time_to_final_seconds_count{api="realtime"}'] >= 1
-        assert seen['oasr_sessions_active{api="realtime"}'] == 0
-        assert seen["oasr_decodes_running"] == 0 and seen["oasr_decodes_waiting"] == 0
-
-        async def one_open_session() -> float:
+        async def one_turn() -> float:
             async with _Realtime(server.ws) as session:
                 assert (await session.event())["type"].endswith("session.created")
-                return scrape()['oasr_sessions_active{api="realtime"}']
+                is_open = scrape()[sessions]
+                audio_format = {"sample_rate": rate, "encoding": "LINEAR16"}
+                await session.send({"type": "session.update", "session": audio_format})
+                await session.append(samples, rate=rate)
+                await session.send({"type": "input_audio_buffer.commit"})
+                assert _words((await session.turn())["transcript"]) == server.reference(audio)
+                return is_open
 
-        assert asyncio.run(one_open_session()) == 1
+        server.reference(audio)  # a server's first request may have a kernel to compile
+        before = scrape()  # a series is absent until something is counted in it
+        assert before.get(sessions, 0) == 0
+        status, body = _post_audio(f"{server.http}/v1/audio/transcriptions", audio)
+        assert status == 200, body
+        assert asyncio.run(one_turn()) == 1
+
+        seen = scrape()
+        assert seen[uploads] == before[uploads] + 1
+        # Whisper tiny on a GPU transcribes far faster than it is spoken.
+        assert seen[faster] == before[faster] + 1
+        assert seen[finals] == before.get(finals, 0) + 1
+        assert seen["oasr_decodes_running"] == 0 and seen["oasr_decodes_waiting"] == 0
         # Closed again: the count follows the socket, not a request.
         deadline = time.monotonic() + 10.0
-        while scrape()['oasr_sessions_active{api="realtime"}'] != 0:
+        while scrape()[sessions] != 0:
             assert time.monotonic() < deadline, "the closed session is still counted"
             time.sleep(0.05)
 

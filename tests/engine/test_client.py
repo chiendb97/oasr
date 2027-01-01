@@ -223,6 +223,25 @@ class TestRequestShape:
         sent = _Stub.last["fields"]["__all__"]
         assert sent["timestamp_granularities[]"] == ["word", "segment"]
 
+    @pytest.mark.parametrize("method", ["transcribe", "translate"])
+    @pytest.mark.parametrize("client_cls", [OASRClient, AsyncOASRClient])
+    def test_one_granularity_may_be_given_as_a_string(self, server, wav, client_cls, method):
+        """A string is iterable: ``"word"`` was sent as ``w``, ``o``, ``r`` and ``d``."""
+        import asyncio
+        import inspect
+
+        def sent(granularities):
+            call = getattr(client_cls(server), method)(
+                wav, response_format="verbose_json", timestamp_granularities=granularities
+            )
+            if inspect.isawaitable(call):
+                asyncio.run(call)
+            return _Stub.last["fields"]["__all__"].get("timestamp_granularities[]")
+
+        assert sent("word") == ["word"]
+        assert sent("segment") == ["segment"]
+        assert sent("") is None  # as an empty list, and as an empty `language`
+
     def test_a_default_model_is_applied_to_every_call(self, server, wav):
         OASRClient(server, model="whisper-1").transcribe(wav)
         assert _Stub.last["fields"]["model"] == "whisper-1"

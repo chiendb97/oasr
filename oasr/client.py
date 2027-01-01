@@ -159,7 +159,10 @@ def _form(
         parts.append(("prompt", prompt))
     if temperature is not None:
         parts.append(("temperature", str(temperature)))
-    for g in timestamp_granularities or ():
+    granularities = timestamp_granularities or ()
+    if isinstance(granularities, str):  # iterable too: "word" was sent as w, o, r and d
+        granularities = (granularities,)
+    for g in granularities:
         parts.append(("timestamp_granularities[]", g))
     return parts
 
@@ -287,6 +290,9 @@ class OASRClient(_BaseClient):
         ``audio`` may be a path, raw encoded bytes, or an open binary file. Any
         container the server can decode works — WAV, MP3, FLAC, M4A, OGG, AIFF —
         so callers no longer transcode first.
+
+        ``timestamp_granularities`` is ``"word"``, ``"segment"`` or a list of
+        them, and needs ``response_format="verbose_json"``.
         """
         return self._post(
             "/v1/audio/transcriptions",
