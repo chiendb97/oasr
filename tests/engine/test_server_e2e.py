@@ -1564,6 +1564,33 @@ class TestAVoiceAgentsSession:
         spoken = [_words(text) for text in _turns_at_any_pace(streaming, pcm24)]
         assert sum(len(words) >= 8 for words in spoken) == 3, spoken
 
+    def test_the_first_party_client_returns_every_utterance(
+        self, streaming: _Server, pcm: Tuple[bytes, int]
+    ) -> None:
+        """It ended at the first final, and this server sends one at every pause:
+        the first utterance came back, or nothing of a speaker who began late."""
+        import asyncio
+
+        from oasr.client import AsyncOASRClient
+
+        samples, rate = pcm
+        pause = b"\x00\x00" * int(2.5 * rate)
+        recording = pause * 3 + (samples + pause) * 3
+
+        async def utterances(chunk_ms: int, pace: float) -> List[str]:
+            async def chunks():
+                step = rate * 2 * chunk_ms // 1000
+                for start in range(0, len(recording), step):
+                    yield recording[start : start + step]
+                    await asyncio.sleep(pace)
+
+            events = AsyncOASRClient(streaming.http).stream(chunks(), sample_rate=rate)
+            return [event.text async for event in events if event.is_final]
+
+        paced = asyncio.run(utterances(50, 0.005))
+        assert len(paced) == 3 and all(len(_words(text)) >= 8 for text in paced), paced
+        assert asyncio.run(utterances(3_600_000, 0.0)) == paced, "sent in one message"
+
     def test_a_language_this_model_cannot_take_ends_the_session_saying_so(
         self, streaming: _Server, pcm24: bytes
     ) -> None:

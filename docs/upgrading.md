@@ -99,6 +99,19 @@ against the earlier one-turn protocol needs to read
 [serving.md](serving.md#get-v1realtime-websocket) again; LiveKit's and
 Pipecat's OpenAI clients connect unchanged.
 
+### The Python client's `stream()` returns every utterance
+
+On a server started with `--vad-mode endpoint`, `AsyncOASRClient.stream()` ended
+with the first utterance, and the rest of the audio was not sent. It now goes on
+until the audio has ended, with one `is_final` event for each utterance.
+
+- The whole transcript is the text of all the final events, not of the last one.
+- Code that wants the first utterance only leaves the loop at its final event.
+
+Against any other server there is one final event, as before. If a limit cut that
+transcript short (`finish_reason="length"`), what is said after the cut now
+follows as an utterance of its own.
+
 ### `import oasr` no longer initializes CUDA
 
 The package used to query the first GPU through `torch.cuda` while it was being

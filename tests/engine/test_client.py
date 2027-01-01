@@ -391,9 +391,6 @@ class TestRealtimeStreaming:
 
     @staticmethod
     def _run(chunks, final=None, **kwargs):
-        import asyncio
-
-        websockets = pytest.importorskip("websockets")
         seen = {"session": None, "audio": bytearray(), "committed": False}
         final = final or {
             "type": "conversation.item.input_audio_transcription.completed",
@@ -410,20 +407,18 @@ class TestRealtimeStreaming:
                     seen["session"] = event["session"]
                 elif event["type"] == "input_audio_buffer.commit":
                     seen["committed"] = True
-                    break
-            # Two interim updates, then the final -- the server's own shape:
-            # `delta` is the increment and nothing else.
-            for delta in ("hello", " world"):
-                await ws.send(_delta(delta))
-            await ws.send(json.dumps(final))
+                    # Two interim updates, then the final -- the server's own shape:
+                    # `delta` is the increment and nothing else.
+                    for delta in ("hello", " world"):
+                        await ws.send(_delta(delta))
+                    await ws.send(json.dumps(final))
+                elif event["type"] == "input_audio_buffer.clear":
+                    await ws.send(_CLEARED)
 
-        async def go():
-            async with websockets.serve(handler, "127.0.0.1", 0) as server:
-                port = server.sockets[0].getsockname()[1]
-                client = AsyncOASRClient(f"http://127.0.0.1:{port}")
-                return [e async for e in client.stream(chunks, **kwargs)]
+        async def consume(client):
+            return [e async for e in client.stream(chunks, **kwargs)]
 
-        return asyncio.run(go()), seen
+        return TestRealtimeStreaming._session(handler, consume), seen
 
     def test_chunks_are_sent_as_binary_and_the_final_ends_the_iterator(self):
         chunks = [b"\x01\x02" * 80, b"\x03\x04" * 80]
@@ -640,13 +635,112 @@ class TestRealtimeStreaming:
         async def consume(client):
             return [e async for e in client.stream([b"\x00\x01"])]
 
-        with pytest.raises(OASRClientError, match="closed before the final"):
+        with pytest.raises(OASRClientError, match="closed before all the audio"):
             self._session(handler, consume)
 
-    def test_a_final_before_the_audio_ends_finishes_the_stream(self):
-        """A server may close the turn itself (an endpointer, a length cap)
-        while audio is still going out.  That is the end of the stream, not a
-        failure to send the rest."""
+    def _utterances(self, during=None, after_commit=(), chunks=6):
+        """Stream ``chunks`` chunks to a server that ends turns on a script.
+
+        It sends ``during[n]`` at the n-th chunk and ``after_commit`` at the
+        commit, and answers the clear behind that when all of it is out, as the
+        real one does.  Returns the ``(text, is_final)`` of every event, and how
+        many chunks the server was sent.
+        """
+        heard = []
+
+        async def handler(ws):
+            async for message in ws:
+                if isinstance(message, bytes):
+                    heard.append(message)
+                    script = (during or {}).get(len(heard), ())
+                else:
+                    kind = json.loads(message)["type"]
+                    script = {
+                        "input_audio_buffer.commit": after_commit,
+                        "input_audio_buffer.clear": (_CLEARED,),
+                    }.get(kind, ())
+                for event in script:
+                    await ws.send(event)
+
+        async def consume(client):
+            audio = [b"\x00\x01" * 40] * chunks
+            return [(e.text, e.is_final) async for e in client.stream(audio)]
+
+        return self._session(handler, consume), len(heard)
+
+    def test_every_utterance_is_returned(self):
+        """A server started with ``--vad-mode endpoint`` ends one at every pause,
+        while audio is still going out.  The first final ended the iterator, and
+        what was said after it was neither sent nor returned."""
+        events, heard = self._utterances(
+            during={
+                2: [_delta("one"), _delta(" two"), _completed("one two")],
+                4: [_delta("three"), _completed("three")],
+            },
+            after_commit=[_delta("four"), _completed("four five")],
+        )
+        assert events == [
+            ("one", False),
+            ("one two", False),
+            ("one two", True),
+            ("three", False),
+            ("three", True),
+            ("four", False),
+            ("four five", True),
+        ]
+        assert heard == 6, "the audio stopped going out at a final"
+
+    def test_one_commit_can_be_followed_by_several_finals(self):
+        """Audio sent faster than it is spoken holds several utterances by the
+        time the commit is read."""
+        finals = [_completed("one"), _completed("two"), _completed("three")]
+        events, _ = self._utterances(after_commit=finals)
+        assert events == [("one", True), ("two", True), ("three", True)]
+
+    def test_a_commit_with_nothing_left_to_transcribe_is_not_a_failure(self):
+        """The server had ended the last utterance itself when the audio ended."""
+        events, _ = self._utterances(during={6: [_completed("all")]}, after_commit=[_COMMIT_EMPTY])
+        assert events == [("all", True)]
+
+    def test_a_stream_of_no_audio_raises(self):
+        with pytest.raises(OASRClientError, match="the buffer is empty"):
+            self._utterances(after_commit=[_COMMIT_EMPTY], chunks=0)
+
+    def test_silence_is_not_an_utterance(self):
+        """An endpointer also ends a turn after some seconds of nothing: a caller
+        who began after a pause was handed an empty transcript and no more."""
+        events, _ = self._utterances(
+            during={
+                1: [_completed("", finish_reason="stop")],
+                3: [_delta("hi"), _completed("hi", finish_reason="stop")],
+                5: [_completed("", finish_reason="stop")],
+            },
+            after_commit=[_completed("")],
+        )
+        assert events == [("hi", False), ("hi", True)]
+
+    def test_audio_in_which_nothing_is_said_ends_in_one_empty_final(self):
+        events, _ = self._utterances(
+            during={2: [_completed("")], 4: [_completed("")]}, after_commit=[_completed("")]
+        )
+        assert events == [("", True)]
+
+    def test_an_empty_final_that_says_something_is_returned(self):
+        """It takes back what was shown, or says that a limit cut the turn short."""
+        events, _ = self._utterances(
+            during={
+                2: [_delta("uh"), _completed("")],
+                4: [_completed("", finish_reason="length")],
+            },
+            after_commit=[_completed("hi")],
+        )
+        assert events == [("uh", False), ("", True), ("", True), ("hi", True)]
+
+    @pytest.mark.parametrize("busy", [0.0, 0.1])
+    def test_a_session_closed_with_audio_still_to_send_raises(self, busy):
+        """An utterance came back, and nobody heard what was said after it: whether
+        the closed socket is noticed by the reader or, while the caller is busy with
+        that utterance, by the sender."""
         import asyncio
 
         async def handler(ws):
@@ -655,16 +749,66 @@ class TestRealtimeStreaming:
                     break
             await ws.send(_completed("short"))
 
+        events = []
+
         async def consume(client):
             async def endless():
                 while True:
                     yield b"\x00\x01" * 40
                     await asyncio.sleep(0.01)
 
-            return [e async for e in client.stream(endless())]
+            async for e in client.stream(endless()):
+                events.append((e.text, e.is_final))
+                await asyncio.sleep(busy)
 
-        events = self._session(handler, consume)
-        assert [(e.text, e.is_final) for e in events] == [("short", True)]
+        with pytest.raises(OASRClientError, match="closed before all the audio"):
+            self._session(handler, consume)
+        assert events == [("short", True)]
+
+    def test_a_server_that_closes_after_its_one_final_ends_the_stream(self):
+        """As one from before a session could hold several turns does."""
+
+        async def handler(ws):
+            async for message in ws:
+                if isinstance(message, str) and "commit" in message:
+                    break
+            await ws.send(_completed("all of it"))
+
+        async def consume(client):
+            return [(e.text, e.is_final) async for e in client.stream([b"\x00\x01"])]
+
+        assert self._session(handler, consume) == [("all of it", True)]
+
+    def test_the_socket_is_read_while_the_caller_is_busy(self):
+        """A caller may take its time over one utterance while the next is being
+        spoken.  ``websockets`` stops reading the socket, pings and pongs included,
+        once 16 messages wait, so its keepalive ended such a session."""
+        import asyncio
+
+        async def handler(ws):
+            async for message in ws:
+                if isinstance(message, bytes):
+                    await ws.send(_completed("one"))
+                    for _ in range(100):
+                        await ws.send(_delta(" word"))
+                    await asyncio.sleep(0.1)  # or the ping is in the same read as those
+                    await asyncio.wait_for(await ws.ping(), 3)
+                    answered.set()
+                elif "commit" in message:
+                    await ws.send(_completed("two"))
+                elif "clear" in message:
+                    await ws.send(_CLEARED)
+
+        async def consume(client):
+            finals = []
+            async for e in client.stream([b"\x00\x01" * 40]):
+                if e.is_final:
+                    finals.append(e.text)
+                    await asyncio.wait_for(answered.wait(), 5)
+            return finals
+
+        answered = asyncio.Event()
+        assert self._session(handler, consume) == ["one", "two"]
 
     def test_a_caller_that_stops_reading_ends_the_session(self):
         import asyncio
@@ -704,10 +848,23 @@ def _delta(delta, **extra):
     )
 
 
-def _completed(transcript):
-    return json.dumps(
-        {"type": "conversation.item.input_audio_transcription.completed", "transcript": transcript}
-    )
+def _completed(transcript, **extra):
+    kind = "conversation.item.input_audio_transcription.completed"
+    return json.dumps({"type": kind, "transcript": transcript, **extra})
+
+
+#: What the server answers a clear with, and a commit with nothing behind it.
+_CLEARED = json.dumps({"type": "input_audio_buffer.cleared"})
+_COMMIT_EMPTY = json.dumps(
+    {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "code": "input_audio_buffer_commit_empty",
+            "message": "Error committing input audio buffer: the buffer is empty.",
+        },
+    }
+)
 
 
 # --------------------------------------------------------------------------- #
