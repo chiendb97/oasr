@@ -381,9 +381,9 @@ class TestWhereTheWaveformDetectorRuns:
     """Ahead of the forward only when it gates; behind it otherwise (review F11).
 
     At the top of the tick it held the host with the GPU queue empty.  Only the
-    gate needs its verdict before the forward; the events and the endpoint are
-    read after the decode, so behind the forward the detector overlaps the
-    encoder and still lands in the same tick.
+    gate needs its verdict before the forward, so behind it the detector overlaps
+    the encoder.  Always ahead of the extraction, which takes the audio an
+    endpoint would still have dropped.
     """
 
     @staticmethod
@@ -396,6 +396,7 @@ class TestWhereTheWaveformDetectorRuns:
             audio_final=False,
             cache_exhausted=False,
             has_pending_audio=True,
+            audio_ended=False,
         )
         ex = StreamingExecutor.__new__(StreamingExecutor)
         ex._vad = SimpleNamespace(
@@ -403,6 +404,7 @@ class TestWhereTheWaveformDetectorRuns:
             gates_encoder=gates,
             advance_audio=lambda running: calls.append("vad"),
             endpointed=lambda rid: None,
+            audio_end=lambda rid: None,
         )
         ex._scheduler = SimpleNamespace(schedule_streaming=lambda: ([], [req]))
         ex._metrics = SimpleNamespace(observe_stage=lambda *a: None)
@@ -420,13 +422,14 @@ class TestWhereTheWaveformDetectorRuns:
     def test_a_gating_detector_runs_before_the_forward(self, lookahead):
         calls = self._tick(gates=True, lookahead=lookahead)
         assert calls.count("vad") == 1
-        assert calls.index("vad") < calls.index("forward")
+        assert calls.index("vad") < min(calls.index("forward"), calls.index("extract"))
 
-    @pytest.mark.parametrize("lookahead", [True, False], ids=["pipelined", "serial"])
-    def test_any_other_runs_behind_the_forward_and_before_the_decode(self, lookahead):
-        calls = self._tick(gates=False, lookahead=lookahead)
-        assert calls.count("vad") == 1
-        assert calls.index("forward") < calls.index("vad") < calls.index("decode")
+    def test_any_other_runs_behind_the_forward_and_before_the_extraction(self):
+        assert self._tick(gates=False, lookahead=True) == ["forward", "vad", "extract", "decode"]
+
+    def test_it_runs_before_the_extraction_in_the_serial_order_too(self):
+        """Where the extraction comes first, so does the detector."""
+        assert self._tick(gates=False, lookahead=False) == ["vad", "extract", "forward", "decode"]
 
 
 class TestNbestRefusal:

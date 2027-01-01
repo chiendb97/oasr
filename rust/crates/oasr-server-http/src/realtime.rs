@@ -32,7 +32,7 @@
 //! | `{"type":"input_audio_buffer.append","audio":"<base64>"}` | One audio chunk. The first of a turn opens it. |
 //! | *binary frame* | One audio chunk (same thing, unwrapped). |
 //! | `{"type":"input_audio_buffer.commit"}` | End of the turn. The session stays open for the next. |
-//! | `{"type":"input_audio_buffer.clear"}` | Discard the turn in progress. |
+//! | `{"type":"input_audio_buffer.clear"}` | Discard the turn in progress, and all audio not transcribed yet. |
 //!
 //! Server → client.  Every event carries an `event_id`, and every event about
 //! a turn its `item_id`:
@@ -62,6 +62,20 @@
 //! trade the gRPC surface makes, and the reason a speech-LLM still feels
 //! incremental here.
 //!
+//! ## Turns, and the pace of the audio
+//!
+//! The client ends a turn with a commit, or a streaming engine does, at a pause
+//! (server-side turn detection, or a server started with `--vad-mode endpoint`).
+//! An engine ends one at a place in the audio, and a client that sends faster
+//! than real time has sent more by then: a recording sent at once holds several
+//! turns.  The session keeps what the engine has not read and opens the next
+//! turn with it (`InputAudio`), so the turns are the same at any pace.
+//!
+//! A commit therefore lasts until the audio before it is used up, as one turn or
+//! as several, each with its own `committed` and `completed`.  The messages
+//! after it wait for that, so the `cleared` that answers a `clear` sent behind a
+//! commit says that all of it has been transcribed.
+//!
 //! ## Bounds
 //!
 //! The route's HTTP layers see only the upgrade, which returns at once, so a
@@ -88,7 +102,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use oasr_asr::{parse_encoding, AudioError, PcmEncoding, PcmStream, SourceEncoding};
 use oasr_engine_client::handle::{OfflineStreamHandle, StreamingHandle};
 use oasr_metrics as om;
@@ -101,6 +115,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, info, info_span, warn, Instrument};
 
 use crate::http_metrics::realtime_streaming;
+use crate::input_audio::{InputAudio, Piece};
 use crate::router::{AppState, ServiceMode};
 
 /// What bounds a realtime session; set from [`crate::RouterLimits`].
@@ -897,53 +912,41 @@ fn turn_detection(value: &Value, param: &str) -> Result<Option<TurnDetection>, S
 
 /// Per-turn metric state for the streaming SLIs.
 ///
-/// Time to first partial is measured from the **first inbound audio byte**, not
-/// from the socket upgrade. A client may hold an open realtime socket for
-/// minutes before it starts speaking, and timing from the upgrade would report
-/// that silence as latency — a p99 that tracks user behaviour instead of
-/// server behaviour, and moves when nothing about the server has changed.
+/// Time to first partial is measured from the **first audio**, not from the
+/// socket upgrade. A client may hold an open realtime socket for minutes before
+/// it starts speaking, and timing from the upgrade would report that silence as
+/// latency — a p99 that tracks user behaviour instead of server behaviour, and
+/// moves when nothing about the server has changed.
 struct SessionMetrics {
+    /// When the turn opened, which takes audio: the client's, or what the last
+    /// turn left unread.
     started: Instant,
-    first_audio_at: Option<Instant>,
     /// When the session last sent audio: what its next final is timed from.
     last_audio_at: Option<Instant>,
     partial_recorded: bool,
-    /// Accumulated so the per-request duration can be recorded at the end.
-    /// A live stream has no total until it closes, while the RTFx denominator
-    /// has to accrue as audio arrives — so the two are counted separately
-    /// rather than one being derived from the other.
-    audio_seconds: f64,
 }
 
 impl SessionMetrics {
+    /// For a turn that is opening, with its first audio.
     fn new() -> Self {
-        Self {
-            started: Instant::now(),
-            first_audio_at: None,
-            last_audio_at: None,
-            partial_recorded: false,
-            audio_seconds: 0.0,
-        }
-    }
-
-    /// Note `bytes` of engine-rate f32 PCM arriving from the client.
-    fn audio(&mut self, bytes: usize, sample_rate: u32) {
         let now = Instant::now();
-        self.first_audio_at.get_or_insert(now);
-        self.last_audio_at = Some(now);
-        let seconds = om::f32_pcm_seconds(bytes, sample_rate);
-        self.audio_seconds += seconds;
-        realtime_streaming().audio_ingested(seconds);
+        Self {
+            started: now,
+            last_audio_at: Some(now),
+            partial_recorded: false,
+        }
     }
 
-    /// Record TTFP, once, on the first partial that follows some audio.
+    /// Note more of the turn's audio arriving from the client.
+    fn audio(&mut self) {
+        self.last_audio_at = Some(Instant::now());
+    }
+
+    /// Record TTFP, once, on the turn's first partial.
     fn partial(&mut self) {
-        if self.partial_recorded {
-            return;
-        }
-        if let Some(t0) = self.first_audio_at {
+        if !self.partial_recorded {
             self.partial_recorded = true;
-            realtime_streaming().first_partial(t0.elapsed());
+            realtime_streaming().first_partial(self.started.elapsed());
         }
     }
 
@@ -955,8 +958,9 @@ impl SessionMetrics {
         }
     }
 
-    fn finished(&self, outcome: om::Outcome) {
-        realtime_streaming().audio_duration(self.audio_seconds);
+    /// Record how the turn ended, and the audio it took.
+    fn finished(&self, outcome: om::Outcome, audio_seconds: f64) {
+        realtime_streaming().audio_duration(audio_seconds);
         realtime_streaming().finished(outcome, self.started.elapsed());
     }
 }
@@ -969,9 +973,9 @@ type SessionEnd = String;
 struct Turn {
     item_id: String,
     previous_item_id: Option<String>,
-    /// Audio this session had taken before the turn began, in milliseconds:
-    /// the engine times each turn from zero, the protocol from the session's
-    /// first sample.
+    /// Where in the session's audio the turn begins, in milliseconds: the
+    /// engine times each turn from zero, the protocol from the session's first
+    /// sample.
     audio_offset_ms: i64,
 }
 
@@ -987,11 +991,10 @@ impl Turn {
 
 /// How a turn ended, when the session goes on.
 enum TurnEnd {
-    /// Transcribed: a `completed` event was sent.  Carries the audio the turn
-    /// took, in milliseconds.
-    Completed(i64),
+    /// Transcribed: a `completed` event was sent.
+    Completed,
     /// Discarded by `input_audio_buffer.clear`.
-    Cleared(i64),
+    Cleared,
 }
 
 /// One session: any number of turns on one socket.
@@ -1022,53 +1025,59 @@ async fn run_session(
 
     let span = info_span!("ws.realtime");
     let mut previous_item_id: Option<String> = None;
-    let mut audio_offset_ms: i64 = 0;
+    let mut input = InputAudio::new(s.sample_rate);
     loop {
-        // Between turns: nothing is open in the engine, and nothing is held.
-        let first = match next_message_within(socket, idle).await? {
-            ClientMessage::Audio(bytes) => bytes,
-            ClientMessage::Configure { session, beta_name } => {
-                reconfigure(&s, socket, &mut config, &session, beta_name).await?;
-                continue;
+        // Between turns nothing is open in the engine.  The next turn opens on
+        // what the last one left unread, if that is enough to be one, and
+        // otherwise on the client's next audio.
+        while !input.opens_turn() {
+            match next_message_within(socket, idle).await? {
+                ClientMessage::Audio(chunk) => {
+                    take_in(socket, &config, &mut input, &chunk).await?;
+                    break;
+                }
+                ClientMessage::Configure { session, beta_name } => {
+                    reconfigure(&s, socket, &mut config, &session, beta_name).await?;
+                }
+                // Nothing to commit, or next to it.  OpenAI answers this with an
+                // error a client can tell from a failure, and so does this: a
+                // client that commits at the end of its input, after server-side
+                // detection has already closed the last turn, sends exactly this
+                // and expects exactly that.
+                ClientMessage::Commit { event_id } => {
+                    input.commit();
+                    if !input.opens_turn() {
+                        input.clear();
+                        send_json(socket, commit_empty_event(event_id.as_deref())).await?;
+                    }
+                }
+                ClientMessage::Clear => {
+                    input.clear();
+                    send_json(socket, json!({"type": "input_audio_buffer.cleared"})).await?;
+                }
+                ClientMessage::Ignored => {}
+                ClientMessage::Invalid(message) => return Err(reject_input(socket, message).await),
             }
-            // Nothing to commit.  OpenAI answers this with an error a client can
-            // tell from a failure, and so does this: a client that commits at
-            // the end of its input, after server-side detection has already
-            // closed the last turn, sends exactly this and expects exactly that.
-            ClientMessage::Commit { event_id } => {
-                send_json(socket, commit_empty_event(event_id.as_deref())).await?;
-                continue;
-            }
-            ClientMessage::Clear => {
-                send_json(socket, json!({"type": "input_audio_buffer.cleared"})).await?;
-                continue;
-            }
-            ClientMessage::Ignored => continue,
-            ClientMessage::Invalid(message) => return Err(reject_input(socket, message).await),
-        };
+        }
         let turn = Turn {
             item_id: socket.next_item_id(),
             previous_item_id: previous_item_id.clone(),
-            audio_offset_ms,
+            audio_offset_ms: input.position_ms(),
         };
         let ended = match s.service_mode {
             ServiceMode::Streaming => {
-                chunked_turn(&s, socket, &mut config, &turn, first, idle)
+                chunked_turn(&s, socket, &mut config, &turn, &mut input, idle)
                     .instrument(span.clone())
                     .await?
             }
             ServiceMode::Offline => {
-                buffered_turn(&s, socket, &mut config, &turn, first, idle)
+                buffered_turn(&s, socket, &mut config, &turn, &mut input, idle)
                     .instrument(span.clone())
                     .await?
             }
         };
-        match ended {
-            TurnEnd::Completed(audio_ms) => {
-                previous_item_id = Some(turn.item_id);
-                audio_offset_ms += audio_ms;
-            }
-            TurnEnd::Cleared(audio_ms) => audio_offset_ms += audio_ms,
+        if let TurnEnd::Completed = ended {
+            previous_item_id = Some(turn.item_id);
         }
     }
 }
@@ -1232,16 +1241,24 @@ async fn reject_input(socket: &mut Wire, message: String) -> SessionEnd {
     message
 }
 
-/// Decode one inbound chunk to engine-rate f32, or tell the client why it
-/// could not be.  A chunk that is not a whole number of samples is the
-/// client's error; a resampler failure is ours.
-async fn decode_or_reject(
+/// Decode one inbound chunk and hold it, or tell the client why it could not
+/// be.  A chunk that is not a whole number of samples is the client's error; a
+/// resampler failure is ours.
+async fn take_in(
     socket: &mut Wire,
-    pcm: &mut PcmStream,
+    config: &SessionConfig,
+    input: &mut InputAudio,
     chunk: &[u8],
-) -> Result<Bytes, SessionEnd> {
-    let e = match pcm.decode_chunk(chunk) {
-        Ok(decoded) => return Ok(decoded),
+) -> Result<(), SessionEnd> {
+    let e = match input.append(chunk, config.encoding, config.source_rate) {
+        // Counted on the *decoded* audio, at the engine's rate: a client sending
+        // 8 kHz µ-law and one sending 48 kHz f32 have wildly different byte
+        // counts for the same second of speech, and RTFx has to be about the
+        // speech.
+        Ok(seconds) => {
+            realtime_streaming().audio_ingested(seconds);
+            return Ok(());
+        }
         Err(e) => e,
     };
     let kind = match e {
@@ -1256,8 +1273,13 @@ async fn decode_or_reject(
 
 /// A timer for a `select!` arm that never fires when the bound is off.
 async fn sleep_opt(d: Option<Duration>) {
-    match d {
-        Some(d) => tokio::time::sleep(d).await,
+    sleep_until_opt(d.map(|d| tokio::time::Instant::now() + d)).await
+}
+
+/// [`sleep_opt`] to a time rather than for one.
+async fn sleep_until_opt(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending::<()>().await,
     }
 }
@@ -1399,25 +1421,24 @@ fn engine_failure_message(rid: &str, finish_reason: Option<&str>) -> Option<Stri
         .then(|| format!("the engine failed request {rid}; the server log has the cause"))
 }
 
-/// Milliseconds of engine-rate f32 PCM in `bytes`.
-fn audio_ms(bytes: usize, sample_rate: u32) -> i64 {
-    (om::f32_pcm_seconds(bytes, sample_rate) * 1000.0).round() as i64
-}
-
 /// One turn on a streaming engine: feed chunks as they arrive, forward events
 /// as they come, until the turn's final transcript.
+///
+/// The client ends it with a commit, or the engine does: at the end of an
+/// utterance, or with its cache full.  What the engine had not read by then
+/// stays in `input`, for the next turn.
 async fn chunked_turn(
     s: &AppState,
     socket: &mut Wire,
     config: &mut SessionConfig,
     turn: &Turn,
-    first: Bytes,
+    input: &mut InputAudio,
     idle: Option<Duration>,
 ) -> Result<TurnEnd, SessionEnd> {
     // What this turn runs with, whatever a `session.update` during it changes
     // for the next one.
     let interim_results = config.interim_results;
-    let mut pcm = config.pcm(s).map_err(|e| e.message)?;
+    let engine_ends = config.turn_detection.is_some() || s.model.ends_streams();
     let decoding = config.decoding().map_err(|e| e.message)?;
     // The engine stream opens at a turn's first audio, not at the handshake: a
     // client that configured and went quiet used to hold an engine slot for as
@@ -1433,18 +1454,28 @@ async fn chunked_turn(
     let rid = handle.request_id.clone();
     let mut emitted = Emitted::default();
     let mut metrics = SessionMetrics::new();
-    let mut taken_ms: i64 = 0;
-    info!(rid = %rid, item = %turn.item_id, resampling = pcm.is_resampling(), "realtime turn opened");
+    let resampling = config.source_rate != s.sample_rate;
+    info!(rid = %rid, item = %turn.item_id, resampling, "realtime turn opened");
 
     // One block, so that every way the turn ends -- an early `?` included --
     // records its outcome below.
     let result: Result<TurnEnd, SessionEnd> = async {
-        taken_ms += feed(socket, &mut pcm, &handle, &first, &mut metrics, s.sample_rate).await?;
-        let mut inbound_done = false;
+        input.begin_turn(engine_ends);
+        let mut committed = false;
         loop {
+            feed(socket, &handle, input).await?;
+            // A commit is of everything sent before it, so a turn that opens on
+            // what an earlier one left of that is committed from the start.
+            if input.is_committed() && !committed {
+                committed = true;
+                send_json(socket, turn.committed()).await?;
+            }
             tokio::select! {
                 ev = handle.events.next() => match ev {
-                    Some(Event::Partial { text, speech_events, .. }) => {
+                    Some(Event::Partial { text, speech_events, audio_read_s, .. }) => {
+                        if let Some(seconds) = audio_read_s {
+                            input.read_to(seconds);
+                        }
                         // Timed on the engine's partial, before the interim-results
                         // filter: the SLI is how fast the engine produced a
                         // transcript, not whether this client asked to see it.
@@ -1458,7 +1489,9 @@ async fn chunked_turn(
                             }
                         }
                     }
-                    Some(Event::Final { text, speech_events, endpoint_reason, finish_reason, .. }) => {
+                    Some(Event::Final {
+                        text, speech_events, endpoint_reason, finish_reason, audio_read_s, ..
+                    }) => {
                         handle.finish();
                         for ev in speech_activity_events(speech_events, turn) {
                             send_json(socket, ev).await?;
@@ -1472,7 +1505,7 @@ async fn chunked_turn(
                         // A turn the endpointer closed is committed here: the
                         // buffer became an item without the client asking.  One
                         // the client committed was acknowledged when it did.
-                        if !inbound_done {
+                        if !committed {
                             send_json(socket, turn.committed()).await?;
                         }
                         send_json(
@@ -1489,7 +1522,8 @@ async fn chunked_turn(
                             finish_reason = finish_reason.as_deref().unwrap_or("stop"),
                             "realtime final"
                         );
-                        break Ok(TurnEnd::Completed(taken_ms));
+                        input.end_turn(audio_read_s);
+                        break Ok(TurnEnd::Completed);
                     }
                     Some(Event::Error { code, message, .. }) => {
                         handle.finish();
@@ -1502,27 +1536,20 @@ async fn chunked_turn(
                         break Err("event stream closed".into());
                     }
                 },
-                msg = next_client_message(socket), if !inbound_done => match msg {
-                    Ok(ClientMessage::Audio(bytes)) => {
-                        taken_ms +=
-                            feed(socket, &mut pcm, &handle, &bytes, &mut metrics, s.sample_rate).await?;
+                // After a commit the client's messages wait for its audio to be
+                // done with: they are about what comes next.
+                msg = next_client_message(socket), if !input.is_committed() => match msg {
+                    Ok(ClientMessage::Audio(chunk)) => {
+                        take_in(socket, config, input, &chunk).await?;
+                        metrics.audio();
                     }
-                    Ok(ClientMessage::Commit { .. }) => {
-                        inbound_done = true;
-                        // The resampler's tail rides out on the final chunk;
-                        // dropping it cuts the last word.
-                        let tail = pcm.flush().unwrap_or_else(|e| {
-                            warn!(reason = %e, "resampler flush failed; dropping tail");
-                            Bytes::new()
-                        });
-                        let _ = handle.flush_last(tail).await;
-                        send_json(socket, turn.committed()).await?;
-                    }
+                    Ok(ClientMessage::Commit { .. }) => input.commit(),
                     // Dropping the handle cancels the engine request: nothing
                     // of this turn is transcribed.
                     Ok(ClientMessage::Clear) => {
+                        input.clear();
                         send_json(socket, json!({"type": "input_audio_buffer.cleared"})).await?;
-                        break Ok(TurnEnd::Cleared(taken_ms));
+                        break Ok(TurnEnd::Cleared);
                     }
                     // A client that hangs up without committing gets its request
                     // cancelled by `CancelOnDrop`, which is the right answer: there
@@ -1536,18 +1563,34 @@ async fn chunked_turn(
                     }
                     Err(end) => break Err(end),
                 },
+                // The engine has as much as it may have unread, and has not said
+                // it read any more of it.
+                _ = sleep_until_opt(input.overdue_at()) => input.send_further(),
                 // Rearmed every pass, so anything above -- a client message, or an
                 // engine event -- counts as activity.
                 _ = sleep_opt(idle) => {
                     let limit = idle.expect("an idle arm fires only with a bound");
-                    break Err(end_idle(socket, limit, inbound_done).await);
+                    break Err(end_idle(socket, limit, input.is_committed()).await);
                 }
             }
         }
     }
     .await;
-    metrics.finished(outcome_of(&result));
+    finish_turn(&metrics, input, &result);
     result
+}
+
+/// Record how a turn ended, and how much of the session's audio it took.
+fn finish_turn(
+    metrics: &SessionMetrics,
+    input: &mut InputAudio,
+    result: &Result<TurnEnd, SessionEnd>,
+) {
+    if result.is_err() {
+        // The session is over: what it held was this turn's, and is no one's.
+        input.clear();
+    }
+    metrics.finished(outcome_of(result), input.turn_seconds());
 }
 
 /// Map engine speech-activity transitions onto OpenAI's realtime events.
@@ -1594,36 +1637,31 @@ fn speech_activity_events(
 /// panel useless on exactly the surface where disconnects are normal.
 fn outcome_of(result: &Result<TurnEnd, SessionEnd>) -> om::Outcome {
     match result {
-        Ok(TurnEnd::Completed(_)) => om::Outcome::Ok,
-        Ok(TurnEnd::Cleared(_)) | Err(_) => om::Outcome::Cancelled,
+        Ok(TurnEnd::Completed) => om::Outcome::Ok,
+        Ok(TurnEnd::Cleared) | Err(_) => om::Outcome::Cancelled,
     }
 }
 
-/// Decode one chunk and hand it to the engine; returns the audio it was, in
-/// milliseconds.
+/// Hand the engine what it is due of the turn's audio.
 async fn feed(
     socket: &mut Wire,
-    pcm: &mut PcmStream,
     handle: &StreamingHandle,
-    chunk: &[u8],
-    metrics: &mut SessionMetrics,
-    sample_rate: u32,
-) -> Result<i64, SessionEnd> {
-    let decoded = decode_or_reject(socket, pcm, chunk).await?;
-    // A resampling stream can hold a chunk back inside the filter; feeding an
-    // empty one would just cost the engine a step.
-    if decoded.is_empty() {
-        return Ok(0);
+    input: &mut InputAudio,
+) -> Result<(), SessionEnd> {
+    while let Some(piece) = input.next_piece() {
+        match piece {
+            Piece::More(audio) => {
+                if handle.push_chunk(audio).await.is_err() {
+                    return Err(refuse(socket, "audio channel dropped".to_string()).await);
+                }
+            }
+            // If this does not arrive, the event stream says how the turn went.
+            Piece::Last(audio) => {
+                let _ = handle.flush_last(audio).await;
+            }
+        }
     }
-    // Counted on the *decoded* bytes, at the engine's rate: a client sending
-    // 8 kHz µ-law and one sending 48 kHz f32 have wildly different byte counts
-    // for the same second of speech, and RTFx has to be about the speech.
-    metrics.audio(decoded.len(), sample_rate);
-    let ms = audio_ms(decoded.len(), sample_rate);
-    if handle.push_chunk(decoded).await.is_err() {
-        return Err(refuse(socket, "audio channel dropped".to_string()).await);
-    }
-    Ok(ms)
+    Ok(())
 }
 
 /// One turn on an offline engine: buffer the audio, submit on commit, stream
@@ -1637,28 +1675,23 @@ async fn buffered_turn(
     socket: &mut Wire,
     config: &mut SessionConfig,
     turn: &Turn,
-    first: Bytes,
+    input: &mut InputAudio,
     idle: Option<Duration>,
 ) -> Result<TurnEnd, SessionEnd> {
     let interim_results = config.interim_results;
-    let mut pcm = config.pcm(s).map_err(|e| e.message)?;
     let decoding = config.decoding().map_err(|e| e.message)?;
     let mut metrics = SessionMetrics::new();
     // One block, so that every way the turn ends -- an early `?` included --
     // records its outcome below.
     let result: Result<TurnEnd, SessionEnd> = async {
-        let mut buffered = BytesMut::new();
-        let decoded = decode_or_reject(socket, &mut pcm, &first).await?;
-        metrics.audio(decoded.len(), s.sample_rate);
-        buffered.extend_from_slice(&decoded);
-        loop {
+        input.begin_turn(false);
+        while !input.is_committed() {
             match next_message_within(socket, idle).await? {
                 ClientMessage::Audio(chunk) => {
-                    let decoded = decode_or_reject(socket, &mut pcm, &chunk).await?;
-                    metrics.audio(decoded.len(), s.sample_rate);
-                    buffered.extend_from_slice(&decoded);
+                    take_in(socket, config, input, &chunk).await?;
+                    metrics.audio();
                     if let Some(cap) = s.max_audio_samples {
-                        if buffered.len() / 4 > cap {
+                        if input.waiting() > cap {
                             let msg = format!("audio exceeds the {cap}-sample limit");
                             let _ =
                                 send_json(socket, error_event(&msg, "invalid_request_error")).await;
@@ -1666,11 +1699,11 @@ async fn buffered_turn(
                         }
                     }
                 }
-                ClientMessage::Commit { .. } => break,
+                ClientMessage::Commit { .. } => input.commit(),
                 ClientMessage::Clear => {
-                    let taken = audio_ms(buffered.len(), s.sample_rate);
+                    input.clear();
                     send_json(socket, json!({"type": "input_audio_buffer.cleared"})).await?;
-                    return Ok(TurnEnd::Cleared(taken));
+                    return Ok(TurnEnd::Cleared);
                 }
                 ClientMessage::Configure { session, beta_name } => {
                     reconfigure_mid_turn(s, socket, config, &session, beta_name).await?
@@ -1679,16 +1712,11 @@ async fn buffered_turn(
                 ClientMessage::Invalid(message) => return Err(reject_input(socket, message).await),
             }
         }
-        match pcm.flush() {
-            Ok(tail) => buffered.extend_from_slice(&tail),
-            Err(e) => warn!(reason = %e, "resampler flush failed; dropping tail"),
-        }
-        let taken_ms = audio_ms(buffered.len(), s.sample_rate);
         send_json(socket, turn.committed()).await?;
 
         let mut handle: OfflineStreamHandle = match s
             .pool
-            .submit_offline_streaming(buffered.freeze(), s.sample_rate, 0, decoding)
+            .submit_offline_streaming(input.take(), s.sample_rate, 0, decoding)
             .await
         {
             Ok(handle) => handle,
@@ -1744,7 +1772,7 @@ async fn buffered_turn(
                         finish_reason = finish_reason.as_deref().unwrap_or("stop"),
                         "realtime final"
                     );
-                    break Ok(TurnEnd::Completed(taken_ms));
+                    break Ok(TurnEnd::Completed);
                 }
                 Some(Event::Error { code, message, .. }) => {
                     handle.finish();
@@ -1761,7 +1789,7 @@ async fn buffered_turn(
         }
     }
     .await;
-    metrics.finished(outcome_of(&result));
+    finish_turn(&metrics, input, &result);
     result
 }
 

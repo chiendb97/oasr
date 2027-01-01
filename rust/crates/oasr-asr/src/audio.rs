@@ -181,6 +181,11 @@ impl PcmStream {
         })
     }
 
+    /// Source encoding as declared by the client.
+    pub fn encoding(&self) -> PcmEncoding {
+        self.encoding
+    }
+
     /// Source sample rate as declared by the client.
     pub fn source_rate(&self) -> u32 {
         self.source_rate

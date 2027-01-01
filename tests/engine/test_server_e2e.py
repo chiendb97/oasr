@@ -423,6 +423,70 @@ class _Realtime:
                 seen["transcript"] = event["transcript"]
                 return seen
 
+    async def end(self) -> None:
+        """Say the input is over, as LiveKit does: one last commit, and a clear."""
+        await self.send({"type": "input_audio_buffer.commit", "event_id": "end"})
+        await self.send({"type": "input_audio_buffer.clear"})
+
+    async def turns(self) -> List[dict]:
+        """Read every turn, up to the answer to the clear that :meth:`end` sent."""
+        turns, current = [], {"types": [], "deltas": []}
+        while True:
+            event = await self.event()
+            kind = event["type"]
+            if kind == "input_audio_buffer.cleared":
+                return turns
+            if kind == "error":
+                # Only the empty commit may be answered with one.
+                assert event["error"]["code"] == "input_audio_buffer_commit_empty", event
+                assert event["error"]["event_id"] == "end", event
+                continue
+            current["types"].append(kind)
+            if kind == "input_audio_buffer.committed":
+                current.update(item_id=event["item_id"], previous=event["previous_item_id"])
+            elif kind.endswith("transcription.delta"):
+                current["deltas"].append(event["delta"])
+            elif kind.endswith("transcription.completed"):
+                assert event["item_id"] == current.get("item_id"), event
+                current["transcript"] = event["transcript"]
+                turns.append(current)
+                current = {"types": [], "deltas": []}
+
+
+def _silence(seconds: float) -> bytes:
+    return b"\x00\x00" * int(24000 * seconds)
+
+
+def _turns_at_any_pace(srv: _Server, pcm24: bytes) -> List[str]:
+    """The transcripts of a recording of three utterances, which its pace must not change.
+
+    Sent in one message, in many without a pause, and at ten times real time.
+    """
+    import asyncio
+
+    recording = (pcm24 + _silence(2.5)) * 3
+
+    async def transcripts(chunk_ms: int, pace: float) -> List[str]:
+        async with _Realtime(f"{srv.ws}?intent=transcription") as session:
+            await session.event()  # session.created
+            server_vad = {"type": "server_vad", "silence_duration_ms": 800}
+            await session.send(_openai_session_update(server_vad, language=None))
+            await session.event()  # session.updated
+
+            async def speak() -> None:
+                await session.append(recording, chunk_ms=chunk_ms, pace=pace)
+                await session.end()
+
+            speaking = asyncio.create_task(speak())
+            turns = await session.turns()
+            await speaking
+            return [turn["transcript"] for turn in turns]
+
+    paced = asyncio.run(transcripts(50, 0.005))
+    assert asyncio.run(transcripts(3_600_000, 0.0)) == paced, "sent in one message"
+    assert asyncio.run(transcripts(50, 0.0)) == paced, "sent without a pause"
+    return paced
+
 
 @pytest.fixture(scope="module")
 def pcm(audio: str) -> Tuple[bytes, int]:
@@ -1419,10 +1483,6 @@ class TestAVoiceAgentsSession:
     itself, answers with one ``completed`` event, and stays on the line.
     """
 
-    @staticmethod
-    def _silence(seconds: float) -> bytes:
-        return b"\x00\x00" * int(24000 * seconds)
-
     def test_three_utterances_become_turns_on_one_socket(
         self, streaming: _Server, pcm24: bytes
     ) -> None:
@@ -1468,32 +1528,11 @@ class TestAVoiceAgentsSession:
                     # last commit, whose answer it tells from a failure, and a
                     # clear.
                     for _ in range(3):
-                        await session.append(pcm24 + self._silence(2.5), pace=0.005)
-                    await session.send({"type": "input_audio_buffer.commit", "event_id": "end"})
-                    await session.send({"type": "input_audio_buffer.clear"})
+                        await session.append(pcm24 + _silence(2.5), pace=0.005)
+                    await session.end()
 
                 speaking = asyncio.create_task(speak())
-                turns, current = [], {"types": [], "deltas": []}
-                while True:
-                    event = await session.event()
-                    kind = event["type"]
-                    if kind == "input_audio_buffer.cleared":
-                        break
-                    if kind == "error":
-                        # Only the empty commit may be answered with one.
-                        assert event["error"]["code"] == "input_audio_buffer_commit_empty", event
-                        assert event["error"]["event_id"] == "end", event
-                        continue
-                    current["types"].append(kind)
-                    if kind == "input_audio_buffer.committed":
-                        current.update(item_id=event["item_id"], previous=event["previous_item_id"])
-                    elif kind.endswith("transcription.delta"):
-                        current["deltas"].append(event["delta"])
-                    elif kind.endswith("transcription.completed"):
-                        assert event["item_id"] == current.get("item_id"), event
-                        current["transcript"] = event["transcript"]
-                        turns.append(current)
-                        current = {"types": [], "deltas": []}
+                turns = await session.turns()
                 await speaking
                 return turns, [*session.event_ids]
 
@@ -1516,6 +1555,14 @@ class TestAVoiceAgentsSession:
         assert len(set(items)) == len(items) and all(items)
         assert [t["previous"] for t in turns] == [None, *items[:-1]]
         assert len(set(event_ids)) == len(event_ids), "event ids repeat"
+
+    def test_a_recording_sent_at_once_is_every_turn_in_it(
+        self, streaming: _Server, pcm24: bytes
+    ) -> None:
+        """The engine ended the first turn with the rest of the recording in its
+        hands, and what it had not read went with it: one utterance came back."""
+        spoken = [_words(text) for text in _turns_at_any_pace(streaming, pcm24)]
+        assert sum(len(words) >= 8 for words in spoken) == 3, spoken
 
     def test_a_language_this_model_cannot_take_ends_the_session_saying_so(
         self, streaming: _Server, pcm24: bytes
@@ -1560,3 +1607,74 @@ class TestAVoiceAgentsSession:
         assert run.returncode == 0, run.stderr[-800:]
         final = run.stdout.splitlines()[-1]
         assert "FINAL" in final and len(_words(final.split("text=", 1)[1])) >= 8, final
+
+
+@pytest.fixture(scope="class")
+def streaming_silero(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Server]:
+    """:func:`streaming`, with turns ended by a detector of their own."""
+    srv = _start_server(
+        tmp_path_factory.mktemp("oasr-streaming-silero"),
+        *("--service-mode", "streaming", "--max-batch-size", "4", "--max-num-blocks", "2048"),
+        *("--vad-mode", "endpoint", "--vad-backend", "silero"),
+        *("--vad-model-dir", str(assets.require("SILERO_VAD_DIR"))),
+        ckpt_asset="CKPT_DIR",
+    )
+    try:
+        yield srv
+    finally:
+        _stop(srv)
+
+
+@pytest.mark.requires_assets("CKPT_DIR", "SILERO_VAD_DIR")
+class TestTurnsAWaveformDetectorEnds:
+    """Silero judges the audio as it arrives, and the encoder is behind it.
+
+    The turn ended the moment an endpoint was found, with what had been encoded
+    by then for a transcript: a few words, or, for a recording sent at once, none.
+    """
+
+    def test_a_recording_sent_at_once_is_every_turn_in_it(
+        self, streaming_silero: _Server, pcm24: bytes
+    ) -> None:
+        spoken = [_words(text) for text in _turns_at_any_pace(streaming_silero, pcm24)]
+        assert sum(len(words) >= 8 for words in spoken) == 3, spoken
+
+    def test_a_single_utterance_sent_at_once_is_the_whole_utterance(
+        self, streaming_silero: _Server, pcm: Tuple[bytes, int]
+    ) -> None:
+        """The gRPC stream ends with its first utterance; the next is not in it."""
+        grpc = pytest.importorskip("grpc")
+        pytest.importorskip("grpc_tools")
+        from benchmarks.asrbench.backends import grpc_speech
+
+        pb, pb_grpc = grpc_speech.stubs()
+        samples, rate = pcm
+        silence = b"\x00\x00" * int(2.5 * rate)
+
+        def final(audio: bytes, single_utterance: bool) -> List[str]:
+            streaming_config = pb.StreamingRecognitionConfig(
+                config=grpc_speech.recognition_config(pb, "LINEAR16", rate),
+                single_utterance=single_utterance,
+            )
+            requests = [
+                pb.StreamingRecognizeRequest(streaming_config=streaming_config),
+                pb.StreamingRecognizeRequest(audio_content=audio),
+            ]
+            with grpc.insecure_channel(
+                streaming_silero.grpc, options=grpc_speech.CHANNEL_OPTIONS
+            ) as channel:
+                answers = pb_grpc.SpeechStub(channel).StreamingRecognize(
+                    iter(requests), timeout=120.0
+                )
+                return _words(
+                    " ".join(
+                        result.alternatives[0].transcript
+                        for answer in answers
+                        for result in answer.results
+                        if result.is_final
+                    )
+                )
+
+        utterance = final(samples + silence, single_utterance=True)
+        assert len(utterance) >= 8, utterance
+        assert final((samples + silence) * 3, single_utterance=True) == utterance

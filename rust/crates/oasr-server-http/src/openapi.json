@@ -1118,6 +1118,16 @@
                 },
                 "description": "The modes in which this model times words."
               },
+              "vad_mode": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "observe",
+                  "endpoint",
+                  "segment"
+                ],
+                "description": "What the engine does with voice activity. Under `endpoint` it ends a stream when its speaker stops."
+              },
               "sample_rate": {
                 "type": "integer"
               },

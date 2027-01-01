@@ -1580,7 +1580,7 @@ class TestStreamingStepDoesNotRaise:
             fill_nbest_texts=lambda req, out: None,
             free_session=rec.free_session,
         )
-        ex._config = SimpleNamespace(decoding_window=1)
+        ex._config = SimpleNamespace(decoding_window=1, feature_config=None)
         ex._feat_stream = None
         # Both step orders have their own forward/extract/decode sequencing and
         # therefore their own teardown ordering; the contract is the same.
@@ -1672,7 +1672,7 @@ class TestOneStreamFailsAlone:
                 **op,
             }
         )
-        ex._config = SimpleNamespace(decoding_window=1)
+        ex._config = SimpleNamespace(decoding_window=1, feature_config=None)
         ex._feat_stream = None
         ex._lookahead = False
         return ex
@@ -1920,7 +1920,7 @@ def _lookahead_executor(order: _OrderRecorder, *, lookahead: bool):
         fill_nbest_texts=lambda req, out: None,
         free_session=lambda r: None,
     )
-    ex._config = SimpleNamespace(decoding_window=1)
+    ex._config = SimpleNamespace(decoding_window=1, feature_config=None)
     ex._feat_stream = None
     ex._lookahead = lookahead
     return ex, running

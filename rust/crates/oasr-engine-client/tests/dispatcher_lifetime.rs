@@ -10,19 +10,25 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use oasr_engine_client::{EngineClient, EngineClientConfig, EngineClientError, PyEngine};
 use oasr_wire::{ErrorCode, Event, ModelInfo};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use tokio_stream::StreamExt;
 
-/// The engine surface a dispatcher uses for streaming admissions.
+/// The engine surface a dispatcher uses for streaming admissions.  A test ends
+/// a stream as the engine does, by naming it in `ending`.
 const FAKE_ENGINE: &str = r#"
+from types import SimpleNamespace
+
 class Engine:
     num_waiting = 0
 
     def __init__(self):
         self.live = set()
+        self.ending = []
+        self.fed = []
         self.aborted = []
         self.shut_down = False
 
@@ -36,7 +42,19 @@ class Engine:
         return [{"request_id": spec["request_id"]} for spec in specs]
 
     def step(self):
-        return []
+        ended, self.ending = self.ending, []
+        self.live.difference_update(ended)
+        return [
+            SimpleNamespace(
+                request_id=rid, text="", tokens=[], scores=None, finished=True, audio_read=1.5
+            )
+            for rid in ended
+        ]
+
+    def feed_chunk(self, request_id, chunk, is_last=False):
+        self.fed.append(request_id)
+        if request_id not in self.live:
+            raise KeyError(request_id)
 
     def abort_request(self, request_id):
         self.aborted.append(request_id)
@@ -140,4 +158,41 @@ async fn an_idle_dispatcher_stops_and_still_releases_its_engine() {
             .extract::<bool>()
             .unwrap());
     });
+}
+
+/// A stream the engine ends itself is ended while its audio is still coming,
+/// so what its client sent before reading the final arrives once the request
+/// is gone.  Each such chunk was handed to the engine to be refused, a warning
+/// in the log and an error event for nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audio_for_a_stream_the_engine_has_ended_goes_no_further() {
+    let (engine, fake) = fake_engine();
+    let client = EngineClient::start(engine, EngineClientConfig::new("t"));
+    // The second stream is how the first's late audio is known to have been
+    // dealt with, and the dispatcher to have survived it.
+    for _ in 0..2 {
+        let mut handle = client.open_streaming(16_000, 0, None).await.unwrap();
+        assert!(matches!(
+            next_event(&mut handle.events).await,
+            Some(Event::Accepted { .. })
+        ));
+        Python::with_gil(|py| {
+            let ending = fake.bind(py).getattr("ending").unwrap();
+            ending
+                .call_method1("append", (&handle.request_id,))
+                .unwrap();
+        });
+        match next_event(&mut handle.events).await {
+            Some(Event::Final { audio_read_s, .. }) => assert_eq!(audio_read_s, Some(1.5)),
+            other => panic!("the stream was not ended: {other:?}"),
+        }
+        let audio = Bytes::from_static(&[0; 64]);
+        handle.push_chunk(audio.clone()).await.unwrap();
+        handle.flush_last(audio).await.unwrap();
+    }
+    Python::with_gil(|py| {
+        let fed: Vec<String> = fake.bind(py).getattr("fed").unwrap().extract().unwrap();
+        assert_eq!(fed, Vec::<String>::new());
+    });
+    assert!(client.shutdown(Duration::from_secs(10)).await);
 }

@@ -36,8 +36,9 @@ import contextlib
 import logging
 import math
 import threading
+from collections import deque
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -61,6 +62,12 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 logger = logging.getLogger(__name__)
 
 __all__ = ["OfflineVadSegmenter", "StreamingVadStage", "StreamVadState"]
+
+#: The most new audio, in seconds, a waveform detector classifies in one call for a
+#: stream that ends at an endpoint.  A live stream brings a fraction of it per tick.
+#: A recording sent at once is taken in pieces this long, so that little of it is
+#: judged past the endpoint that ends it.
+AUDIO_SLICE_S = 5.0
 
 
 class OfflineVadSegmenter:
@@ -404,11 +411,11 @@ class StreamingVadStage:
             torch.cuda.Stream(device, priority=-3) if device.type == "cuda" else None
         )
         self._states: Dict[str, StreamVadState] = {}
-        #: Audio fed but not yet classified, per stream.  Keyed independently of
-        #: ``_states`` because a whole-waveform streaming request is fed at
-        #: ``admit`` time, which is before the scheduler promotes it and
+        #: Audio fed but not yet classified, per stream that has any.  Keyed
+        #: independently of ``_states`` because a whole-waveform streaming request
+        #: is fed at ``admit`` time, which is before the scheduler promotes it and
         #: therefore before :meth:`open` runs.
-        self._audio: Dict[str, List[torch.Tensor]] = {}
+        self._audio: Dict[str, Deque[torch.Tensor]] = {}
         spec = get_vad_spec(str(config.backend))
         self._consumes = spec.consumes
         self._stateful = spec.stateful
@@ -433,9 +440,11 @@ class StreamingVadStage:
                 )
             self._hop = int(framing.hop)
             self._min_samples = int(framing.min_samples)
+            self._slice = max(self._min_samples, int(AUDIO_SLICE_S * int(config.sample_rate)))
         else:
             self._hop = 0
             self._min_samples = 0
+            self._slice = 0
 
     @property
     def detector(self) -> SpeechDetector:
@@ -599,48 +608,75 @@ class StreamingVadStage:
         """
         if not self.needs_audio:
             return
+        state = self._states.get(request_id)
+        if state is not None and state.decision is not None:
+            return  # past this stream's endpoint, so not its audio
         wave = torch.as_tensor(chunk, dtype=torch.float32).reshape(-1)
         if wave.numel() == 0:
             return
-        self._audio.setdefault(request_id, []).append(wave.to("cpu", copy=False))
+        self._audio.setdefault(request_id, deque()).append(wave.to("cpu", copy=False))
 
     def advance_audio(self, requests: Sequence["Request"]) -> None:
-        """Classify every stream's newly fed audio in one batched detector call.
+        """Classify every stream's newly fed audio, batched across streams.
 
-        Runs at the top of the tick, ahead of the encoder, so the gate has a
-        verdict for the window the encoder is about to be handed.  Streams whose
-        buffer does not yet hold a whole analysis frame keep it as carry rather
-        than being called with nothing — a zero-frame row still costs a column in
-        the padded batch.
+        Streams whose buffer does not yet hold a whole analysis frame keep it as
+        carry rather than being called with nothing — a zero-frame row still
+        costs a column in the padded batch.
+
+        One detector call, on everything that is queued.  Except for a stream that
+        ends at an endpoint: its audio ends there too (:meth:`audio_end`), so it is
+        taken :data:`AUDIO_SLICE_S` at a time and only that far.  What follows is
+        not judged, and leaves no event or segment behind.  At real time there is
+        never more than one piece.
         """
         if not self.needs_audio:
             return
-        ids: List[str] = []
-        states: List[StreamVadState] = []
-        buffers: List[torch.Tensor] = []
-        for request in requests:
-            request_id = request.request_id
-            state = self._states.get(request_id)
-            if state is None:
-                continue
-            chunks = self._audio.pop(request_id, None)
-            parts: List[torch.Tensor] = []
-            if state.carry is not None and state.carry.numel():
-                parts.append(state.carry)
-            if chunks:
-                parts.extend(chunks)
-            if not parts:
-                continue
-            buf = parts[0] if len(parts) == 1 else torch.cat(parts)
-            state.carry = buf
-            if buf.numel() < self._min_samples:
-                continue
-            ids.append(request_id)
-            states.append(state)
-            buffers.append(buf)
-        if not ids:
-            return
+        live = [
+            (request.request_id, state)
+            for request in requests
+            if (state := self._states.get(request.request_id)) is not None
+            and state.decision is None
+        ]
+        while live:
+            rows = []
+            for request_id, state in live:
+                buf = self._next_slice(request_id, state)
+                if buf is not None:
+                    rows.append((request_id, state, buf))
+            if not rows:
+                return
+            self._classify(rows)
+            live = [entry for entry in live if entry[0] in self._audio]
 
+    def _next_slice(self, request_id: str, state: StreamVadState) -> Optional[torch.Tensor]:
+        """This stream's next audio to classify: its carry, then what was fed since.
+
+        ``None`` when that is not a whole analysis frame yet.  The slice is left
+        on ``state.carry`` until the detector has answered for it, so a detector
+        call that raises costs no audio.
+        """
+        parts = [] if state.carry is None else [state.carry]
+        queue = self._audio.get(request_id)
+        room = self._slice
+        while queue and room > 0:
+            chunk = queue.popleft()
+            if state.endpointer is not None:
+                if chunk.numel() > room:
+                    queue.appendleft(chunk[room:])
+                    chunk = chunk[:room]
+                room -= chunk.numel()
+            parts.append(chunk)
+        if not queue:
+            self._audio.pop(request_id, None)
+        if not parts:
+            return None
+        state.carry = parts[0] if len(parts) == 1 else torch.cat(parts)
+        return state.carry if state.carry.numel() >= self._min_samples else None
+
+    def _classify(self, rows: Sequence[Tuple[str, StreamVadState, torch.Tensor]]) -> None:
+        """One batched detector call over ``rows``, each pushed through its stream's policy."""
+        states = [state for _, state, _ in rows]
+        buffers = [buf for _, _, buf in rows]
         sizes = [int(b.numel()) for b in buffers]
         widest = max(sizes)
         if all(size == widest for size in sizes):
@@ -659,14 +695,13 @@ class StreamingVadStage:
             probs, frame_lengths, new_state = self._detector.detect_streaming(
                 batch, lengths, stacked
             )
-            rows = as_rows(probs, frame_lengths)
+            judged = as_rows(probs, frame_lengths)
             per_stream = self._detector.unstack_states(new_state, len(states))
 
-        for index, state in enumerate(states):
+        for index, (request_id, state, buf) in enumerate(rows):
             state.detector_state = per_stream[index]
-            row = rows[index] if index < len(rows) else []
+            row = judged[index] if index < len(judged) else []
             consumed = len(row) * self._hop
-            buf = buffers[index]
             if consumed >= buf.numel():
                 # The steady state when chunks are whole frames: nothing left.
                 state.carry = None
@@ -680,7 +715,38 @@ class StreamingVadStage:
             else:
                 state.carry = buf
             if row:
-                self._consume_row(state, row)
+                self._consume_audio_row(state, row)
+            if state.decision is not None:
+                # What is left is past the endpoint.
+                state.carry = None
+                self._audio.pop(request_id, None)
+
+    def _consume_audio_row(self, state: StreamVadState, row: Sequence[float]) -> None:
+        """:meth:`_consume_row` for a waveform trace, which stops at the endpoint.
+
+        An ASR-derived row goes through whole, because the transcript covers every
+        frame of it already.  This one was judged ahead of the encoder, and the
+        stream's audio ends at the endpoint: a frame past it must not leave a
+        speech event, or a segment, on a transcript that does not reach it.
+        """
+        endpointer = state.endpointer
+        if endpointer is None:
+            self._consume_row(state, row)
+            return
+        if endpointer.has_timeouts:
+            # Measured against the segmenter's ``speech_started``, so the two
+            # machines step together: speech later in the row must not cancel a
+            # start timeout that had already run out before it.
+            for p in row:
+                self._consume_row(state, (p,))
+                if state.decision is not None:
+                    return
+            return
+        before = endpointer.consumed_frames
+        state.decision = endpointer.push(row)
+        row = row[: endpointer.consumed_frames - before]
+        state.frames += len(row)
+        state.pending.extend(state.segmenter.push(row))
 
     @staticmethod
     def _consume_row(
@@ -773,6 +839,20 @@ class StreamingVadStage:
         """This stream's endpoint decision, if it has reached one."""
         state = self._states.get(request_id)
         return state.decision if state is not None else None
+
+    def audio_end(self, request_id: str) -> Optional[int]:
+        """The sample a waveform detector ended this stream's audio at, or ``None``.
+
+        An endpoint is a place in the audio, not a moment: the detector reads the
+        audio as it arrives, and the encoder can be seconds behind it.  The place is
+        the end of the analysis frame that decided, a little past the decision's
+        ``time``, which counts hops.  Everything fed before the tick that decided
+        ends before it, so audio extracted in the ticks before is all kept.
+        """
+        state = self._states.get(request_id)
+        if state is None or state.decision is None or not self.needs_audio:
+            return None
+        return (state.frames - 1) * self._hop + self._min_samples
 
     def drain_events(self, request_id: str) -> Optional[List[VadEvent]]:
         """Take this stream's events since the last drain, or ``None``."""

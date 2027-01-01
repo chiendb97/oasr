@@ -326,7 +326,7 @@ metrics_table! {
     ENGINE_TOKENS_GENERATED = "oasr_engine_tokens_generated_total", Counter, None, None,
         "Tokens emitted by the decode strategies";
     ENGINE_AUDIO_SECONDS = "oasr_engine_audio_seconds_total", Counter, Some(Unit::Seconds), None,
-        "Audio duration the engine admitted (the in-process RTFx numerator)";
+        "Audio duration the engine took on: an offline request's at admission, a stream's as it is read (the in-process RTFx numerator)";
     /// `{reason}` — turns the endpointer closed, by the rule that fired
     /// (`rule1`..`ruleN`, or a timeout name).  A turn that ended because the
     /// audio ran out is not counted here at all: the two are different events,

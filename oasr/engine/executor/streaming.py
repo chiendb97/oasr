@@ -61,9 +61,9 @@ class StreamingExecutor(Executor):
     3. Runs ``forward_streaming_step`` against every stream whose feature
        buffer holds a full encoder window, then decodes a partial per
        result.
-    4. Finalises streams the client has explicitly closed
-       (``audio_final``) once both the audio deque and the feature
-       buffer are drained, freeing their cache slots.
+    4. Finalises closed streams (``audio_final``: the client's last chunk, or a
+       speech endpoint a waveform detector found) once both the audio deque
+       and the feature buffer are drained, freeing their cache slots.
 
     Steps 2 and 3 run in one of two orders, selected by
     ``streaming_feature_lookahead``:
@@ -158,8 +158,6 @@ class StreamingExecutor(Executor):
             wav = torch.as_tensor(request.audio, dtype=torch.float32, device="cpu").reshape(-1)
             chunk_samples = self._inp.streaming_audio_chunk_samples
             n = int(wav.numel())
-            if request.sample_rate:
-                self._metrics.incr(m.AUDIO_SECONDS, n / request.sample_rate)
             self._tee_audio(request.request_id, wav)
             if n == 0:
                 request.audio_final = True
@@ -181,13 +179,10 @@ class StreamingExecutor(Executor):
         req = self._scheduler.find_request(request_id)
         if req is None:
             raise KeyError(f"feed_chunk: unknown or finished request_id {request_id!r}")
-        # Counted per chunk, not per request: a live stream has no total
-        # duration until it closes, and a stream that is abandoned mid-flight
-        # would otherwise contribute nothing to the RTFx denominator despite
-        # having cost the engine every chunk it did send.
-        if self._metrics.enabled and req.sample_rate:
-            n = chunk.shape[-1] if hasattr(chunk, "shape") else len(chunk)
-            self._metrics.incr(m.AUDIO_SECONDS, int(n) / req.sample_rate)
+        if req.audio_ended:
+            # Past the endpoint that closed this stream.  Its caller cannot know
+            # of that yet: the endpoint is reported on the final output.
+            return
         self._tee_audio(request_id, chunk)
         self._inp.append_streaming_chunk(req, chunk, is_last=is_last)
 
@@ -252,16 +247,18 @@ class StreamingExecutor(Executor):
         return self._vad is not None and self._vad.needs_audio and self._vad.gates_encoder
 
     def _advance_audio_vad(self, running: List[Request]) -> None:
-        """Classify newly fed audio with the waveform detector.
+        """Classify newly fed audio with the waveform detector, and end streams at their endpoints.
 
         Where in the tick depends on what reads the verdict.  The gate
         (``vad.mode="segment"``) decides which windows the encoder sees, so
         there the detector runs **ahead** of the forward: that is what makes the
-        gate a gate.  Otherwise only the events and the endpoint read it, and
-        both are consumed after the decode, so it runs **behind** the forward,
-        while the encoder is on the GPU -- at the top of the tick it held the
-        host with the GPU queue empty (review F11).  Same audio, same verdicts,
-        same tick either way.
+        gate a gate.  Otherwise it runs **behind** the forward, while the encoder
+        is on the GPU -- at the top of the tick it held the host with the GPU
+        queue empty (review F11).
+
+        Always ahead of the *extraction*, which is what takes audio off the
+        queue: an endpoint is then found while the audio past it can still be
+        dropped.
 
         Failure is swallowed for the same reason the post-decode advance
         swallows it — speech activity is metadata, and a detector that raises
@@ -276,11 +273,22 @@ class StreamingExecutor(Executor):
         try:
             self._vad.advance_audio(running)
         except Exception:  # noqa: BLE001 - speech activity must never fail a transcript
-            nvtx_pop()
             logger.warning("voice activity audio step failed; continuing", exc_info=True)
-            return
+        else:
+            self._metrics.observe_stage("streaming.vad", time.perf_counter() - t0)
         nvtx_pop()
-        self._metrics.observe_stage("streaming.vad", time.perf_counter() - t0)
+        for req in running:
+            if req.audio_ended:
+                continue
+            end = self._vad.audio_end(req.request_id)
+            if end is not None:
+                # The detector reads audio as it arrives and the encoder a stride
+                # of it per tick, so with audio sent faster than it was spoken the
+                # endpoint is seconds ahead of the transcript.  The stream's audio
+                # ends at it, and the stream when the encoder gets there: finishing
+                # on the spot cut the transcript to what had been encoded so far,
+                # which for a recording sent at once was nothing.
+                self._inp.end_streaming_audio(req, end)
 
     # ------------------------------------------------------------------
     # Encoder gating and turn boundaries (vad.mode="segment")
@@ -452,6 +460,7 @@ class StreamingExecutor(Executor):
             turn.timestamps = list(req.committed_timestamps)
         if req.committed_words:
             turn.words = list(req.committed_words)
+        turn.audio_read = self._note_audio_read(req)
         self._attach_vad_events([turn])
         if turn.text or turn.speech_events:
             outputs.append(turn)
@@ -527,6 +536,38 @@ class StreamingExecutor(Executor):
             req = by_id.get(out.request_id)
             if req is not None:
                 self._apply_turn_carry(req, out)
+
+    def _note_audio_read(self, req: Request) -> Optional[float]:
+        """Seconds of its caller's audio this stream has read so far, counted as it goes.
+
+        Up to the start of the next window: a window reaches past its stride into
+        frames the next one begins with, and those are read again.  Windows the
+        gate skipped are behind it too.
+
+        The engine's audio total is the sum of these rather than of what was fed.
+        A live stream has no total until it closes, and one abandoned half way
+        still cost what it had read; audio past the end of a stream costs nothing,
+        and its sender may send it again in the next one.
+        """
+        shift = self._input_frame_seconds
+        if shift <= 0.0 or not req.sample_rate:
+            return None
+        read = req.audio_samples / req.sample_rate
+        frames_left = req.feature_cursor < req.feature_frames
+        if frames_left or req.has_pending_audio or not req.audio_final:
+            # Short of the end.  At the end it is the whole of it, though the last
+            # frame stops a little before the last sample.
+            read = min(read, (req.feature_base + req.feature_cursor) * shift)
+        if read > req.audio_counted:
+            self._metrics.incr(m.AUDIO_SECONDS, read - req.audio_counted)
+            req.audio_counted = read
+        return read
+
+    def _attach_audio_read(self, forwarded: List[Request], outputs: List[RequestOutput]) -> None:
+        """Say on each partial how far into its stream's audio the engine has read."""
+        read = {req.request_id: self._note_audio_read(req) for req in forwarded}
+        for out in outputs:
+            out.audio_read = read.get(out.request_id)
 
     def _attach_vad_events(self, outputs: List[RequestOutput]) -> None:
         """Hang each stream's new events on the output it already produces.
@@ -733,6 +774,7 @@ class StreamingExecutor(Executor):
             # session time, and an exception from them left ``step()`` with the
             # tick's outputs undelivered and every live request aborted.
             self._apply_turn_carry_batch(ready, produced)
+            self._attach_audio_read(ready, produced)
             self._attach_vad_events(produced)
         except Exception as exc:  # noqa: BLE001 — see _fail_cohort
             nvtx_pop()
@@ -751,7 +793,11 @@ class StreamingExecutor(Executor):
         Every stream's chunk is forwarded in the step that extracted it, so the
         pack's host cost sits in front of the encoder with an idle GPU.  That is
         the cost ``_step_pipelined`` removes; this order is kept as its A/B arm.
+        The waveform detector sits there too, for it runs ahead of the extraction
+        in either order.
         """
+        if not self._audio_vad_gates:
+            self._advance_audio_vad(running)
         running = self._extract_features(running, outputs)
         if not running:
             return running
@@ -759,8 +805,6 @@ class StreamingExecutor(Executor):
         running = _live(running)  # less a stream whose turn could not be closed
         ready = self._limit_width(ready)
         log_probs_map = self._forward(ready, outputs) if ready else None
-        if not self._audio_vad_gates:
-            self._advance_audio_vad(running)  # behind the forward, ahead of the decode
         if not ready:
             return running
         if log_probs_map is None or not self._decode(ready, log_probs_map, outputs):
@@ -783,11 +827,13 @@ class StreamingExecutor(Executor):
         0.2 ms total 168.0 -> 96.4 ms; both understate the win, because CUPTI
         inflates the very host work being hidden.
 
-        Three orderings are load-bearing:
+        Four orderings are load-bearing:
 
         * The extract must land **after** the forward is issued and **before**
           the decode.  The decode is the device->host readback, so anything
           after it is host work with a drained queue and overlaps nothing.
+        * A waveform detector runs in the same place, **before** the extract:
+          see :meth:`_advance_audio_vad`.
         * ``extract_streaming_batch`` appends into ``feature_buffer`` on the
           current stream, so the append is ordered behind the encoder kernels
           that read the window this step consumed — including the realloc-copy
@@ -806,11 +852,9 @@ class StreamingExecutor(Executor):
             ready = []
             running = _live(running)
 
-        running = self._extract_features(running, outputs)
         if not self._audio_vad_gates:
-            # Behind the forward like the extract, and ahead of the decode, so
-            # this tick's events still ride on this tick's outputs.
             self._advance_audio_vad(running)
+        running = self._extract_features(running, outputs)
 
         if ready and log_probs_map is not None:
             alive = [r for r in ready if r.state is not RequestState.FINISHED]
@@ -840,10 +884,10 @@ class StreamingExecutor(Executor):
             return outputs
 
         # Ahead of the encoder when it gates, so the gate has a verdict for the
-        # window that is about to be dispatched; otherwise the step order runs
-        # it behind the forward.  Newly admitted streams already have their
-        # policy state (``_open_vad`` ran above), and a stream fed at ``admit``
-        # has audio queued from before that.
+        # window that is about to be dispatched; otherwise the step order places
+        # it.  Newly admitted streams already have their policy state
+        # (``_open_vad`` ran above), and a stream fed at ``admit`` has audio
+        # queued from before that.
         if self._audio_vad_gates:
             self._advance_audio_vad(running)
 
@@ -873,7 +917,12 @@ class StreamingExecutor(Executor):
             # recognizing.  That is Google's `single_utterance` contract, and the
             # event it maps to has been declared in the proto and never emitted
             # since the Google-shaped surface landed.
-            endpoint = self._vad.endpointed(req.request_id) if self._vad is not None else None
+            endpoint = None
+            if self._vad is not None and (drained or not self._vad.needs_audio):
+                # A waveform detector finds it in audio the encoder may not have
+                # reached yet.  It closed the stream's audio there, and ends the
+                # stream when that has been read.
+                endpoint = self._vad.endpointed(req.request_id)
             if drained or req.cache_exhausted or endpoint is not None:
                 ending.append(req)
                 endpoints.append(endpoint)
@@ -961,6 +1010,7 @@ class StreamingExecutor(Executor):
         """Complete a finalized stream's last output: alternatives, turns, speech activity."""
         self._op.fill_nbest_texts(req, final)
         self._apply_turn_carry(req, final)
+        final.audio_read = self._note_audio_read(req)
         self._finish_vad(req, final, endpoint)
         if req.cache_exhausted:
             # A truncated transcript, counted where it is decided.  The

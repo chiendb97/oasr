@@ -2391,6 +2391,10 @@ class ASREngine:
         request's audio deque) and after admission (they're consumed by the
         next :meth:`step`).  Raises if the request id is unknown or has
         already been finalised.
+
+        A stream that ends at a speech endpoint ends at a place in its audio,
+        and a chunk fed past that place, while the encoder is still on its way
+        there, is ignored.  The final output's ``audio_read`` says where it was.
         """
         self._raise_if_dead()
         with self._lock:

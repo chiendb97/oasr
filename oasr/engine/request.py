@@ -349,6 +349,13 @@ class RequestOutput:
         interim output that closes a ``vad.mode="segment"`` turn — the first two
         end the *request*, the last one does not.  ``None`` when the turn ended
         because the audio did.
+    audio_read : float, optional
+        Streaming only: seconds of this request's audio the engine had read when
+        it made this output.  On a final it is where the transcript ends, and it
+        is short of what was sent when the engine ended the stream itself: at an
+        endpoint, or when its cache filled (``finish_reason="length"``).  Audio
+        past it was not transcribed; sent again in a new request, it continues
+        from there.  ``None`` for an offline request.
     search_overflow : int, optional
         Capacity limits the decoder's search hit and could not recover from, so
         the transcript may be missing words — the WFST decoder's overflow bits
@@ -380,6 +387,7 @@ class RequestOutput:
     language: Optional[str] = None
     endpoint_reason: Optional[str] = None
     search_overflow: Optional[int] = None
+    audio_read: Optional[float] = None
 
 
 class Request:
@@ -497,6 +505,19 @@ class Request:
         # ``prepare_streaming``.  Used by :meth:`append_streaming_chunk` to
         # update ``num_frames`` in O(1) instead of summing the whole deque.
         self.samples_enqueued: int = 0
+        # The caller's own audio among them: ``samples_enqueued`` without the
+        # silence a stream is closed with.
+        self.audio_samples: int = 0
+        # Samples taken off ``audio_chunks`` by feature extraction so far.  What
+        # is behind this has been read and cannot be given back; what is ahead
+        # of it is still in the queue.
+        self.samples_taken: int = 0
+        # The engine closed this stream's audio at a speech endpoint.  Whatever
+        # the caller feeds from then on is not this request's.
+        self.audio_ended: bool = False
+        # Seconds of this stream already in the engine's audio total
+        # (``StreamingExecutor._note_audio_read``).
+        self.audio_counted: float = 0.0
 
         # Assigned by Scheduler
         self.stream_id: Optional[int] = None
