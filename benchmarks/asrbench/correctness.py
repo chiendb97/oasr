@@ -35,6 +35,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from benchmarks.asrbench import SUITE_VERSION, backends, environment
 from benchmarks.asrbench.results import default_results_root
 from benchmarks.asrbench.workloads import WorkItem, Workload, WorkloadSpec, load_audio, resolve
+from benchmarks.core.redact import redact
 
 VALIDATION_JSON = "validation.json"
 PREDICTIONS = "predictions.jsonl"
@@ -300,6 +301,7 @@ def run_validation(
             "environment": environment.collect(),
         }
     )
+    report = redact(report)  # written below, and printed by `validate --json`
     out_dir = (out_root or default_results_root() / "validation") / (
         f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}_{backend_name}_{uuid.uuid4().hex[:6]}"
     )

@@ -237,6 +237,10 @@ class OpenAIHttpBackend(Backend):
         key = self.options.get("api_key") or os.environ.get(
             str(self.options.get("api_key_env") or "OPENAI_API_KEY"), ""
         )
+        key = str(key).strip()  # a key read from a file often ends in a newline
+        if not (key.isascii() and key.isprintable()):
+            # Sent, it would fail every request with an error that quotes the header.
+            raise ValueError("the API key has a character an HTTP header cannot carry")
         return {"Authorization": f"Bearer {key}"} if key else {}
 
     async def load(self) -> None:

@@ -118,8 +118,9 @@ family with no meaningful FLOP model leaves the cell empty rather than writing
 Two sidecars are written next to `--output <path>.csv`:
 
 - `<path>.meta.json` — argv, git commit, device, library versions, every
-  `OASR_*` switch, and the JIT cache hashes. That last one makes "confirm a
-  fresh JIT hash directory" checkable after the fact instead of remembered.
+  `OASR_*` switch (an API key as `<redacted>`), and the JIT cache hashes. That
+  last one makes "confirm a fresh JIT hash directory" checkable after the fact
+  instead of remembered.
 - `<path>.raw.json` — per-sample arrays that do not belong in a cell: request
   latencies, first-partial times, the rejection-cause histogram.
 

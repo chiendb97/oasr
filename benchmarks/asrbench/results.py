@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from benchmarks.asrbench import RESULT_SCHEMA_VERSION, SUITE_VERSION
+from benchmarks.core.redact import redact
 
 SCHEMA = "oasr.asrbench.run"
 RESULTS_DIR_ENV = "ASRBENCH_RESULTS_DIR"
@@ -291,7 +292,9 @@ def write_run_json(path: Path, meta: Dict[str, Any], results: Iterable[Benchmark
     doc = dict(meta)
     doc["results"] = [r.to_json() for r in results]
     tmp = path / (RUN_JSON + ".tmp")
-    tmp.write_text(json.dumps(doc, indent=1, default=_json_default) + "\n", encoding="utf-8")
+    tmp.write_text(
+        json.dumps(redact(doc), indent=1, default=_json_default) + "\n", encoding="utf-8"
+    )
     tmp.replace(path / RUN_JSON)
 
 

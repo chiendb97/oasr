@@ -24,6 +24,8 @@ from typing import Any, Dict, Optional
 
 import torch
 
+from benchmarks.core.redact import redact
+
 _CACHED: Optional[Dict[str, Any]] = None
 _RUN_ID: Optional[str] = None
 _JIT_CACHE = Path.home() / ".cache" / "oasr" / "jit"
@@ -148,20 +150,22 @@ def jit_cache_state() -> Dict[str, Any]:
 
 
 def snapshot() -> Dict[str, Any]:
-    """The whole run manifest.  Cached: nothing in it changes mid-run."""
+    """The whole run manifest, without API keys.  Cached: nothing in it changes mid-run."""
     global _CACHED
     if _CACHED is None:
-        _CACHED = {
-            "run_id": run_id(),
-            "timestamp": timestamp(),
-            "argv": sys.argv,
-            "cwd": os.getcwd(),
-            "git": git_info(),
-            "device": device_info(),
-            "versions": versions(),
-            "oasr_env": oasr_env(),
-            "jit_cache": jit_cache_state(),
-        }
+        _CACHED = redact(
+            {
+                "run_id": run_id(),
+                "timestamp": timestamp(),
+                "argv": sys.argv,
+                "cwd": os.getcwd(),
+                "git": git_info(),
+                "device": device_info(),
+                "versions": versions(),
+                "oasr_env": oasr_env(),
+                "jit_cache": jit_cache_state(),
+            }
+        )
     return _CACHED
 
 

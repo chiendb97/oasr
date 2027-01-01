@@ -610,11 +610,12 @@ threshold by the observed dispersion.
 ### Configuration source
 
 All sizing comes from the profile, and the resolved profile is stored in
-`run.json`, so a run can be reproduced from its own record. The environment
-supplies paths, endpoints and credentials
-([Environment variables](#environment-variables)), never sizing. The
-repository's older harnesses take sizing defaults from `.env`, where an unset
-variable silently changes the working point; this suite deliberately does not.
+`run.json`, so a run can be reproduced from its own record (an API key, if it
+needed one, has to be given again). The environment supplies paths, endpoints
+and credentials ([Environment variables](#environment-variables)), never
+sizing. The repository's older harnesses take sizing defaults from `.env`, where
+an unset variable silently changes the working point; this suite deliberately
+does not.
 
 ## Streaming methodology
 
@@ -702,6 +703,9 @@ state, CPU model and core count, memory, every NVML-visible GPU (name, UUID,
 memory, driver, compute capability, power limit, maximum SM clock), package
 versions, `OASR_*` settings and JIT cache hashes. It does not import PyTorch,
 so the client never holds a CUDA context on a device a server is using.
+
+An API key is not recorded. Wherever one was given, in `OASR_API_KEY`, in
+`-o api_key=` or in `server_args`, the record says `<redacted>`.
 
 ## Correctness validation
 
