@@ -78,7 +78,7 @@ tower = { version = "0.5", features = ["limit", "load-shed", "util"] }
 tower-http = { version = "0.5", features = ["trace", "cors", "timeout"] }
 tonic = "0.12"
 tonic-health = "0.12"
-prost = "0.13"
+prost = "0.14"
 prost-types = "0.13"
 tonic-build = "0.12"
 hyper = { version = "1", features = ["full"] }
