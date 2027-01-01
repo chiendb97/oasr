@@ -49,6 +49,7 @@ import yaml
 
 from benchmarks.asrbench.metrics import HIGHER, LOWER, direction, is_telemetry, min_samples_for
 from benchmarks.asrbench.results import STATUS_FAILED, STATUS_OK, load_run
+from benchmarks.core.redact import redact
 
 EXIT_OK, EXIT_REGRESSION, EXIT_INCOMPARABLE = 0, 1, 2
 
@@ -177,13 +178,15 @@ def _gpu_names(meta: Dict[str, Any]) -> List[str]:
     return sorted(g.get("name", "") for g in meta.get("environment", {}).get("gpus", []))
 
 
-#: Options that name a process, not a configuration: a restarted server has a new PID.
-VOLATILE_OPTIONS = ("server_pid",)
+#: Options that are not part of a configuration: a restarted server has a new PID, and
+#: a key opens the same server.
+VOLATILE_OPTIONS = ("server_pid", "api_key", "api_key_env")
 
 
 def _backend_config(meta: Dict[str, Any]) -> Dict[str, Any]:
     b = meta.get("backend", {})
     opts = {k: v for k, v in (b.get("options") or {}).items() if k not in VOLATILE_OPTIONS}
+    opts = redact(opts)  # a difference is printed, and an older record can hold a key
     out: Dict[str, Any] = {"name": b.get("name"), "options": opts}
     if opts.get("base_url"):
         # An attached server's configuration is not in the options; what it
