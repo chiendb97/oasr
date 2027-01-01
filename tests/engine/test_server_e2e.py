@@ -33,6 +33,11 @@ import assets
 import pytest
 from helpers import REPO_ROOT
 
+# The gRPC tests take their stubs from `benchmarks`, which is not an installed package:
+# `python -m pytest` finds it in the working directory, a bare `pytest` does not.
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 pytestmark = [
     pytest.mark.cuda,
     pytest.mark.requires_assets("OASR_CORE", "WHISPER_CKPT", "AUDIO_PATH"),
