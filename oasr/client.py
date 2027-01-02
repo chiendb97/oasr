@@ -495,9 +495,13 @@ class AsyncOASRClient(_BaseClient):
         between utterances yields nothing, and audio in which nothing is said
         yields a single final event with no text.
 
-        The iterator ends once ``chunks`` has ended and all of it is transcribed,
-        and raises :class:`OASRClientError` if the server ends the session before
-        that.  For the first utterance alone, leave the loop at its final event.
+        The iterator ends once ``chunks`` has ended and all of it is transcribed.
+        For the first utterance alone, leave the loop at its final event.
+
+        Raises :class:`OASRClientError` if the server cannot be reached, if it
+        refuses the session (``status`` is then its answer, 401 for a wrong API
+        key), and if the session or the connection ends before the transcript
+        does.  An exception raised by ``chunks`` comes through as it is.
 
         The audio is sent from a background task while events are read, so
         interim results arrive as the audio does.  A live source that blocks
@@ -535,20 +539,44 @@ class AsyncOASRClient(_BaseClient):
         # its close.  A caller that took its time over one utterance while the
         # next was being spoken lost the session to the keepalive, and one that
         # left the loop early waited out the close timeout.
-        async with websockets.connect(
-            self._ws_url(), max_queue=None, **_ws_header_kwarg(self._headers())
-        ) as ws:
-            await ws.send(json.dumps({"type": "session.update", "session": session}))
+        try:
+            ws = await websockets.connect(
+                self._ws_url(), max_queue=None, **_ws_header_kwarg(self._headers())
+            )
+        except (
+            OSError,
+            asyncio.TimeoutError,  # an `OSError` only from Python 3.11 on
+            EOFError,  # this and the next: websockets 14.1, of an answer it cannot read
+            ValueError,
+            websockets.WebSocketException,
+        ) as exc:
+            _raise_if_refused(exc)
+            raise OASRClientError(
+                f"could not reach {self.base_url}: {str(exc) or type(exc).__name__}"
+            ) from exc
+        try:
             # Sent while the events are read, not before: read only after the
             # commit, a live session yielded nothing until its audio ended.
             source_failed: List[BaseException] = []
-            sender = asyncio.get_running_loop().create_task(_send_audio(ws, chunks, source_failed))
+            sender = asyncio.get_running_loop().create_task(
+                _send_audio(ws, session, chunks, source_failed)
+            )
             try:
                 text: Optional[str] = None  # of the utterance under way, once it has any
                 final: Optional[TranscriptEvent] = None  # of the last turn the server ended
                 spoken = False  # whether any of its turns was an utterance
                 complete = False
-                async for message in ws:
+                while True:
+                    try:
+                        message = await ws.recv()
+                    except websockets.ConnectionClosedOK:
+                        break
+                    except websockets.ConnectionClosedError as exc:
+                        if source_failed:
+                            break
+                        raise OASRClientError(
+                            f"lost the connection to {self.base_url}: {exc}"
+                        ) from exc
                     if isinstance(message, bytes):
                         continue
                     event = json.loads(message)
@@ -616,6 +644,8 @@ class AsyncOASRClient(_BaseClient):
                 await asyncio.wait({sender})
                 if not sender.cancelled():
                     sender.exception()  # retrieved: reported above, or moot
+        finally:
+            await ws.close()
 
     async def __aenter__(self) -> "AsyncOASRClient":
         return self
@@ -643,12 +673,30 @@ def _ws_header_kwarg(headers: Dict[str, str]) -> Dict[str, Any]:
     return {name: headers}
 
 
+def _raise_if_refused(exc: Exception) -> None:
+    """Raise the HTTP error that a server refused the handshake with, if ``exc`` is that.
+
+    ``websockets`` 14 and later have the response on the exception.  Before, the
+    exception itself has the status and the headers, and the body is lost.
+    """
+    import websockets
+
+    answer: Any = exc.response if isinstance(exc, websockets.InvalidStatus) else exc
+    status = getattr(answer, "status_code", None)
+    if status is not None:
+        body = getattr(answer, "body", None) or str(exc).encode()
+        # A proxy may have added an id of its own, and `get` raises at two.
+        request_id = ", ".join(answer.headers.get_all(REQUEST_ID_HEADER))
+        _raise_for_status(status, body, request_id or None)
+
+
 async def _send_audio(
     ws: Any,
+    session: Dict[str, Any],
     chunks: Union[Iterable[bytes], AsyncIterator[bytes]],
     source_failed: List[BaseException],
 ) -> None:
-    """Send every chunk as a binary frame, then the commit, and a clear behind it.
+    """Send the settings, every chunk as a binary frame, the commit, and a clear behind it.
 
     A commit is followed by a final for each turn the server still makes of the
     audio: several, or none if it had already ended the last one.  It answers the
@@ -658,6 +706,7 @@ async def _send_audio(
     socket is closed, so the reader, which stops at the close, finds it there.
     A failed send needs nothing here: the reader sees the same closed socket.
     """
+    await ws.send(json.dumps({"type": "session.update", "session": session}))
     source = _aiter(chunks)
     while True:
         try:
