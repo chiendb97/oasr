@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, BinaryIO, Dict, Iterable, List, Optional, Tuple, Union
@@ -538,10 +539,11 @@ class AsyncOASRClient(_BaseClient):
         # unread, and what it then does not see includes the server's pongs and
         # its close.  A caller that took its time over one utterance while the
         # next was being spoken lost the session to the keepalive, and one that
-        # left the loop early waited out the close timeout.
+        # left the loop early waited out the close timeout.  So no limit, and as a
+        # number: with `None`, websockets 14.0 cannot connect.
         try:
             ws = await websockets.connect(
-                self._ws_url(), max_queue=None, **_ws_header_kwarg(self._headers())
+                self._ws_url(), max_queue=sys.maxsize, **_ws_header_kwarg(self._headers())
             )
         except (
             OSError,

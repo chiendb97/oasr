@@ -975,6 +975,21 @@ class TestRealtimeStreaming:
         answered = asyncio.Event()
         assert self._session(handler, consume) == ["one", "two"]
 
+    def test_the_queue_limit_suits_every_release_of_websockets(self, monkeypatch):
+        """All of them take a number.  ``None`` is no limit to the others, and 14.0
+        could not open a session with it."""
+        websockets = pytest.importorskip("websockets")
+        connect, limits = websockets.connect, []
+
+        def spy(*args, max_queue, **kwargs):
+            limits.append(max_queue)
+            return connect(*args, max_queue=max_queue, **kwargs)
+
+        monkeypatch.setattr(websockets, "connect", spy)
+        events, _ = self._run([b"\x00\x01" * 80])
+        assert events[-1].text == "hello world"
+        assert [type(limit) for limit in limits] == [int]
+
     def test_a_caller_that_stops_reading_ends_the_session(self):
         import asyncio
         import contextlib
