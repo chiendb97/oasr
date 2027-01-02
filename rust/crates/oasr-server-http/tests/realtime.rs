@@ -35,6 +35,9 @@ type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// Long enough for any reply on loopback, short against the test timeout.
 const REPLY: Duration = Duration::from_secs(5);
 
+/// `--max-audio-seconds`, in samples at the model's rate: two seconds.
+const AUDIO_LIMIT: usize = 2 * RATE;
+
 async fn serve(mode: ServiceMode, limits: RouterLimits) -> SocketAddr {
     let nobody = EnginePool::new(Vec::new());
     serve_on(nobody, ModelInfo::default(), mode, limits).await
@@ -52,7 +55,7 @@ async fn serve_on(
         service_mode: mode,
         sample_rate: 16_000,
         max_body_bytes: 1024 * 1024,
-        max_audio_samples: Some(16_000 * 60),
+        max_audio_samples: Some(AUDIO_LIMIT),
         decode_pool: DecodePool::new(2),
         served_model_names: Vec::new(),
         model_id: "/ckpt/test".into(),
@@ -607,6 +610,77 @@ async fn clear_discards_the_turn_and_keeps_the_session() {
             .await
             .expect("the session ended on clear");
         assert_eq!(cleared["type"], "input_audio_buffer.cleared", "{cleared}");
+    }
+}
+
+/// The audio of an offline turn is held to the limit however it is sent.  The
+/// message that opens a turn was not: a recording over the limit was refused in
+/// pieces, and transcribed whole as one message.
+#[tokio::test]
+async fn an_offline_turn_is_held_to_the_audio_limit() {
+    // 16-bit samples to a message, at the session's rate; and when the turn is
+    // refused: as the audio arrives, at the commit, or never.
+    #[derive(Debug, PartialEq)]
+    enum Refused {
+        AtOnce,
+        AtCommit,
+        Never,
+    }
+    let cases: [(usize, &[usize], Refused); 7] = [
+        (RATE, &[AUDIO_LIMIT + 1], Refused::AtOnce),
+        (RATE, &[AUDIO_LIMIT, 1], Refused::AtOnce),
+        (RATE, &[AUDIO_LIMIT], Refused::Never),
+        (RATE, &[1, AUDIO_LIMIT - 1], Refused::Never),
+        // At another rate it is the audio at the model's that counts.  The
+        // resampler holds the end of it back until the commit.
+        (RATE / 2, &[AUDIO_LIMIT], Refused::AtOnce),
+        (RATE / 2, &[AUDIO_LIMIT / 2 + 1], Refused::AtCommit),
+        (RATE / 2, &[AUDIO_LIMIT / 2], Refused::Never),
+    ];
+    let addr = serve(ServiceMode::Offline, RouterLimits::default()).await;
+    for (rate, messages, refused) in cases {
+        let case = format!("{messages:?} samples at {rate} Hz");
+        let mut ws = connect(addr).await.unwrap();
+        send(
+            &mut ws,
+            json!({"type": "session.update", "session": {"sample_rate": rate}}),
+        )
+        .await;
+        next_event(&mut ws).await.unwrap(); // session.updated
+
+        // A turn that was discarded does not count towards the next.
+        ws.send(Message::binary(vec![0u8; AUDIO_LIMIT]))
+            .await
+            .unwrap();
+        send(&mut ws, json!({"type": "input_audio_buffer.clear"})).await;
+        next_event(&mut ws).await.unwrap(); // input_audio_buffer.cleared
+
+        for samples in messages {
+            ws.send(Message::binary(vec![0u8; samples * 2]))
+                .await
+                .unwrap();
+        }
+        if refused != Refused::AtOnce {
+            assert_quiet(&mut ws, Duration::from_millis(50)).await;
+            commit(&mut ws).await;
+        }
+        let event = next_event(&mut ws).await.expect(&case);
+        if refused == Refused::Never {
+            assert_eq!(
+                event["type"], "input_audio_buffer.committed",
+                "{case}: {event}"
+            );
+            continue;
+        }
+        assert_eq!(
+            event["error"]["type"], "invalid_request_error",
+            "{case}: {event}"
+        );
+        assert_eq!(
+            event["error"]["message"], "audio exceeds the 32000-sample limit",
+            "{case}: {event}"
+        );
+        assert!(ends_with_a_close_frame(&mut ws).await, "{case}");
     }
 }
 

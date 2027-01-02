@@ -1693,19 +1693,21 @@ async fn buffered_turn(
     // records its outcome below.
     let result: Result<TurnEnd, SessionEnd> = async {
         input.begin_turn(None);
-        while !input.is_committed() {
+        loop {
+            // The limit is on all the audio held, so it is checked here and not
+            // as each message arrives: the one that opened the turn was taken in
+            // before the loop, and a commit adds what the resampler held back.
+            if let Some(cap) = s.max_audio_samples.filter(|&cap| input.waiting() > cap) {
+                let message = format!("audio exceeds the {cap}-sample limit");
+                return Err(reject_input(socket, message).await);
+            }
+            if input.is_committed() {
+                break;
+            }
             match next_message_within(socket, idle).await? {
                 ClientMessage::Audio(chunk) => {
                     take_in(socket, config, input, &chunk).await?;
                     metrics.audio();
-                    if let Some(cap) = s.max_audio_samples {
-                        if input.waiting() > cap {
-                            let msg = format!("audio exceeds the {cap}-sample limit");
-                            let _ =
-                                send_json(socket, error_event(&msg, "invalid_request_error")).await;
-                            return Err(msg);
-                        }
-                    }
                 }
                 ClientMessage::Commit { .. } => input.commit(),
                 ClientMessage::Clear => {
