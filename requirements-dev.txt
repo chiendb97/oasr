@@ -15,7 +15,7 @@ black==26.10.1
 isort==9.0.2
 ruff==0.17.8
 mypy==2.5.0
-types-PyYAML==6.0.12.20261220
+types-PyYAML==6.0.12.20261229
 
 pytest==9.2.0
 pytest-cov==7.1.0
