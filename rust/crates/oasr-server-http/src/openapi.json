@@ -675,7 +675,7 @@
         ],
         "operationId": "realtime",
         "summary": "Open a realtime transcription session (WebSocket).",
-        "description": "Upgrades to a WebSocket carrying OpenAI's realtime transcription protocol: `session.update`, `input_audio_buffer.append` / `.commit`, and `conversation.item.input_audio_transcription.delta` / `.completed` events, any number of turns per connection. Server-side turn detection needs a streaming model. A browser, which cannot set a header on a WebSocket, presents the key as the subprotocol `openai-insecure-api-key.<key>`. The events are documented in docs/serving.md.",
+        "description": "Upgrades to a WebSocket carrying OpenAI's realtime transcription protocol: `session.update`, `input_audio_buffer.append` / `.commit`, and `conversation.item.input_audio_transcription.delta` / `.completed` events, any number of turns per connection. One message holds at most 16 MiB. Server-side turn detection needs a streaming model. A browser, which cannot set a header on a WebSocket, presents the key as the subprotocol `openai-insecure-api-key.<key>`. The events are documented in docs/serving.md.",
         "parameters": [
           {
             "name": "intent",

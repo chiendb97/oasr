@@ -25,8 +25,11 @@ use oasr_engine_client::{EngineClient, EngineClientConfig, EnginePool};
 use oasr_server_http::{build_router, RouterLimits, ServerState, ServiceMode, SessionTracker};
 use oasr_wire::{Cmd, Event, ModelInfo};
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Semaphore};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -524,6 +527,37 @@ async fn a_beta_client_gets_the_beta_event_names() {
     assert_eq!(updated["session"]["sample_rate"], 8_000);
 }
 
+/// A browser presents its API key as a subprotocol, and fails the connection
+/// unless the server picks one of those it offers.  Asked without a WebSocket
+/// client, each of which has its own idea of the answer.
+#[tokio::test]
+async fn the_realtime_subprotocol_is_picked_when_it_is_offered() {
+    let addr = serve(ServiceMode::Streaming, RouterLimits::default()).await;
+    for (offered, picked) in [
+        ("realtime, openai-insecure-api-key.k", true),
+        ("openai-insecure-api-key.k, realtime", true),
+        ("openai-insecure-api-key.k", false),
+    ] {
+        let mut conn = BufReader::new(TcpStream::connect(addr).await.unwrap());
+        let request = format!(
+            "GET /v1/realtime HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\
+             Sec-WebSocket-Protocol: {offered}\r\n\r\n"
+        );
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            let read = conn.read_line(&mut head).await.unwrap();
+            assert_ne!(read, 0, "{offered}: the connection ended after {head}");
+        }
+        let head = head.to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 101 "), "{offered}: {head}");
+        let named = "\r\nsec-websocket-protocol: realtime\r\n";
+        assert_eq!(head.contains(named), picked, "{offered}: {head}");
+    }
+}
+
 /// A setting that is dropped silently reads as one that was applied.
 #[tokio::test]
 async fn an_unknown_session_key_ends_the_session_naming_it() {
@@ -741,6 +775,108 @@ async fn a_client_still_sending_is_told_why_its_session_ended() {
         }
         assert!(told, "the session ended and the client never read why");
     }
+}
+
+// ---------------------------------------------------------------------------
+// A message that is too large
+// ---------------------------------------------------------------------------
+
+/// The most one WebSocket frame may hold, and the most a message may in all.
+const FRAME_LIMIT: usize = 16 << 20;
+const MESSAGE_LIMIT: usize = 64 << 20;
+
+/// Send all of `message` before reading a word, as a client with a blocking
+/// socket does.
+async fn send_whole(ws: &mut Client, message: Message, case: &str) {
+    ws.send(message)
+        .await
+        .unwrap_or_else(|e| panic!("{case}: the connection failed under the client's write: {e}"));
+}
+
+/// Assert the session ends saying that a message of `size` bytes is over
+/// `limit`, in the error event and in the close.
+async fn assert_too_large(ws: &mut Client, size: usize, limit: usize, case: &str) {
+    let err = next_event(ws)
+        .await
+        .unwrap_or_else(|| panic!("{case}: the session ended without saying why"));
+    assert_eq!(
+        err["error"]["type"], "invalid_request_error",
+        "{case}: {err}"
+    );
+    let message = err["error"]["message"].as_str().unwrap();
+    for named in [size, limit] {
+        assert!(message.contains(&named.to_string()), "{case}: {err}");
+    }
+    assert_eq!(close_code(ws).await, Some(1009), "{case}");
+}
+
+/// The session used to end without a word, and the connection with it: the
+/// client, still sending the message, was told only that its write had failed.
+#[tokio::test]
+async fn a_message_that_is_too_large_ends_the_session_saying_so() {
+    for mode in [ServiceMode::Streaming, ServiceMode::Offline] {
+        for during_a_turn in [false, true] {
+            let case = format!("{mode:?}, during a turn {during_a_turn}");
+            let addr = match mode {
+                ServiceMode::Streaming => serve_engine(&[], false, ModelInfo::default()).await.0,
+                ServiceMode::Offline => serve(mode, RouterLimits::default()).await,
+            };
+            let mut ws = connect(addr).await.unwrap();
+            if during_a_turn {
+                ws.send(Message::binary(vec![0u8; 3200])).await.unwrap();
+            }
+            let size = FRAME_LIMIT + 2;
+            send_whole(&mut ws, Message::binary(vec![0u8; size]), &case).await;
+            assert_too_large(&mut ws, size, FRAME_LIMIT, &case).await;
+        }
+    }
+}
+
+/// A message its client splits into frames is held to a limit of its own, and
+/// one of exactly the limit is read.
+#[tokio::test]
+async fn a_message_in_several_frames_has_a_limit_of_its_own() {
+    for frames in [MESSAGE_LIMIT / FRAME_LIMIT, MESSAGE_LIMIT / FRAME_LIMIT + 1] {
+        let case = format!("{frames} frames");
+        let addr = serve(ServiceMode::Offline, RouterLimits::default()).await;
+        let mut ws = connect(addr).await.unwrap();
+        for n in 0..frames {
+            let kind = if n == 0 { Data::Binary } else { Data::Continue };
+            let last = n + 1 == frames;
+            let frame = Frame::message(vec![0u8; FRAME_LIMIT], OpCode::Data(kind), last);
+            send_whole(&mut ws, Message::Frame(frame), &case).await;
+        }
+        let size = frames * FRAME_LIMIT;
+        if size > MESSAGE_LIMIT {
+            assert_too_large(&mut ws, size, MESSAGE_LIMIT, &case).await;
+        } else {
+            // Read, and then too long as audio.
+            let err = next_event(&mut ws).await.expect("nothing came back");
+            let message = err["error"]["message"].as_str().unwrap();
+            assert!(message.contains("sample limit"), "{case}: {err}");
+        }
+    }
+}
+
+/// A session that ended for another reason is still being sent audio, which may
+/// be too large as well.
+#[tokio::test]
+async fn a_message_that_is_too_large_does_not_hide_an_earlier_refusal() {
+    let addr = serve(ServiceMode::Offline, RouterLimits::default()).await;
+    let mut ws = connect(addr).await.unwrap();
+    ws.send(Message::text("{not json")).await.unwrap();
+    send_whole(
+        &mut ws,
+        Message::binary(vec![0u8; FRAME_LIMIT + 2]),
+        "after a refusal",
+    )
+    .await;
+    let err = next_event(&mut ws)
+        .await
+        .expect("the session ended without saying why");
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(message.contains("malformed JSON"), "{err}");
+    assert!(ends_with_a_close_frame(&mut ws).await);
 }
 
 // ---------------------------------------------------------------------------

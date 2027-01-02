@@ -54,6 +54,7 @@ A realtime session's lines have only the `rid` of each turn
 | `408` | | The request took longer than `--request-timeout-secs` | Raise it, or look at the queue (`/metrics`) |
 | `400` | `could not read the uploaded file: …`, or `length limit exceeded` | The upload is over `--max-audio-mib`, or was cut short on its way | Raise the limit or split the audio |
 | `413` | `decoded audio is too long (…)` | The audio decodes to more than `--max-audio-seconds`. `/v1/speech:recognize` answers `400` for it | Raise the limit or split the audio |
+| close `1009` | `message of … bytes exceeds the …-byte limit`, on `/v1/realtime` | One WebSocket message holds [16 MiB at most](serving.md#get-v1realtime-websocket), whatever `--max-audio-mib` is | Send the audio in smaller messages |
 | `413` | from a proxy | The proxy's body limit, not the server's | nginx: `client_max_body_size` ([deployment](deployment.md#tls-and-a-reverse-proxy)) |
 | `400` | `unrecognised audio container; …`, or `container decode: …` | A file the server does not decode, such as AMR, WMA or Speex, or one that is damaged | Transcode: `ffmpeg -i in.amr out.wav` |
 | `501` | `unsupported codec: …`, or `encoding AMR is not supported` | A container the server reads, around a codec it does not; or an `encoding=` on `/v1/speech:recognize` it has no decoder for (AMR, Speex) | Transcode, as above |

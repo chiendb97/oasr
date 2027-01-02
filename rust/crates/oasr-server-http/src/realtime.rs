@@ -86,6 +86,9 @@
 //! — for a client message before commit, for an engine event after.  Without
 //! them a socket that configured and went quiet held an engine slot forever.
 //!
+//! One message is bounded too: 16 MiB, or 64 MiB in several frames.  A larger
+//! one ends the session with an `error` event and a `1009 message too big` close.
+//!
 //! ## Shutdown
 //!
 //! An upgraded socket leaves the HTTP server's connection accounting at the
@@ -97,7 +100,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -118,6 +120,7 @@ use tracing::{debug, info, info_span, warn, Instrument};
 use crate::http_metrics::realtime_streaming;
 use crate::input_audio::{InputAudio, Piece};
 use crate::router::{AppState, ServiceMode};
+use crate::websocket::{CapacityError, CloseCode, CloseFrame, Error, Message, Socket, Upgrade};
 
 /// What bounds a realtime session; set from [`crate::RouterLimits`].
 #[derive(Clone, Debug, Default)]
@@ -184,7 +187,7 @@ pub async fn handle_realtime(
     Extension(limits): Extension<SessionLimits>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: axum::http::HeaderMap,
-    ws: WebSocketUpgrade,
+    ws: Upgrade,
 ) -> Response {
     let dialect = Dialect::of(query.as_deref(), &headers);
     if limits.sessions.is_draining() {
@@ -217,7 +220,7 @@ pub async fn handle_realtime(
     let counted = limits.sessions.tasks.token();
     // A browser offers subprotocols -- it is how it presents an API key -- and
     // fails the connection unless the server picks one of them.
-    ws.protocols(["realtime"])
+    ws.protocol("realtime")
         .on_upgrade(move |socket| async move {
             let _permit = permit;
             let _counted = counted;
@@ -235,11 +238,18 @@ pub async fn handle_realtime(
 /// returned early -- on a message it could not use, or before it had an engine
 /// stream -- used to drop the connection without a close frame, which a client
 /// sees as an abnormal closure (1006) rather than the end of its session.
-async fn supervise(s: AppState, socket: WebSocket, limits: SessionLimits, dialect: Dialect) {
+async fn supervise(s: AppState, socket: Socket, limits: SessionLimits, dialect: Dialect) {
     let mut socket = Wire::new(socket);
     let ended = tokio::select! {
         ended = run_session(s, &mut socket, limits.idle, dialect) => {
-            let _ = socket.send(Message::Close(None)).await;
+            let close = match &ended {
+                Err(message) if socket.ws.overrun() => Some(CloseFrame {
+                    code: CloseCode::Size,
+                    reason: message.clone().into(),
+                }),
+                _ => None,
+            };
+            let _ = socket.send(Message::Close(close)).await;
             ended
         }
         _ = limits.sessions.cut.cancelled() => {
@@ -248,7 +258,7 @@ async fn supervise(s: AppState, socket: WebSocket, limits: SessionLimits, dialec
             let _ = send_json(&mut socket, error_event(message, "server_error")).await;
             let _ = socket
                 .send(Message::Close(Some(CloseFrame {
-                    code: close_code::AWAY,
+                    code: CloseCode::Away,
                     reason: message.into(),
                 })))
                 .await;
@@ -265,7 +275,8 @@ async fn supervise(s: AppState, socket: WebSocket, limits: SessionLimits, dialec
 const CLOSE_LINGER: Duration = Duration::from_secs(2);
 
 /// Finish the closing handshake: read what the client sends until its own
-/// close arrives, or [`CLOSE_LINGER`] has passed.
+/// close arrives, or [`CLOSE_LINGER`] has passed.  Nothing can be read as a
+/// message after one that was too large, so then it is until nothing comes.
 ///
 /// A client that is told its session is over is usually in the middle of
 /// sending audio.  Dropping the socket with those frames unread makes the
@@ -281,6 +292,9 @@ async fn linger(socket: &mut Wire) {
         }
     };
     let _ = tokio::time::timeout(CLOSE_LINGER, drained).await;
+    if socket.ws.overrun() {
+        socket.ws.discard(CLOSE_LINGER).await;
+    }
 }
 
 /// The socket, and what every event sent on it is stamped with.
@@ -289,33 +303,33 @@ async fn linger(socket: &mut Wire) {
 /// to carry either.  The ids live with the socket so that every send -- the
 /// error paths included -- gets one without having to ask for it.
 struct Wire {
-    socket: WebSocket,
+    ws: Socket,
     session_id: String,
     events: u64,
     items: u64,
 }
 
 impl Wire {
-    fn new(socket: WebSocket) -> Self {
+    fn new(ws: Socket) -> Self {
         static SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let salt = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
         Self {
-            socket,
+            ws,
             session_id: format!("sess_{:016x}", salt.rotate_left(17) ^ n),
             events: 0,
             items: 0,
         }
     }
 
-    async fn recv(&mut self) -> Option<Result<Message, axum::Error>> {
-        self.socket.recv().await
+    async fn recv(&mut self) -> Option<Result<Message, Error>> {
+        self.ws.recv().await
     }
 
-    async fn send(&mut self, message: Message) -> Result<(), axum::Error> {
-        self.socket.send(message).await
+    async fn send(&mut self, message: Message) -> Result<(), Error> {
+        self.ws.send(message).await
     }
 
     fn next_item_id(&mut self) -> String {
@@ -1164,22 +1178,29 @@ enum ClientMessage {
     /// on — read and dropped.
     Ignored,
     /// A message that cannot be used: malformed JSON, invalid base64 audio, a
-    /// `session.update` that does not parse.  The session ends on it, and the
-    /// consumer tells the client why ([`reject_input`]).  Returned as a message
-    /// rather than an `Err`, because `Err` means the socket is gone and there
-    /// is nobody to tell -- which is how these used to end the session without
-    /// a word, indistinguishable from a dropped network.
+    /// `session.update` that does not parse, more than one message may hold.
+    /// The session ends on it, and the consumer tells the client why
+    /// ([`reject_input`]).  Returned as a message rather than an `Err`, because
+    /// `Err` means the socket is gone and there is nobody to tell -- which is
+    /// how these used to end the session without a word, indistinguishable from
+    /// a dropped network.
     Invalid(String),
 }
 
 /// The next client message.  `Err` only when the socket itself is gone.
 async fn next_client_message(socket: &mut Wire) -> Result<ClientMessage, SessionEnd> {
     loop {
-        let msg = socket
-            .recv()
-            .await
-            .ok_or_else(|| "client closed the socket".to_string())?
-            .map_err(|e| format!("websocket receive: {e}"))?;
+        let msg = match socket.recv().await {
+            Some(Ok(msg)) => msg,
+            Some(Err(Error::Capacity(CapacityError::MessageTooLong { size, max_size }))) => {
+                return Ok(ClientMessage::Invalid(format!(
+                    "message of {size} bytes exceeds the {max_size}-byte limit; send the audio \
+                     in smaller messages"
+                )))
+            }
+            Some(Err(e)) => return Err(format!("websocket receive: {e}")),
+            None => return Err("client closed the socket".into()),
+        };
         return Ok(match msg {
             // The fast path: audio as it comes off the wire.
             Message::Binary(b) if !b.is_empty() => ClientMessage::Audio(Bytes::from(b)),
@@ -1189,7 +1210,7 @@ async fn next_client_message(socket: &mut Wire) -> Result<ClientMessage, Session
                 Err(e) => ClientMessage::Invalid(format!("malformed JSON message: {e}")),
             },
             Message::Close(_) => return Err("client closed the socket".into()),
-            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
         });
     }
 }

@@ -68,9 +68,8 @@ uuid = { version = "1", features = ["v4"] }
 parking_lot = "0.13"
 
 # HTTP / gRPC
-# `multipart` backs `POST /v1/audio/transcriptions`; `ws` backs the realtime
-# endpoint that replaces the FastAPI bridge `examples/web` used to need.
-axum = { version = "0.7", features = ["macros", "multipart", "ws"] }
+# `multipart` backs `POST /v1/audio/transcriptions`.
+axum = { version = "0.7", features = ["macros", "multipart"] }
 base64 = "0.22"
 # `limit` gives ConcurrencyLimitLayer (bounds how many multi-MiB bodies are
 # in flight); tower-http's `timeout` gives the per-request deadline.

@@ -1323,6 +1323,22 @@ class TestBothModesBehindOnePort:
                 # An offline engine answers a stream with its final alone.
                 assert interim, "no interim result: the stream was not served live"
 
+    def test_a_message_that_is_too_large_is_refused_with_the_reason(
+        self, both_modes: _Server
+    ) -> None:
+        """The client is still sending it, here through the launcher, when the
+        server refuses it.  The connection used to end there, with no reason."""
+        import asyncio
+
+        from oasr.client import AsyncOASRClient, OASRClientError
+
+        async def send() -> None:
+            async for _ in AsyncOASRClient(both_modes.http).stream([bytes(18 << 20)]):
+                pass
+
+        with pytest.raises(OASRClientError, match="18874368 bytes exceeds the 16777216-byte"):
+            asyncio.run(send())
+
 
 KEY = "e2e-s3cret-key"
 
