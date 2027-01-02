@@ -79,7 +79,7 @@ tower-http = { version = "0.5", features = ["trace", "cors", "timeout"] }
 tonic = "0.12"
 tonic-health = "0.12"
 prost = "0.13"
-prost-types = "0.13"
+prost-types = "0.14"
 tonic-build = "0.12"
 hyper = { version = "1", features = ["full"] }
 # The launcher's router (`oasr-serve`, `--gpus`): hyper's pooled client and its
