@@ -15,6 +15,7 @@ import torch
 
 from oasr.jit.core import require_device_family
 from oasr.models import PretrainedModel, load_pretrained
+from oasr.tokenizers import SentencePieceTokenizer, TokenizerSpec, load_symbol_table
 from oasr.utils.capture_guard import CudaWorkLock, cuda_work
 from oasr.utils.nvtx import nvtx_pop, nvtx_push
 from oasr.vad import VadConfig
@@ -2493,8 +2494,8 @@ class ASREngine:
 
         Explicit ``EngineConfig`` values always win, but a spec-vs-override
         mismatch logs loudly.  Returns the :class:`oasr.tokenizers.Tokenizer`
-        to inject into the :class:`OutputProcessor` (``None`` → legacy sniffed
-        ``sentencepiece_model`` / ``unit_table`` paths).
+        to inject into the :class:`OutputProcessor` (``None`` → the
+        ``unit_table`` path, explicit or sniffed).
         """
         spec = loaded.feature_spec
         if spec is not None:
@@ -2524,9 +2525,13 @@ class ASREngine:
                 config.audio_scale = float(spec.audio_scale)
 
         tok_spec = loaded.tokenizer_spec
+        if config.sentencepiece_model is not None:
+            named = ASREngine._named_sentencepiece(config, tok_spec)
+            if named is not None:
+                return named
         if tok_spec is None:
             return None
-        if getattr(config, "_tokenizer_paths_explicit", False):
+        if getattr(config, "_unit_table_explicit", False):
             spec_table = tok_spec.files.get("table")
             if (
                 config.unit_table is not None
@@ -2555,6 +2560,63 @@ class ASREngine:
             raise RuntimeError(
                 f"cannot build the checkpoint's {tok_spec.kind!r} tokenizer: {exc}"
             ) from exc
+
+    @staticmethod
+    def _named_sentencepiece(
+        config: EngineConfig, spec: Optional[TokenizerSpec]
+    ) -> Optional[SentencePieceTokenizer]:
+        """The tokenizer ``config.sentencepiece_model`` names, or ``None`` if it cannot decode.
+
+        A SentencePiece model decodes its own piece ids.  Where the checkpoint
+        says that its ids are others, its tokenizer stays: a unit table numbered
+        apart from the model, as WeNet's ``units.txt`` is, or a vocabulary of
+        another kind, as Whisper's.  The model would turn such ids into real
+        words that nobody said.
+        """
+        path = config.sentencepiece_model
+        assert path is not None
+        options = {} if spec is None else spec.options
+        try:
+            tokenizer = SentencePieceTokenizer.from_spec(
+                TokenizerSpec(kind="sentencepiece", files={"model": path}, options=options)
+            )
+        except Exception as exc:
+            raise RuntimeError(f"cannot load sentencepiece_model {path}: {exc}") from exc
+
+        # What decodes when no model is named: a table that was named, the spec,
+        # or a table that was found in the checkpoint's directory.
+        table_named = getattr(config, "_unit_table_explicit", False)
+        table = config.unit_table if spec is None or table_named else spec.files.get("table")
+        units = {} if table is None else load_symbol_table(table)
+        difference = tokenizer.first_difference(units)
+        replaced: List[str] = []
+        unfit = None
+        if spec is None and not table_named and not any("▁" in unit for unit in units.values()):
+            # None was found, or a ``words.txt`` that lists the words of a lexicon.
+            replaced = [] if table is None else [table]
+        elif difference is not None:
+            i, there, here = difference
+            unfit = (
+                f"{table}, which says what the checkpoint's ids are, numbers the pieces "
+                f"differently (id {i} is {there!r} there and {here!r} in the model)"
+            )
+        elif table is None and spec is not None:
+            if spec.kind == "sentencepiece":
+                replaced = list(spec.files.values())
+            else:
+                unfit = f"the checkpoint's tokenizer is of another kind ({spec.kind})"
+
+        if unfit is not None:
+            logger.warning("sentencepiece_model %s is not used: %s", path, unfit)
+            return None
+        if replaced and Path(path).resolve() not in {Path(f).resolve() for f in replaced}:
+            logger.warning(
+                "Explicit sentencepiece_model %s differs from the checkpoint's tokenizer "
+                "(%s); the explicit model wins",
+                path,
+                ", ".join(replaced),
+            )
+        return tokenizer
 
     # ------------------------------------------------------------------
     # Internal — executor construction and mode validation

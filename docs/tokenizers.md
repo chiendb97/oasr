@@ -45,10 +45,22 @@ axis kept for backward compatibility: the engine injects the spec-built
 tokenizer when the checkpoint provides one; an explicit
 `EngineConfig.unit_table`, or the `units.txt` / `words.txt` sniffed for a
 checkpoint without a spec, builds the same `symbol_table` tokenizer and remains
-decode-for-decode identical to the historical behaviour.  No tokenizer is built
-from `EngineConfig.sentencepiece_model`, and setting it still turns the spec's
-off: leave it unset.  Decode strategies reach the tokenizer via `detok.tokenizer`
-(the `llm` strategy requires `encode` for its chat template).
+decode-for-decode identical to the historical behaviour.  Decode strategies reach
+the tokenizer via `detok.tokenizer` (the `llm` strategy requires `encode` for its
+chat template).
+
+`EngineConfig.sentencepiece_model` names a `.model` file to decode with, for a
+checkpoint that ships without one or with the wrong one.  The ids it decodes are its
+own piece ids, so it can only serve a checkpoint that emits those.  What decodes
+without the setting says whether it does:
+
+| Without the setting | With it |
+|---|---|
+| no tokenizer, or a `sentencepiece` one | the model that is named |
+| a `words.txt` that was found in `ckpt_dir` and lists the words of a lexicon | the model that is named, with a warning |
+| a unit table numbered like the model (icefall's `tokens.txt`) | the model that is named |
+| a unit table numbered otherwise (WeNet's `units.txt`, which is numbered apart from the `.model` beside it) | the table, with a warning that names the first id the two give different pieces |
+| a tokenizer of another kind (`huggingface`, `whisper`, `funasr_char`) | that tokenizer, with a warning |
 
 Per-request n-best transcripts (`DecodingOptions.n_best` /
 `RequestOutput.nbest_texts`) are detokenized through the same tokenizer by
@@ -65,7 +77,7 @@ always present even on the kinds that raise from it.
 | kind | `supports_encode` | `special_ids` reports |
 |---|---|---|
 | `symbol_table` | ✗ (decode-only) | `{0, 1, 2}` |
-| `sentencepiece` | ✓ | `{0, 1, 2}` |
+| `sentencepiece` | ✓ | spec-provided; else `{0, 1, 2}`, less those that are text in the model (1 and 2 in one laid out like NeMo's) |
 | `huggingface` | ✓ | spec-provided only; `decode` also strips the tokenizer's own special tokens (`skip_special_tokens`) |
 | `whisper` | ✓ | the whole control block, `eot_id … vocab_size` |
 | `funasr_char` | ✓ | spec-provided |

@@ -259,11 +259,15 @@ class EngineConfig:
         go in the family's ``options_cls`` and be set through
         ``decode_options``.
     sentencepiece_model : str, optional
-        Path to a SentencePiece ``.model`` file for detokenization.
-        Auto-detected from ``ckpt_dir`` if not provided.
+        Path to a SentencePiece ``.model`` file to turn ids into text with, for a
+        checkpoint that ships without one or with the wrong one.  Its piece ids
+        have to be the ids the checkpoint emits, as in an icefall BPE checkpoint.
+        Where the checkpoint's own tokenizer says they are not (WeNet's
+        ``units.txt``, Whisper's vocabulary), that one decodes and a warning says so.
     unit_table : str, optional
-        Path to a ``units.txt`` vocabulary file used as a fallback when
-        SentencePiece is unavailable.  Auto-detected from ``ckpt_dir``.
+        Path to a ``units.txt`` vocabulary file to turn ids into text with, in
+        place of the checkpoint's own tokenizer.  Filled with the one found in
+        ``ckpt_dir``, which serves a checkpoint that declares no tokenizer.
     """
 
     ckpt_dir: str = ""
@@ -756,9 +760,7 @@ class EngineConfig:
         # class default; setting the default is indistinguishable from omission.
         self._audio_scale_explicit = self.audio_scale != 32768.0
         self._feature_config_explicit = self.feature_config is not None
-        self._tokenizer_paths_explicit = (
-            self.sentencepiece_model is not None or self.unit_table is not None
-        )
+        self._unit_table_explicit = self.unit_table is not None
         if self.feature_config is None:
             self.feature_config = FeatureConfig(dither=0.0)
         # ``ctc_decoder_config`` / ``wfst_decoder_config`` are deliberately left
@@ -869,16 +871,13 @@ class EngineConfig:
                     f"({self.max_batch_size}), got {buckets}"
                 )
             self.offline_graph_batch_buckets = buckets
-        # Auto-detect SentencePiece model and unit table from checkpoint dir.
+        # Auto-detect the unit table from checkpoint dir.
         # Deprecated fallback: when the checkpoint conversion emits a
         # TokenizerSpec (WeNet / icefall / native all do), the engine builds the
-        # tokenizer from the spec and these sniffed paths are ignored.
+        # tokenizer from the spec and the sniffed path is ignored.
+        # A ``*.model`` is not looked for: ``sentencepiece_model`` decodes, so it
+        # holds only what the caller named.
         if self.ckpt_dir and os.path.isdir(self.ckpt_dir):
-            if self.sentencepiece_model is None:
-                for fname in os.listdir(self.ckpt_dir):
-                    if fname.endswith(".model"):
-                        self.sentencepiece_model = os.path.join(self.ckpt_dir, fname)
-                        break
             if self.unit_table is None:
                 for fname in ("units.txt", "words.txt"):
                     candidate = os.path.join(self.ckpt_dir, fname)

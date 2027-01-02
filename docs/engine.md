@@ -75,7 +75,7 @@ other mode raises `ValueError`.
 | File | Class | Role |
 |------|-------|------|
 | `engine.py` | `ASREngine` | Top-level façade.  Owns one of each subsystem and the step loop.  Use `transcribe(...)` for streaming and `transcribe_offline(...)` for batch. |
-| `config.py` | `EngineConfig` | Unified dataclass aggregating model / cache / feature / decoding / detokenization settings. Auto-detects SentencePiece model and `units.txt`. |
+| `config.py` | `EngineConfig` | Unified dataclass aggregating model / cache / feature / decoding / detokenization settings. Finds the `units.txt` in `ckpt_dir`. |
 | `config_rules.py` | `Rule` | The type and range of every `EngineConfig` field, checked when a config is built. |
 | `request.py` | `Request`, `DecodingOptions`, `RequestOutput`, `RequestState` | Single-request representation, per-request decoding options, output container, lifecycle enum (`WAITING → RUNNING → FINISHED`). |
 | `scheduler.py` | `Scheduler`, `SchedulerOutput` | Dynamic-batching admission control, length bucketing, and offline micro-batch partition (`split_offline_batch`: count/preferred, padded-frame, or sequence-packed). See `scheduler.md`. |
@@ -619,7 +619,7 @@ lever is then the *per-stream* ceiling, not the pool size.
 | `rescoring_reverse_weight` | `None` | Attention rescoring: weight of the right-to-left decoder. `None` uses the checkpoint's trained weight; `0` skips the reverse pass. |
 | `transducer_max_sym_per_frame` | 10 | Transducer: non-blank tokens one encoder frame may emit. |
 | `unit_table` | `None` | Unit table to turn ids into text with. `None` uses the checkpoint's `TokenizerSpec`, else the `units.txt` / `words.txt` found in `ckpt_dir`. |
-| `sentencepiece_model` | `None` | Filled with a `*.model` found in `ckpt_dir`; nothing decodes with it. Leave it unset: setting it turns the checkpoint's own tokenizer off, and where no `units.txt` / `words.txt` is found the transcript is then the raw ids (`15 37 14 ...`). |
+| `sentencepiece_model` | `None` | SentencePiece `.model` to turn ids into text with, for a checkpoint that ships without one or with the wrong one. Its piece ids have to be the ids the checkpoint emits. Where the checkpoint's own tokenizer says they are not, as WeNet's `units.txt` and Whisper's vocabulary do, that one decodes and a warning says so. A file that cannot be loaded stops the engine. |
 
 `ctc_decoder_config`, `wfst_decoder_config`, `fst_path`, the two `rescoring_*` fields,
 `transducer_max_sym_per_frame`, `max_new_tokens` and `llm_prompt` are aliases of

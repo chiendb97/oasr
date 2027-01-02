@@ -11,7 +11,9 @@ the directory.
 
 from __future__ import annotations
 
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+import os
+import re
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 from .base import DEFAULT_SPECIAL_IDS, TokenizerSpec, WindowedIncrementalTokenizer
 from .registry import register_tokenizer
@@ -36,17 +38,36 @@ class SentencePieceTokenizer(WindowedIncrementalTokenizer):
                 "sentencepiece is required for TokenizerSpec(kind='sentencepiece'); "
                 "install it with `pip install oasr-server[tokenizers]` or `pip install sentencepiece`"
             ) from exc
+        if os.path.isdir(model_path):  # SentencePiece would end the process, not raise
+            raise IsADirectoryError(f"{model_path} is a directory, not a SentencePiece model")
         self._sp = spm.SentencePieceProcessor()
         self._sp.Load(model_path)
-        self._special_ids = DEFAULT_SPECIAL_IDS if special_ids is None else special_ids
         # Fixed for the model's lifetime, and read on every decode().
         self._vocab_size = int(self._sp.GetPieceSize())
+        self._special_ids = self._markers() if special_ids is None else special_ids
         self._closes_bos: Dict[int, bool] = {}
         self._primer, self._probe = self._leading_space_pieces()
 
     @classmethod
     def from_spec(cls, spec: TokenizerSpec) -> "SentencePieceTokenizer":
-        return cls(spec.files["model"], special_ids=spec.special_ids())
+        declared = spec.options.get("special_ids") is not None
+        return cls(spec.files["model"], special_ids=spec.special_ids() if declared else None)
+
+    def _markers(self) -> FrozenSet[int]:
+        """The default special ids, less those that are text in this model.
+
+        icefall has ``<blk>``, ``<sos/eos>`` and ``<unk>`` at 0 to 2.  NeMo has
+        only ``<unk>``, at 0, and dropping its 1 and 2 took letters out of words.
+        """
+        sp = self._sp
+        return frozenset(
+            i
+            for i in DEFAULT_SPECIAL_IDS
+            if i >= self._vocab_size
+            or sp.IsControl(i)
+            or sp.IsUnknown(i)
+            or re.fullmatch("<.+>", sp.IdToPiece(i))
+        )
 
     @property
     def vocab_size(self) -> int:
@@ -67,6 +88,22 @@ class SentencePieceTokenizer(WindowedIncrementalTokenizer):
 
     def encode(self, text: str) -> List[int]:
         return list(self._sp.EncodeAsIds(text))
+
+    def first_difference(self, table: Mapping[int, str]) -> Optional[Tuple[int, str, str]]:
+        """``(id, the table's piece, this model's piece)`` where the two first disagree.
+
+        ``None`` means *table* numbers its pieces as this model does, so the
+        model can decode what the table decodes.  Special ids are left out: a
+        table spells them its own way (``<blank>`` for ``<blk>``).  So are ids
+        past the model's last piece, such as icefall's ``#0`` and ``#1``.
+        """
+        for i in sorted(table):
+            if i in self._special_ids or not 0 <= i < self._vocab_size:
+                continue
+            piece = self._sp.IdToPiece(i)
+            if piece != table[i]:
+                return i, table[i], piece
+        return None
 
     # ------------------------------------------------------------------
     # The one coupling a window cannot see: the leading-space rule

@@ -15,6 +15,7 @@ Pure Python -- no GPU, no checkpoint.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 
 import pytest
@@ -54,13 +55,15 @@ class TestEngineConfig:
         # decoding_window = (16 - 1) * 4 + 6 + 1 = 67
         assert cfg.decoding_window == 67
 
-    def test_autodetect_sentencepiece(self, ckpt_dir: str):
+    def test_a_model_found_in_the_directory_is_not_one_that_was_named(self, tmp_path):
+        """The engine decodes with the model named, so a config names none by itself, nor
+        in a copy, where a value that was found would pass for one that was given."""
         from oasr.engine.config import EngineConfig
 
-        cfg = EngineConfig(ckpt_dir=ckpt_dir)
-        assert cfg.sentencepiece_model is not None
-        assert cfg.sentencepiece_model.endswith(".model")
-        assert os.path.exists(cfg.sentencepiece_model)
+        (tmp_path / "train_unigram5000.model").touch()
+        cfg = EngineConfig(ckpt_dir=str(tmp_path))
+        assert cfg.sentencepiece_model is None
+        assert dataclasses.replace(cfg, max_batch_size=2).sentencepiece_model is None
 
     def test_autodetect_unit_table(self, ckpt_dir: str):
         from oasr.engine.config import EngineConfig

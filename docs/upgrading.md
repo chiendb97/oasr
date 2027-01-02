@@ -188,6 +188,21 @@ them raises `TypeError` or `ValueError` naming the field, before the model
 loads. Code that built a configuration with a wrong-typed value and never hit
 the path that read it now fails at construction.
 
+### `EngineConfig.sentencepiece_model` is used
+
+The engine decodes with the file it names
+([engine](engine.md#decoding-and-detokenization)). Nothing read it before, and
+setting it turned the checkpoint's own tokenizer off: without a `units.txt` in the
+directory the transcript was the token ids.
+
+- A file that cannot be loaded now stops the engine. It used to go unnoticed.
+- It decodes only ids that are SentencePiece pieces. A WeNet checkpoint's are those of
+  its `units.txt`, and Whisper, Paraformer, Nemotron and Qwen2-Audio have vocabularies of
+  their own. These keep their own tokenizer and the engine logs a warning: remove the
+  setting.
+- The field is no longer filled with a `*.model` found in `ckpt_dir`. It is `None`
+  unless it was set.
+
 ### `long_form_overlap_seconds` is deprecated
 
 `EngineConfig.long_form_overlap_seconds` and `--long-form-overlap-seconds` are
