@@ -45,6 +45,8 @@ tower = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
-# A WebSocket client through the router.  A later release than the one axum's
-# `ws` feature is built on, so a test build carries both.
+# A WebSocket through the router: the replica's end, and the client's.  The
+# client is a later release than the one axum's `ws` feature is built on, so a
+# test build carries both.
+axum = { workspace = true, features = ["ws"] }
 tokio-tungstenite = "0.30"

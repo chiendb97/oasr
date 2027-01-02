@@ -24,6 +24,11 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 # Names `Frame` and `SizeHint` for a body wrapper; already in the build via axum.
 http-body = "1"
+# The WebSocket under `/v1/realtime`, on a connection the route can still read
+# after it has refused a message (`websocket.rs`).
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tokio-tungstenite = "0.24"
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -34,7 +39,3 @@ metrics-exporter-prometheus = { workspace = true }
 # `ServiceExt::oneshot` drives the assembled Router without binding a socket.
 tower = { workspace = true }
 tokio = { workspace = true }
-# A WebSocket client for `/v1/realtime`, whose bounds live on the socket rather
-# than the request.  A later release than the one axum's `ws` feature is built
-# on, so a test build carries both.
-tokio-tungstenite = "0.30"

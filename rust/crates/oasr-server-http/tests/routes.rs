@@ -1353,6 +1353,36 @@ async fn a_websocket_may_present_the_key_as_a_subprotocol() {
     assert_ne!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// What is no WebSocket handshake is refused as any other bad request is.
+#[tokio::test]
+async fn a_realtime_session_opens_with_a_websocket_handshake() {
+    let handshake = [
+        (header::CONNECTION, "keep-alive, Upgrade"),
+        (header::UPGRADE, "websocket"),
+        (header::SEC_WEBSOCKET_VERSION, "13"),
+        (header::SEC_WEBSOCKET_KEY, "AAAAAAAAAAAAAAAAAAAAAA=="),
+    ];
+    let ask = |method: &str, without: Option<usize>| {
+        let mut request = Request::builder().method(method).uri("/v1/realtime");
+        for (i, (name, value)) in handshake.iter().enumerate() {
+            if without != Some(i) {
+                request = request.header(name, *value);
+            }
+        }
+        request.body(Body::empty()).unwrap()
+    };
+    let router = || build_router(state(ServiceMode::Streaming, &[]), RouterLimits::default());
+    for (i, (name, _)) in handshake.iter().enumerate() {
+        let (status, body) = send(router(), ask("GET", Some(i))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "without {name}: {body}");
+    }
+    let (status, _) = send(router(), ask("HEAD", None)).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    // A handshake with nothing missing, on no connection that could be upgraded.
+    let (status, body) = send(router(), ask("GET", None)).await;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "{body}");
+}
+
 #[tokio::test]
 async fn an_upload_without_the_key_is_refused_unread() {
     let (body, polled) = unread_body(512 * 1024);

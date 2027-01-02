@@ -485,7 +485,8 @@ class AsyncOASRClient(_BaseClient):
         """Stream audio to ``/v1/realtime`` and yield transcript updates.
 
         ``chunks`` yields raw PCM in ``encoding`` at ``sample_rate``; they are
-        sent as **binary** frames, which skips base64's ~33% inflation.
+        sent as **binary** frames, which skips base64's ~33% inflation.  The
+        server takes at most 16 MiB in one: 8.7 minutes of 16-bit audio at 16 kHz.
 
         Each utterance ends with one event whose ``is_final`` is ``True``.  A
         server started with ``--vad-mode endpoint`` ends one at every pause; any

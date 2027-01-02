@@ -477,6 +477,12 @@ stream opens at the first audio rather than at the handshake, and
 or gets no transcription event after it, with an `error` event. An offline
 session's buffered audio is capped by `--max-audio-seconds`.
 
+**One message holds at most 16 MiB**: 8.7 minutes of 16-bit audio at 16 kHz as a
+binary frame, 6.5 minutes as base64. (A client that splits it into several
+WebSocket frames may send 64 MiB.) One over the limit ends the session with an
+`error` event, which gives its size and the limit, and the close code `1009`. Send
+a long recording in smaller messages; a session takes any number of them.
+
 **Browsers need CORS**, which is off by default:
 
 ```bash
@@ -1628,7 +1634,7 @@ had written down.
 
 | Flag | Default | What it bounds |
 |---|---|---|
-| `--max-audio-mib` | `256` | Largest audio payload per request. Drives **both** the HTTP body cap (including the multipart routes) and gRPC's `max_decoding_message_size`. One number, because tonic's undeclared 4 MiB default against HTTP's 256 MiB meant the same ~2-minute clip was accepted on REST and rejected on the surface this doc recommends for offline throughput — and axum's own 2 MiB multipart default would have reintroduced exactly that asymmetry on the upload routes. |
+| `--max-audio-mib` | `256` | Largest audio payload per request. Drives **both** the HTTP body cap (including the multipart routes) and gRPC's `max_decoding_message_size`. One number, because tonic's undeclared 4 MiB default against HTTP's 256 MiB meant the same ~2-minute clip was accepted on REST and rejected on the surface this doc recommends for offline throughput — and axum's own 2 MiB multipart default would have reintroduced exactly that asymmetry on the upload routes. A `/v1/realtime` message is not held to it: its limit is fixed, at [16 MiB](#get-v1realtime-websocket). |
 | `--max-buffered-audio-mib` | `4096` | Most audio the server holds **at once**, across every request: uploads being received plus decoded waveforms waiting for the engine. `--max-audio-mib` and `--max-audio-seconds` bound one request; without this one their product was the bound (256 requests of 256 MiB uploaded and 0.9 GiB decoded each). An upload reserves its `Content-Length` before its body is read, and a request that does not fit is answered `503` with `Retry-After: 1` (gRPC: `RESOURCE_EXHAUSTED`) rather than read, decoded and then refused. A compressed upload's waveform is reserved from an estimate and corrected once decoded. One request larger than the whole budget is still served, alone. Audio that an offline engine's `/v1/realtime` sessions and gRPC streams buffer until their commit or half-close is not counted. `0` disables. |
 | `--max-audio-seconds` | `14400` (4 h) | Longest **decoded** waveform. A separate bound because a compressed container breaks the relationship between body bytes and audio seconds: a few MiB of MP3 is hours of waveform, allocated before anything could notice. Exceeding it is refused (see [Audio formats](#audio-formats)), never a truncated transcript. `0` disables. |
 | `--max-concurrent-decodes` | the CPU count | Unary requests decoding and resampling their audio at once, shared by both listeners; the rest wait for a slot. Decodes run on tokio's blocking pool rather than the async workers, so the bound is on CPU and on resident waveforms -- a decode holds its audio at the model's rate, and a WAV or raw-PCM one at the source rate too, until it finishes. Short raw PCM (or mono 16-bit / float WAV) at the model's rate bypasses the pool (see above). A decoder that panics on some input fails that request with `500` / `INTERNAL`. Minimum `1`. |

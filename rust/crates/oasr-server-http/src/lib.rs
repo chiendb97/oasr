@@ -29,6 +29,7 @@ pub mod realtime;
 pub mod recognize;
 pub mod router;
 pub mod segments;
+mod websocket;
 
 pub use realtime::SessionTracker;
 pub use router::{build_router, AppState, RouterLimits, ServiceMode};
