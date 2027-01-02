@@ -7,6 +7,8 @@
 # whisper_w8a8_sq_conv) -- high entropy, not a credential.
 # generic-api-key on docs/quantization.md: "... bytes per token, 163,840 ->",
 # a KV-cache size in a table.
+# generic-api-key on tests/benchmarks/test_benchmark_redact.py: the made-up key
+# that the test looks for in the benchmarks' result files.
 310443a37c71035897f2a7fefca2be984741827f:ci/wer-reference.json:generic-api-key:288
 310443a37c71035897f2a7fefca2be984741827f:ci/wer-reference.json:generic-api-key:328
 310443a37c71035897f2a7fefca2be984741827f:docs/quantization.md:generic-api-key:296
@@ -15,3 +17,4 @@
 513ef334890c79be0ae85a1e341d39b11d1d4ea6:docs/quantization.md:generic-api-key:296
 cc27e3cd79be77da894b1174b285998137065983:ci/wer-reference.json:generic-api-key:446
 e8821c74b675a49c14be2c1b191ef52ca871766c:ci/wer-reference.json:generic-api-key:446
+32ebb8d79ba46d936393813199fcd15336ac75a0:tests/benchmarks/test_benchmark_redact.py:generic-api-key:19
