@@ -118,6 +118,14 @@ Against any other server there is one final event, as before, unless the recordi
 is longer than the server's cache for a stream holds: it then has
 `finish_reason="length"`, and the rest follows as utterances of its own.
 
+### The Python client's `stream()` raises `OASRClientError`
+
+When the server could not be reached, refused the session or was lost,
+`AsyncOASRClient.stream()` let the error underneath out: `ConnectionRefusedError`,
+`TimeoutError`, or an exception of the `websockets` package. It now raises
+`OASRClientError`, as `transcribe()` does. Code that caught the others has to catch
+this one. An exception raised by the audio source still comes through unchanged.
+
 ### `import oasr` no longer initializes CUDA
 
 The package used to query the first GPU through `torch.cuda` while it was being

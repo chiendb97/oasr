@@ -506,6 +506,25 @@ class TestRealtimeStreaming:
 
         return asyncio.run(go())
 
+    @staticmethod
+    def _raw(peer, consume):
+        """As ``_session``, for a server that does what ``websockets`` never would:
+        ``peer(reader, writer)`` is its end of a plain connection."""
+        import asyncio
+
+        async def go():
+            async with await asyncio.start_server(peer, "127.0.0.1", 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                return await asyncio.wait_for(
+                    consume(AsyncOASRClient(f"http://127.0.0.1:{port}")), 10
+                )
+
+        return asyncio.run(go())
+
+    @staticmethod
+    async def _one_chunk(client):
+        return [e async for e in client.stream([b"\x00\x01"])]
+
     def test_a_revision_replaces_the_transcript(self):
         """A partial that revises the transcript has no increment: the server
         sends the corrected text as ``text``, including a revision to nothing."""
@@ -621,6 +640,152 @@ class TestRealtimeStreaming:
 
         with pytest.raises(ValueError, match="microphone unplugged"):
             self._session(handler, consume)
+
+    @pytest.mark.parametrize("gone", [False, True])
+    @pytest.mark.parametrize("relayed", [False, True])
+    def test_an_error_of_the_source_is_not_a_lost_connection(self, relayed, gone):
+        """One from a device, or from another WebSocket that the source relays, is of
+        a kind that the client's own socket raises.  That socket is closed because of
+        it, and a server that is gone by then does not answer the close."""
+        import asyncio
+
+        exceptions = pytest.importorskip("websockets.exceptions")
+        error = exceptions.ConnectionClosedError(None, None) if relayed else OSError("unplugged")
+        heard, failed = asyncio.Event(), asyncio.Event()
+
+        async def handler(ws):
+            async for message in ws:
+                if isinstance(message, bytes):
+                    heard.set()
+                    if gone:
+                        await failed.wait()
+                        ws.transport.abort()
+                        return
+
+        async def consume(client):
+            async def source():
+                yield b"\x00\x01" * 40
+                await asyncio.wait_for(heard.wait(), 5)
+                failed.set()
+                raise error
+
+            return [e async for e in client.stream(source())]
+
+        with pytest.raises(type(error)) as raised:
+            self._session(handler, consume)
+        assert raised.value is error
+
+    def test_a_server_that_is_not_there_raises(self):
+        """``ConnectionRefusedError`` and the exceptions of ``websockets`` went past
+        an ``except OASRClientError``, which is what the other calls raise."""
+        import asyncio
+
+        pytest.importorskip("websockets")
+        with pytest.raises(OASRClientError, match="could not reach") as exc:
+            # Port 1 is reserved and never listening.
+            asyncio.run(self._one_chunk(AsyncOASRClient("http://127.0.0.1:1")))
+        assert exc.value.status is None, "a transport failure has no HTTP status"
+
+    @pytest.mark.parametrize("answer", [b"", b"220 mail.example ESMTP\r\n\r\n", None])
+    def test_a_server_that_opens_no_session_raises(self, monkeypatch, answer):
+        """It hangs up, it is no HTTP server, or (``None``) it never says anything."""
+        import functools
+
+        websockets = pytest.importorskip("websockets")
+        impatient = functools.partial(websockets.connect, open_timeout=0.2)
+        monkeypatch.setattr(websockets, "connect", impatient)
+
+        async def peer(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            if answer is None:
+                await reader.read()  # until the client gives up
+            else:
+                writer.write(answer)
+            writer.close()
+
+        with pytest.raises(OASRClientError, match=r"could not reach \S+: \S") as exc:
+            self._raw(peer, self._one_chunk)
+        assert exc.value.status is None
+
+    def test_a_refused_session_raises_what_the_server_said(self):
+        """A wrong key, or no session free: the error an upload gets for the same.
+        A proxy on the way may have added a request id of its own."""
+        websockets = pytest.importorskip("websockets")
+        body = json.dumps({"error": {"message": "Incorrect API key provided."}}).encode()
+
+        async def refuse(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(
+                b"HTTP/1.1 401 Unauthorized\r\nx-request-id: one\r\nx-request-id: two\r\n"
+                b"content-length: %d\r\n\r\n%s" % (len(body), body)
+            )
+            writer.close()
+
+        with pytest.raises(OASRClientError, match="server returned 401") as exc:
+            self._raw(refuse, self._one_chunk)
+        assert exc.value.status == 401
+        assert exc.value.request_id == "one, two"
+        if "legacy" not in websockets.connect.__module__:  # which drops the body
+            assert "Incorrect API key provided." in str(exc.value)
+
+    def test_what_a_server_says_before_it_closes_is_read(self):
+        """Even if it all comes with the answer to the handshake.  The client's first
+        send then finds the socket closed, and the reason was never looked at."""
+        import base64
+        import hashlib
+
+        pytest.importorskip("websockets")
+        said = json.dumps({"type": "error", "error": {"message": "the engine is gone"}}).encode()
+        frames = bytes([0x81, len(said)]) + said + b"\x88\x02" + (1011).to_bytes(2, "big")
+
+        async def peer(reader, writer):
+            request = await reader.readuntil(b"\r\n\r\n")
+            nonce = re.search(rb"(?i)sec-websocket-key: (\S+)", request)[1]
+            digest = hashlib.sha1(nonce + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
+            writer.write(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                b"Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n%s"
+                % (base64.b64encode(digest), frames)
+            )
+            writer.close()
+
+        with pytest.raises(OASRClientError, match="the engine is gone"):
+            self._raw(peer, self._one_chunk)
+
+    @pytest.mark.parametrize("all_sent", [False, True])
+    def test_a_lost_connection_raises(self, all_sent):
+        """A server that is killed closes nothing: an utterance came back, and what
+        was said after it, or what the commit still had to bring, did not."""
+        import asyncio
+
+        heard = asyncio.Event()
+
+        async def handler(ws):
+            async for message in ws:
+                kind = "audio" if isinstance(message, bytes) else json.loads(message)["type"]
+                if kind == ("input_audio_buffer.commit" if all_sent else "audio"):
+                    await ws.send(_completed("one"))
+                    await asyncio.wait_for(heard.wait(), 5)
+                    ws.transport.abort()
+                    return
+
+        events = []
+
+        async def consume(client):
+            async def audio():
+                yield b"\x00\x01" * 40
+                while not all_sent:
+                    await asyncio.sleep(0.01)
+                    yield b"\x00\x01" * 40
+
+            async for e in client.stream(audio()):
+                events.append((e.text, e.is_final))
+                heard.set()
+
+        with pytest.raises(OASRClientError, match="lost the connection") as exc:
+            self._session(handler, consume)
+        assert exc.value.status is None
+        assert events == [("one", True)]
 
     def test_a_session_closed_without_a_final_raises(self):
         """The iterator ending normally means the final arrived; a session the
@@ -837,7 +1002,7 @@ class TestRealtimeStreaming:
                 if closed:
                     break
                 await asyncio.sleep(0.02)
-            return closed
+            return list(closed)  # not `closed`: the stub closes what is left when it stops
 
         assert self._session(handler, consume) == [True], "the socket outlived the caller"
 

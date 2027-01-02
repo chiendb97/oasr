@@ -157,6 +157,12 @@ every pause. Any other takes all the audio for one, up to
 `finish_reason="length"`, and the rest follows as the next. To stop after the first
 utterance, leave the loop at its final event.
 
+`stream` raises `OASRClientError`, as the other calls do, when the server cannot be
+reached, when it refuses the session, and when the connection is lost before all of
+the audio is transcribed. `status` is the HTTP status of a refusal, `401` for a wrong
+key or `503` from a server that is full, and `None` otherwise. An exception that
+`chunks` raises comes through unchanged.
+
 Both clients need the `serving` extra (`pip install "oasr-server[serving]"`).
 
 An existing **OpenAI client** works too — see

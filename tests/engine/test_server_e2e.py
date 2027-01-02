@@ -1395,6 +1395,28 @@ class TestAServerWithAnApiKey:
             OASRClient(locked.http, api_key="not-the-key").transcribe(audio)
         assert refused.value.status == 401
 
+    def test_the_first_party_client_presents_it_for_a_live_session(
+        self, locked: _Server, pcm: Tuple[bytes, int]
+    ) -> None:
+        """Refused at the handshake, where the client's caller got an exception of
+        ``websockets`` that had the status and not the reason."""
+        pytest.importorskip("websockets")
+        import asyncio
+
+        from oasr.client import AsyncOASRClient, OASRClientError
+
+        samples, rate = pcm
+
+        async def said(key: str) -> str:
+            events = AsyncOASRClient(locked.http, api_key=key).stream([samples], sample_rate=rate)
+            return " ".join([e.text async for e in events if e.is_final])
+
+        assert len(_words(asyncio.run(said(KEY)))) >= 8
+        with pytest.raises(OASRClientError, match="(?i)api key") as refused:
+            asyncio.run(said("not-the-key"))
+        assert refused.value.status == 401
+        assert refused.value.request_id
+
     def test_a_realtime_session_is_refused_at_the_handshake(
         self, locked: _Server, pcm: Tuple[bytes, int]
     ) -> None:
