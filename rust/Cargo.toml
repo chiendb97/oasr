@@ -80,7 +80,7 @@ tonic = "0.12"
 tonic-health = "0.12"
 prost = "0.13"
 prost-types = "0.13"
-tonic-build = "0.12"
+tonic-build = "0.14"
 hyper = { version = "1", features = ["full"] }
 # The launcher's router (`oasr-serve`, `--gpus`): hyper's pooled client and its
 # graceful server.  All three are already in the build under axum and tonic.
