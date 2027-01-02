@@ -753,7 +753,7 @@ engine = ASREngine(EngineConfig(
 | Situation | Behaviour |
 |-----------|-----------|
 | `feed_chunk` for unknown / finalised id | `KeyError` from `Scheduler.find_request → None`. |
-| A stream fills its share of the paged pool | With unlimited history, the backend marks it `cache_exhausted` before its next forward, and the executor finalizes it with the transcript so far and `finish_reason="length"`. The share is `min(max_blocks_per_seq, max_num_blocks // max_batch_size)` blocks ([§6.1](#61-vram-aware-capacity-sizing)). `recycle_streaming_history=True` drops the stream's oldest block instead. With a bounded history (`num_left_chunks >= 0`) the oldest block is always recycled, and `CacheConfig` refuses at construction a pool that cannot hold every stream's window. |
+| A stream fills its share of the paged pool | With unlimited history, the backend marks it `cache_exhausted` before its next forward, and the executor finalizes it with the transcript so far, `finish_reason="length"`, and the place it stopped at in `audio_read`. `ASREngine.max_stream_seconds` is where that will be. Audio fed past it can go into a new stream, which is what `/v1/realtime` does. The share is `min(max_blocks_per_seq, max_num_blocks // max_batch_size)` blocks ([§6.1](#61-vram-aware-capacity-sizing)). `recycle_streaming_history=True` drops the stream's oldest block instead. With a bounded history (`num_left_chunks >= 0`) the oldest block is always recycled, and `CacheConfig` refuses at construction a pool that cannot hold every stream's window. |
 | A stream ends with less than one window of audio left | The closing silence (`finalize_silence_pad`) fills the window, so it is forwarded like any other; a tail of that silence shorter than a window is skipped. With the padding off, `_forward_single` forwards the short window as it is, and drops one shorter than the encoder's minimum (`right_context + 1` frames; a whole window for an encoder that declares its geometry). |
 | Less than one window buffered, more audio to come | The stream is not forwarded in this step; it waits for more audio. |
 | First chunk of a paged stream | Admission has zeroed the stream's row of the persistent `block_table` and `cache_seqlens` and its slot of the convolution cache, so the first forward needs no special case. |
@@ -1413,4 +1413,7 @@ engine.abort_request(rid)
 # observability
 engine.num_running    # int
 engine.num_waiting    # int
+
+# how much audio one stream can take, in seconds; None when nothing limits it
+engine.max_stream_seconds
 ```

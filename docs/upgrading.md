@@ -99,6 +99,12 @@ against the earlier one-turn protocol needs to read
 [serving.md](serving.md#get-v1realtime-websocket) again; LiveKit's and
 Pipecat's OpenAI clients connect unchanged.
 
+One commit can be answered by several `completed` events. A streaming engine ends a
+turn where its cache for the stream is full, 328 s into it at most by default, and
+the audio sent past that place used to be lost. It is now the next turn. Each turn
+cut there says `"finish_reason":"length"`, and the whole transcript is the text of
+all of them.
+
 ### The Python client's `stream()` returns every utterance
 
 On a server started with `--vad-mode endpoint`, `AsyncOASRClient.stream()` ended
@@ -108,9 +114,9 @@ until the audio has ended, with one `is_final` event for each utterance.
 - The whole transcript is the text of all the final events, not of the last one.
 - Code that wants the first utterance only leaves the loop at its final event.
 
-Against any other server there is one final event, as before. If a limit cut that
-transcript short (`finish_reason="length"`), what is said after the cut now
-follows as an utterance of its own.
+Against any other server there is one final event, as before, unless the recording
+is longer than the server's cache for a stream holds: it then has
+`finish_reason="length"`, and the rest follows as utterances of its own.
 
 ### `import oasr` no longer initializes CUDA
 

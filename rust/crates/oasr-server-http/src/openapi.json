@@ -1128,6 +1128,13 @@
                 ],
                 "description": "What the engine does with voice activity. Under `endpoint` it ends a stream when its speaker stops."
               },
+              "max_stream_seconds": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "How much audio one stream can take, in seconds, before its cache is full and the engine ends it there. Null when nothing limits it, and in offline mode."
+              },
               "sample_rate": {
                 "type": "integer"
               },

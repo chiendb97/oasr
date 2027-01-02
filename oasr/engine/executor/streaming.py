@@ -307,6 +307,14 @@ class StreamingExecutor(Executor):
             return 0.0
         return float(fc.frame_shift_ms) / 1000.0 * max(1, int(getattr(fc, "lfr_n", 1) or 1))
 
+    @property
+    def max_stream_seconds(self) -> Optional[float]:
+        """Where ``cache_exhausted`` ends a stream, on the clock of :meth:`_note_audio_read`."""
+        chunks = self._mr.streaming_backend.max_stream_chunks
+        if chunks is None:
+            return None
+        return chunks * self._mr.stride * self._input_frame_seconds
+
     def _gate(self, ready: List[Request], outputs: List[RequestOutput]) -> List[Request]:
         """Drop the encoder windows the detector says are silence.
 

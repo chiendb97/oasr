@@ -636,9 +636,9 @@ population of independent clients would.
 A session is one recording, however many utterances the backend finds in it.
 Its transcript is all of them, joined by spaces, and every event carries that
 transcript so far. Only the last utterance brings the final result; the
-transcripts of the earlier ones are recorded as partial results. In process, an
-engine with `vad={mode: endpoint}` ends a request at each pause, and the session
-sends the audio after it in a new one.
+transcripts of the earlier ones are recorded as partial results. In process, the
+engine ends a request at each pause with `vad={mode: endpoint}`, and wherever its
+cache for the stream is full; the session sends the audio after it in a new one.
 
 | Metric | Definition |
 |---|---|

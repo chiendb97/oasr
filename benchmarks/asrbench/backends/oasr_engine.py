@@ -223,11 +223,12 @@ def _fallbacks_by_reason(snap: Dict[str, Any]) -> Dict[str, float]:
 
 
 class _EngineStream(StreamSession):
-    """One recording: an engine request, and another behind each endpoint.
+    """One recording: an engine request, and another behind each that ends early.
 
-    An engine with ``vad={mode: endpoint}`` ends a request at the pause after an
-    utterance and reads no further.  The audio past that place goes into a new
-    request, which is what ``/v1/realtime`` does with it.
+    The engine ends a request at the pause after an utterance, with
+    ``vad={mode: endpoint}``, or where its cache for the stream is full, and
+    reads no further.  The audio past that place goes into a new request, which
+    is what ``/v1/realtime`` does with it.
     """
 
     def __init__(self, backend: "OasrEngineBackend", decoding: Optional[Dict[str, Any]]) -> None:
@@ -256,7 +257,7 @@ class _EngineStream(StreamSession):
         self.backend.pump.kick()
 
     def request_over(self, out: Any, t: float) -> None:
-        """Take a finished request's transcript, and go on if an endpoint finished it."""
+        """Take a finished request's transcript, and go on if the engine ended it early."""
         import torch
 
         self.utterances.append(out.text or "")
@@ -265,7 +266,7 @@ class _EngineStream(StreamSession):
             word["end"] += self.start_s
             self.words.append(word)
         rest = None
-        if out.endpoint_reason:
+        if out.endpoint_reason or out.finish_reason == "length":
             rest = torch.cat(self.audio)[round(out.audio_read * self.backend.sample_rate) :]
         if rest is None or (self.all_sent and not len(rest)):
             self.push(StreamEvent("final", t, self.transcript(), self.words or None))

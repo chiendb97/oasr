@@ -530,6 +530,10 @@ pub struct ModelInfo {
     /// it ends a stream when its speaker stops, asked to or not.
     #[serde(default)]
     pub vad_mode: Option<String>,
+    /// How much audio, in seconds, one stream can take before its cache is full
+    /// and the engine ends it there; `null` when nothing limits it.
+    #[serde(default)]
+    pub max_stream_seconds: Option<f64>,
 }
 
 impl ModelInfo {

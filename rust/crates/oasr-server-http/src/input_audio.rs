@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What a realtime session holds of its client's audio.
 //!
-//! An engine that ends a turn itself ends it at a place in the audio, and a
-//! client that sends faster than real time has sent more by then.  The engine
-//! forgets a request with its final, so everything it had been given past that
-//! place was lost: a recording sent at once lost all but its first utterance.
+//! An engine may end a turn before the client does: at a pause, or where its
+//! cache for the stream is full.  Either is a place in the audio, and a client
+//! that sends faster than real time has sent more by then.  The engine forgets a
+//! request with its final, so everything it had been given past that place was
+//! lost: a recording sent at once lost all but its first utterance, or all that
+//! did not fit in the cache.
 //!
 //! So the session keeps its own copy of what the engine has not said it read,
 //! and the next turn begins with it.  The turns are then the same whatever the
@@ -20,7 +22,8 @@ use oasr_metrics as om;
 use tokio::time::Instant;
 use tracing::warn;
 
-/// How far past what the engine has read a turn's audio is sent, to begin with.
+/// How far past what the engine has read, or is sure to read, a turn's audio is
+/// sent, to begin with.
 ///
 /// Many encoder windows, so an engine is never left waiting for audio that is
 /// here; and not the whole of a long recording, because what was sent past the
@@ -110,11 +113,12 @@ pub(crate) struct InputAudio {
 
     /// Where the open turn began.
     turn_start: u64,
-    /// The engine may end the open turn before its audio does.
-    engine_ends: bool,
+    /// The first place the engine may end the open turn at before its audio
+    /// does, if it may.
+    may_end: Option<u64>,
     /// The engine has been handed the end of the turn's audio.
     closed: bool,
-    /// How many samples `sent` may hold.
+    /// How many samples past what it has read, or is sure to, the engine is sent.
     ahead: usize,
     /// When the engine last said it had read more, or was sent further ahead.
     progress_at: Instant,
@@ -130,7 +134,7 @@ impl InputAudio {
             position: 0,
             committed: false,
             turn_start: 0,
-            engine_ends: false,
+            may_end: None,
             closed: false,
             ahead: 0,
             progress_at: Instant::now(),
@@ -216,19 +220,32 @@ impl InputAudio {
 
     /// Open a turn at the first sample held.
     ///
-    /// `engine_ends`: the engine may end the turn by itself.  If not, it lasts
-    /// until the client's commit, so its audio is the engine's once handed over
-    /// and nothing of it is kept here.
-    pub(crate) fn begin_turn(&mut self, engine_ends: bool) {
+    /// `may_end_after`: the seconds of it the engine reads before it may end it
+    /// by itself: none for one that ends turns at a pause, all that fits in its
+    /// cache for one that only runs out of that.  `None` if it never does: the
+    /// turn lasts until the client's commit, so its audio is the engine's once
+    /// handed over and nothing of it is kept here.
+    pub(crate) fn begin_turn(&mut self, may_end_after: Option<f64>) {
         self.turn_start = self.position;
-        self.engine_ends = engine_ends;
+        self.may_end = may_end_after.map(|seconds| self.place(seconds));
         self.closed = false;
-        self.ahead = if engine_ends {
-            self.samples_in(SEND_AHEAD)
-        } else {
-            usize::MAX
-        };
+        self.ahead = self.samples_in(SEND_AHEAD);
         self.progress_at = Instant::now();
+    }
+
+    /// Where the sample is that comes `seconds` into the open turn.
+    fn place(&self, seconds: f64) -> u64 {
+        let samples = (seconds.max(0.0) * f64::from(self.sample_rate)).round() as u64;
+        self.turn_start.saturating_add(samples)
+    }
+
+    /// How many more samples the engine may be sent now.
+    fn room(&self) -> usize {
+        let Some(may_end) = self.may_end else {
+            return usize::MAX;
+        };
+        let to = self.position.max(may_end).saturating_add(self.ahead as u64);
+        to.saturating_sub(self.position + self.sent.len as u64) as usize
     }
 
     /// The next piece due to the engine, if one is.
@@ -236,9 +253,9 @@ impl InputAudio {
         if self.closed {
             return None;
         }
-        let piece = self.waiting.pop(self.ahead.saturating_sub(self.sent.len));
+        let piece = self.waiting.pop(self.room());
         if let Some(audio) = &piece {
-            if self.engine_ends {
+            if self.may_end.is_some() {
                 self.sent.push(audio.clone());
             } else {
                 self.position += (audio.len() / SAMPLE_BYTES) as u64;
@@ -253,7 +270,7 @@ impl InputAudio {
 
     /// When to call [`Self::send_further`], if audio is being held back.
     pub(crate) fn overdue_at(&self) -> Option<Instant> {
-        let held_back = !self.closed && self.waiting.len > 0 && self.sent.len >= self.ahead;
+        let held_back = !self.closed && self.waiting.len > 0 && self.room() == 0;
         held_back.then(|| self.progress_at + PROGRESS_WAIT)
     }
 
@@ -265,8 +282,7 @@ impl InputAudio {
 
     /// The engine has read `seconds` of the open turn's audio.
     pub(crate) fn read_to(&mut self, seconds: f64) {
-        let read = (seconds.max(0.0) * f64::from(self.sample_rate)).round() as u64;
-        let on = self.turn_start.saturating_add(read);
+        let on = self.place(seconds);
         let n = on.saturating_sub(self.position).min(self.sent.len as u64) as usize;
         if n > 0 {
             self.sent.skip(n);
@@ -329,6 +345,9 @@ mod tests {
     const RATE: u32 = 16_000;
     const SECOND: usize = RATE as usize;
 
+    /// A turn of an engine that may end it anywhere.
+    const AT_A_PAUSE: Option<f64> = Some(0.0);
+
     /// Samples `from..from + n` of a session whose sample `i` has the value
     /// `i`, so that whatever comes out says where it came from.
     fn ramp(from: usize, n: usize) -> Vec<u8> {
@@ -387,14 +406,14 @@ mod tests {
     #[test]
     fn what_a_turn_was_sent_past_its_end_is_the_next_turns() {
         let mut input = holding(6);
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         assert_eq!(range(&due(&mut input).0), (0, 6 * SECOND));
         append(&mut input, 6 * SECOND, SECOND);
 
         input.end_turn(Some(2.5));
         assert_eq!((input.position_ms(), input.turn_seconds()), (2_500, 2.5));
         assert!(input.opens_turn());
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         // From where the engine stopped, and on into what it was never sent.
         let start = 2 * SECOND + SECOND / 2;
         assert_eq!(range(&due(&mut input).0), (start, 7 * SECOND));
@@ -422,9 +441,12 @@ mod tests {
             let mut input = InputAudio::new(RATE);
             loop {
                 // A turn: the engine reads what it is given, a little at a time,
-                // as far as `stop` if the audio goes that far.
+                // as far as `stop` if the audio goes that far.  That is mostly
+                // past where it was first said to end, and now and then short of
+                // it: a full cache pool leaves a stream less than its share.
                 let (start, stop) = (heard.len(), 1 + next(12 * SECOND));
-                input.begin_turn(true);
+                let first_end = next(3) * next(5 * SECOND);
+                input.begin_turn(Some(first_end as f64 / f64::from(RATE)));
                 let (mut given, mut closed, mut read) = (Vec::new(), false, 0);
                 while read < stop && !(closed && read == given.len()) {
                     if sent < total && next(3) > 0 {
@@ -438,8 +460,8 @@ mod tests {
                     let (audio, last) = due(&mut input);
                     given.extend(values(&audio));
                     closed |= last;
-                    let unread = given.len() - read;
-                    assert!(unread <= 8 * SECOND, "seed {seed}: {unread} sent unread");
+                    let ahead = given.len() - read.max(first_end).min(given.len());
+                    assert!(ahead <= 8 * SECOND, "seed {seed}: {ahead} sent ahead");
                     read = (read + next(2 * SECOND)).min(given.len()).min(stop);
                     if next(2) == 0 {
                         input.read_to(read as f64 / f64::from(RATE));
@@ -465,7 +487,7 @@ mod tests {
     #[test]
     fn a_recording_is_sent_a_bounded_way_ahead_of_the_engine() {
         let mut input = holding(60);
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         assert_eq!(range(&due(&mut input).0), (0, 8 * SECOND));
         assert!(input.overdue_at().is_some());
         input.read_to(0.5);
@@ -483,7 +505,7 @@ mod tests {
     fn an_engine_that_reports_nothing_still_gets_all_of_it() {
         let mut input = holding(60);
         input.commit();
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         let mut given = Vec::new();
         for reach in [8, 16, 32] {
             let (more, last) = due(&mut input);
@@ -503,7 +525,7 @@ mod tests {
     #[test]
     fn the_wait_runs_from_the_last_progress_and_not_from_the_window_filling() {
         let mut input = InputAudio::new(RATE);
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         let opened = Instant::now();
         for second in 0..9 {
             append(&mut input, second * SECOND, SECOND);
@@ -513,12 +535,42 @@ mod tests {
         assert!(input.overdue_at().unwrap() <= opened + PROGRESS_WAIT);
     }
 
-    /// Most sessions: nothing but a commit ends their turns, so nothing of them
-    /// has to be kept, or sent in measured amounts.
+    /// A turn the client ends, on an engine whose cache holds 20 s of it.  It gets
+    /// as much as that at once, waiting for no word of how far it is, and what
+    /// it was sent past the place it stopped at is the next turn's.
+    #[test]
+    fn a_turn_the_cache_may_end_is_sent_as_far_as_that_goes_and_kept() {
+        let mut input = holding(60);
+        input.begin_turn(Some(20.0));
+        assert_eq!(range(&due(&mut input).0), (0, 28 * SECOND));
+        // Nothing more is due until it is past where it may end.
+        for read in [1.0, 12.5, 20.0] {
+            input.read_to(read);
+            assert_eq!(due(&mut input), (vec![], false), "after {read} s");
+        }
+        input.read_to(21.0);
+        assert_eq!(range(&due(&mut input).0), (28 * SECOND, 29 * SECOND));
+
+        input.end_turn(Some(21.0));
+        assert_eq!((input.position_ms(), input.turn_seconds()), (21_000, 21.0));
+        input.commit();
+        input.begin_turn(Some(20.0));
+        assert_eq!(range(&due(&mut input).0), (21 * SECOND, 49 * SECOND));
+        input.end_turn(Some(20.0));
+        input.begin_turn(Some(20.0));
+        assert_eq!(
+            (range(&due(&mut input).0), input.overdue_at()),
+            ((41 * SECOND, 60 * SECOND), None),
+            "the last of it, and the end of the turn with it"
+        );
+    }
+
+    /// Nothing but a commit ends the turns of an engine whose cache does not fill
+    /// up, so nothing of them has to be kept, or sent in measured amounts.
     #[test]
     fn a_turn_only_the_client_ends_is_handed_over_whole_and_not_kept() {
         let mut input = holding(60);
-        input.begin_turn(false);
+        input.begin_turn(None);
         assert_eq!(range(&due(&mut input).0), (0, 60 * SECOND));
         assert!(input.overdue_at().is_none());
         assert_eq!((input.sent.len, input.sent.pieces.len()), (0, 0));
@@ -532,13 +584,13 @@ mod tests {
     #[test]
     fn a_commit_lasts_until_its_audio_is_done_with() {
         let mut input = holding(5);
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         input.commit();
         assert!(due(&mut input).1, "the commit did not close the turn");
         // The engine stopped inside what was committed: the rest is a turn.
         input.end_turn(Some(2.0));
         assert!(input.is_committed() && input.opens_turn());
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         let (rest, last) = due(&mut input);
         assert_eq!(
             (range(&rest), last),
@@ -557,12 +609,12 @@ mod tests {
     #[test]
     fn a_short_leftover_waits_for_the_client_and_is_not_lost() {
         let mut input = holding(3);
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         due(&mut input);
         input.end_turn(Some(2.6));
         assert!(!input.opens_turn());
         append(&mut input, 3 * SECOND, SECOND / 50);
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         let start = (2.6 * f64::from(RATE)) as usize;
         assert_eq!(range(&due(&mut input).0), (start, 3 * SECOND + SECOND / 50));
     }
@@ -572,18 +624,18 @@ mod tests {
     #[test]
     fn an_engine_that_read_nothing_is_not_given_the_same_audio_again() {
         let mut input = holding(3);
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         due(&mut input);
         append(&mut input, 3 * SECOND, SECOND);
         input.end_turn(Some(0.0));
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         assert_eq!(range(&due(&mut input).0), (3 * SECOND, 4 * SECOND));
     }
 
     #[test]
     fn an_engine_that_does_not_say_has_read_what_it_was_sent() {
         let mut input = holding(3);
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         due(&mut input);
         input.end_turn(None);
         assert_eq!((input.waiting(), input.position_ms()), (0, 3_000));
@@ -592,13 +644,13 @@ mod tests {
     #[test]
     fn clear_drops_what_is_held_and_keeps_the_time() {
         let mut input = holding(12);
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         due(&mut input); // 8 s with the engine, 4 s not
         input.commit();
         input.clear();
         assert!(!input.is_committed() && !input.opens_turn());
         assert_eq!((input.position_ms(), input.turn_seconds()), (12_000, 12.0));
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         assert_eq!(due(&mut input), (vec![], false));
     }
 
@@ -617,12 +669,12 @@ mod tests {
         let mut input = InputAudio::new(RATE);
         let (first, second) = tone.split_at(tone.len() / 2);
         input.append(first, PcmEncoding::I16Le, 24_000).unwrap();
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         let mut heard = due(&mut input).0;
         input.end_turn(None);
         input.append(second, PcmEncoding::I16Le, 24_000).unwrap();
         input.commit();
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         heard.extend_from_slice(&due(&mut input).0);
         assert!(heard == expected, "{} of {}", heard.len(), expected.len());
     }
@@ -638,7 +690,7 @@ mod tests {
         assert!(held_back > 0, "nothing for the change of format to lose");
         input.append(&ramp(0, 4), PcmEncoding::F32Le, RATE).unwrap();
         assert_eq!(input.waiting(), SECOND + 4);
-        input.begin_turn(true);
+        input.begin_turn(AT_A_PAUSE);
         let audio = due(&mut input).0;
         assert_eq!(audio[audio.len() - 16..], ramp(0, 4));
     }
@@ -647,7 +699,7 @@ mod tests {
     fn an_offline_turn_is_one_buffer() {
         let mut input = holding(2);
         append(&mut input, 2 * SECOND, SECOND);
-        input.begin_turn(false);
+        input.begin_turn(None);
         input.commit();
         assert_eq!(range(&input.take()), (0, 3 * SECOND));
         assert!(!input.is_committed());

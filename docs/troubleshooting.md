@@ -67,7 +67,7 @@ A transcript that is **wrong** rather than refused:
 | You see | Cause | Do |
 |---|---|---|
 | English text for non-English audio, with Whisper | Language detection is off: `detect_language=0`, or a native bundle converted before detection existed | Send `language`, or convert the bundle again ([upgrading](upgrading.md#whisper-detects-the-language)) |
-| A transcript that stops early with `finish_reason: "length"` | The generation cap (`max_new_tokens`) or a streaming cache limit was reached | It is reported, not silent: raise the cap, or see `--max-num-blocks` |
+| A transcript that stops early with `finish_reason: "length"` | The generation cap (`max_new_tokens`) or a streaming cache limit was reached | It is reported, not silent: raise the cap, or see `--max-num-blocks`. On `/v1/realtime` a full cache ends only the turn, and the rest of the audio follows [in the next](serving.md#get-v1realtime-websocket) |
 | A stream's transcript falls behind the audio | More live streams than the server forwards per tick | Fewer streams per server, or more servers ([serving.md](serving.md#streaming-throughput-levers)) |
 | A subtitle file with one cue for the whole file | The model does not time words | A model that does (`info.word_timings`) |
 | A stream's transcript is fluent and wrong | The client sends audio at another sample rate than it declares | Declare the rate you send; the server resamples |

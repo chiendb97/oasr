@@ -158,6 +158,16 @@ class StreamingEncoderBackend(ABC):
         return 0
 
     @property
+    def max_stream_chunks(self) -> Optional[int]:
+        """Chunks one stream can encode before this runtime has to end it, or ``None``.
+
+        ``None`` (the default) is a runtime whose state per stream does not grow.
+        One that keeps every frame a stream has encoded runs out of room for
+        them, and marks the request ``cache_exhausted``.
+        """
+        return None
+
+    @property
     def cache_bucket_ladder(self) -> Sequence[int]:
         """Every ``cache_t1`` rung this backend can key a graph on.  Default: none."""
         return ()

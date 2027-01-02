@@ -514,6 +514,32 @@ class TestDerivedPoolOnDevice:
         finally:
             engine.shutdown()
 
+    @pytest.mark.parametrize(
+        "overrides, seconds",
+        [
+            ({}, 12.8),  # 160 blocks / 8 streams, each a chunk of 16 frames of 40 ms
+            ({"chunk_size": 8}, 6.4),
+            ({"num_left_chunks": 4}, None),
+        ],
+        ids=["full chunks", "half chunks", "bounded history"],
+    )
+    def test_a_stream_ends_where_the_engine_said_it_would(
+        self, ckpt_dir, wav_dir, device, overrides, seconds
+    ):
+        """``max_stream_seconds`` is what ``/v1/realtime`` goes by to keep the audio
+        that the rest of a recording is transcribed from."""
+        wave = torch.cat([waveform(wav_dir, i) for i in range(4)])
+        whole = wave.numel() / 16000
+        assert whole > 20
+        engine = self._engine(ckpt_dir, max_num_blocks=160, **overrides)
+        try:
+            assert engine.max_stream_seconds == pytest.approx(seconds)
+            (out,) = engine.transcribe_outputs([wave])
+            assert out.audio_read == pytest.approx(seconds or whole)
+            assert (out.finish_reason == "length") == (seconds is not None)
+        finally:
+            engine.shutdown()
+
 
 @pytest.mark.cuda
 @pytest.mark.slow

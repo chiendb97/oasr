@@ -848,6 +848,14 @@ fn server_vad() -> Value {
     json!({"type": "server_vad"})
 }
 
+/// An engine whose cache for a stream is full after `seconds` of its audio.
+fn holds(seconds: f64) -> ModelInfo {
+    ModelInfo {
+        max_stream_seconds: Some(seconds),
+        ..Default::default()
+    }
+}
+
 /// Send the session's samples `range`, `chunk` to a message.
 async fn send_samples(ws: &mut Client, range: Range<usize>, chunk: usize) {
     for start in range.clone().step_by(chunk) {
@@ -899,7 +907,7 @@ async fn assert_nothing_left(ws: &mut Client) {
 
 /// The engine ends a turn with more of the recording in its hands, and what it
 /// had not read went with it: a recording sent at once came back as its first
-/// utterance.
+/// utterance, or as much as fits in the engine's cache.
 #[tokio::test]
 async fn a_recording_is_heard_whole_at_any_pace() {
     let total = 12 * RATE + 7;
@@ -907,10 +915,12 @@ async fn a_recording_is_heard_whole_at_any_pace() {
         vad_mode: Some("endpoint".into()),
         ..Default::default()
     };
-    // Turns end for a session that asks for it, and on a server set to.
+    // Turns end at a pause for a session that asks for it, and on a server set
+    // to; and on any whose cache is full, be that earlier or later than it said.
     for (model, detection) in [
         (ModelInfo::default(), server_vad()),
         (by_default, Value::Null),
+        (holds(5.0), Value::Null),
     ] {
         for partials in [true, false] {
             for chunk in [total, RATE, 320] {
@@ -942,27 +952,37 @@ async fn a_recording_is_heard_whole_at_any_pace() {
 #[tokio::test]
 async fn a_long_recording_is_not_sent_again_with_every_turn() {
     let (turns, turn) = (60, 2 * RATE);
-    let (addr, fed) = serve_engine(&vec![turn; turns], true, ModelInfo::default()).await;
-    let mut ws = numbered(addr, server_vad()).await;
-    send_samples(&mut ws, 0..turns * turn, RATE).await;
-    let heard = transcripts(&mut ws, turns).await;
-    assert_eq!(heard[turns - 1], "1888000..1920000");
+    for (model, detection) in [
+        (ModelInfo::default(), server_vad()),
+        (holds(2.0), Value::Null),
+    ] {
+        // What a turn on a full cache is sure to read is sent besides.
+        let ahead = 8 * RATE;
+        let unread = ahead + model.max_stream_seconds.map_or(0, |_| turn);
+        let (addr, fed) = serve_engine(&vec![turn; turns], true, model).await;
+        let mut ws = numbered(addr, detection).await;
+        send_samples(&mut ws, 0..turns * turn, RATE).await;
+        let heard = transcripts(&mut ws, turns).await;
+        assert_eq!(heard[turns - 1], "1888000..1920000");
 
-    let ahead = 8 * RATE;
-    assert!(fed.most_unread.load(Ordering::Relaxed) <= ahead);
-    let samples = fed.samples.load(Ordering::Relaxed);
-    assert!(samples <= turns * (turn + ahead), "{samples} samples");
+        assert!(fed.most_unread.load(Ordering::Relaxed) <= unread);
+        let samples = fed.samples.load(Ordering::Relaxed);
+        assert!(samples <= turns * (turn + ahead), "{samples} samples");
+    }
 }
 
-/// Nothing but its commit ends such a turn, so there is nothing to wait for.
+/// Only its commit ends such a turn, or an engine whose cache it does not fill,
+/// so there is nothing to wait for.
 #[tokio::test]
 async fn a_turn_only_the_client_ends_is_sent_to_the_engine_at_once() {
-    let (addr, fed) = serve_engine(&[], false, ModelInfo::default()).await;
-    let mut ws = numbered(addr, Value::Null).await;
-    send_samples(&mut ws, 0..30 * RATE, 30 * RATE).await;
-    commit(&mut ws).await;
-    assert_eq!(transcripts(&mut ws, 1).await, ["0..480000"]);
-    assert_eq!(fed.most_unread.load(Ordering::Relaxed), 30 * RATE);
+    for model in [ModelInfo::default(), holds(60.0)] {
+        let (addr, fed) = serve_engine(&[], false, model).await;
+        let mut ws = numbered(addr, Value::Null).await;
+        send_samples(&mut ws, 0..30 * RATE, 30 * RATE).await;
+        commit(&mut ws).await;
+        assert_eq!(transcripts(&mut ws, 1).await, ["0..480000"]);
+        assert_eq!(fed.most_unread.load(Ordering::Relaxed), 30 * RATE);
+    }
 }
 
 /// At real time a turn ends inside the client's last chunk.  What is left of
@@ -970,20 +990,25 @@ async fn a_turn_only_the_client_ends_is_sent_to_the_engine_at_once() {
 /// it would hold an engine stream for a client that may have said its last.
 #[tokio::test]
 async fn the_end_of_a_chunk_past_a_turn_begins_the_next() {
-    let (addr, fed) = serve_engine(&[40_000, 10_000], true, ModelInfo::default()).await;
-    let mut ws = numbered(addr, server_vad()).await;
-    send_samples(&mut ws, 0..38_400, 320).await;
-    send_samples(&mut ws, 38_400..44_000, 5_600).await;
-    assert_eq!(transcripts(&mut ws, 1).await, ["0..40000"]);
-    assert_quiet(&mut ws, Duration::from_millis(100)).await;
-    assert_eq!(fed.streams.load(Ordering::Relaxed), 1);
+    for (model, detection) in [
+        (ModelInfo::default(), server_vad()),
+        (holds(2.5), Value::Null),
+    ] {
+        let (addr, fed) = serve_engine(&[40_000, 10_000], true, model).await;
+        let mut ws = numbered(addr, detection).await;
+        send_samples(&mut ws, 0..38_400, 320).await;
+        send_samples(&mut ws, 38_400..44_000, 5_600).await;
+        assert_eq!(transcripts(&mut ws, 1).await, ["0..40000"]);
+        assert_quiet(&mut ws, Duration::from_millis(100)).await;
+        assert_eq!(fed.streams.load(Ordering::Relaxed), 1);
 
-    send_samples(&mut ws, 44_000..52_000, 320).await;
-    assert_eq!(transcripts(&mut ws, 1).await, ["40000..50000"]);
-    // A commit asks for what there is, short or not.
-    commit(&mut ws).await;
-    assert_eq!(transcripts(&mut ws, 1).await, ["50000..52000"]);
-    assert_nothing_left(&mut ws).await;
+        send_samples(&mut ws, 44_000..52_000, 320).await;
+        assert_eq!(transcripts(&mut ws, 1).await, ["40000..50000"]);
+        // A commit asks for what there is, short or not.
+        commit(&mut ws).await;
+        assert_eq!(transcripts(&mut ws, 1).await, ["50000..52000"]);
+        assert_nothing_left(&mut ws).await;
+    }
 }
 
 /// `clear` is of everything the client sent, whoever holds it.

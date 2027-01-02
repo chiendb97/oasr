@@ -399,15 +399,18 @@ def _engine_stream(engine, chunks, **options):
 @pytest.mark.parametrize(
     "pauses", [(), (480, 1000), (480, 1600)], ids=["none", "two", "at the end"]
 )
-def test_an_engine_stream_goes_on_behind_an_endpoint(pauses, chunk):
-    """The engine ends a request at an endpoint and reads no further.  The session
-    failed there, on the next chunk, or passed its first utterance for all of it."""
+@pytest.mark.parametrize("ended", ["rule2", "length"])
+def test_an_engine_stream_goes_on_behind_a_request_that_ends_early(ended, pauses, chunk):
+    """The engine ends a request at an endpoint, or with its cache for the stream
+    full, and reads no further.  The session failed there, on the next chunk, or
+    passed the transcript so far for all of it."""
     pytest.importorskip("torch")
     from oasr.engine.decode.alignment import WordTiming
     from oasr.engine.request import RequestOutput
 
     class Engine:
-        """Ends a request at each of *pauses*; a transcript names the samples read."""
+        """Ends a request at each of *pauses*, for the reason *ended*; a transcript
+        names the samples read."""
 
         num_running = num_waiting = 0
 
@@ -436,7 +439,10 @@ def test_an_engine_stream_goes_on_behind_an_endpoint(pauses, chunk):
                 del self.requests[rid]
                 out.finished = True
                 out.words = [WordTiming(text, 0.0, seconds, 1.0)]
-                out.endpoint_reason = None if pause is None else "rule2"
+                if pause is not None and ended == "length":
+                    out.finish_reason = "length"
+                elif pause is not None:
+                    out.finish_reason, out.endpoint_reason = "stop", ended
             return out
 
     recording = np.arange(1600, dtype=np.float32)

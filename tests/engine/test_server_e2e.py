@@ -448,7 +448,9 @@ class _Realtime:
                 current["deltas"].append(event["delta"])
             elif kind.endswith("transcription.completed"):
                 assert event["item_id"] == current.get("item_id"), event
-                current["transcript"] = event["transcript"]
+                current.update(
+                    transcript=event["transcript"], finish_reason=event.get("finish_reason")
+                )
                 turns.append(current)
                 current = {"types": [], "deltas": []}
 
@@ -457,20 +459,26 @@ def _silence(seconds: float) -> bytes:
     return b"\x00\x00" * int(24000 * seconds)
 
 
-def _turns_at_any_pace(srv: _Server, pcm24: bytes) -> List[str]:
-    """The transcripts of a recording of three utterances, which its pace must not change.
+#: Turns that end at a pause, for a session that asks for it.
+SERVER_VAD = {"type": "server_vad", "silence_duration_ms": 800}
+
+
+def _turns_at_any_pace(
+    srv: _Server, pcm24: bytes, turn_detection: Optional[dict] = SERVER_VAD
+) -> List[Tuple[str, Optional[str]]]:
+    """The turns of a recording of three utterances, which its pace must not change.
 
     Sent in one message, in many without a pause, and at ten times real time.
+    Each turn is its transcript and its ``finish_reason``.
     """
     import asyncio
 
     recording = (pcm24 + _silence(2.5)) * 3
 
-    async def transcripts(chunk_ms: int, pace: float) -> List[str]:
+    async def transcripts(chunk_ms: int, pace: float) -> List[Tuple[str, Optional[str]]]:
         async with _Realtime(f"{srv.ws}?intent=transcription") as session:
             await session.event()  # session.created
-            server_vad = {"type": "server_vad", "silence_duration_ms": 800}
-            await session.send(_openai_session_update(server_vad, language=None))
+            await session.send(_openai_session_update(turn_detection, language=None))
             await session.event()  # session.updated
 
             async def speak() -> None:
@@ -480,7 +488,7 @@ def _turns_at_any_pace(srv: _Server, pcm24: bytes) -> List[str]:
             speaking = asyncio.create_task(speak())
             turns = await session.turns()
             await speaking
-            return [turn["transcript"] for turn in turns]
+            return [(turn["transcript"], turn["finish_reason"]) for turn in turns]
 
     paced = asyncio.run(transcripts(50, 0.005))
     assert asyncio.run(transcripts(3_600_000, 0.0)) == paced, "sent in one message"
@@ -1561,7 +1569,7 @@ class TestAVoiceAgentsSession:
     ) -> None:
         """The engine ended the first turn with the rest of the recording in its
         hands, and what it had not read went with it: one utterance came back."""
-        spoken = [_words(text) for text in _turns_at_any_pace(streaming, pcm24)]
+        spoken = [_words(text) for text, _ in _turns_at_any_pace(streaming, pcm24)]
         assert sum(len(words) >= 8 for words in spoken) == 3, spoken
 
     def test_the_first_party_client_returns_every_utterance(
@@ -1698,7 +1706,7 @@ class TestTurnsAWaveformDetectorEnds:
     def test_a_recording_sent_at_once_is_every_turn_in_it(
         self, streaming_silero: _Server, pcm24: bytes
     ) -> None:
-        spoken = [_words(text) for text in _turns_at_any_pace(streaming_silero, pcm24)]
+        spoken = [_words(text) for text, _ in _turns_at_any_pace(streaming_silero, pcm24)]
         assert sum(len(words) >= 8 for words in spoken) == 3, spoken
 
     def test_a_single_utterance_sent_at_once_is_the_whole_utterance(
@@ -1740,3 +1748,57 @@ class TestTurnsAWaveformDetectorEnds:
         utterance = final(samples + silence, single_utterance=True)
         assert len(utterance) >= 8, utterance
         assert final((samples + silence) * 3, single_utterance=True) == utterance
+
+
+@pytest.fixture(scope="class")
+def small_cache(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Server]:
+    """A streaming engine that ends no turn at a pause, and holds 12.8 s of a stream."""
+    srv = _start_server(
+        tmp_path_factory.mktemp("oasr-small-cache"),
+        *("--service-mode", "streaming", "--max-batch-size", "4", "--max-num-blocks", "80"),
+        ckpt_asset="CKPT_DIR",
+    )
+    try:
+        yield srv
+    finally:
+        _stop(srv)
+
+
+@pytest.mark.requires_assets("CKPT_DIR")
+class TestARecordingLongerThanTheCache:
+    """The client ends its turns with a commit, and the engine one that fills its cache.
+
+    What it had been sent past that place went with the turn: all but the first
+    12.8 s of a recording sent at once, and a few words at each cut of live speech.
+    """
+
+    def test_it_is_every_turn_to_the_end_of_it(self, small_cache: _Server, pcm24: bytes) -> None:
+        info = json.loads(_get(f"{small_cache.http}/v1/models")[1])["data"][0]["info"]
+        room = info["max_stream_seconds"]
+        assert room == pytest.approx(12.8)
+        turns = _turns_at_any_pace(small_cache, pcm24, turn_detection=None)
+        full = int(3 * (len(pcm24) / 48000 + 2.5) / room)
+        assert full >= 2 and [reason for _, reason in turns] == ["length"] * full + [None]
+
+    def test_the_first_party_client_returns_all_that_was_said(
+        self, small_cache: _Server, pcm: Tuple[bytes, int]
+    ) -> None:
+        import asyncio
+        from difflib import SequenceMatcher
+
+        from oasr.client import AsyncOASRClient
+
+        samples, rate = pcm
+
+        async def heard(recording: bytes) -> List[str]:
+            async def at_once():
+                yield recording
+
+            events = AsyncOASRClient(small_cache.http).stream(at_once(), sample_rate=rate)
+            return _words(" ".join([e.text async for e in events if e.is_final]))
+
+        once = asyncio.run(heard(samples))
+        thrice = asyncio.run(heard((samples + b"\x00\x00" * int(2.5 * rate)) * 3))
+        # A word on a cut may be split in two; no other may change.
+        alike = SequenceMatcher(None, thrice, once * 3, autojunk=False).ratio()
+        assert len(once) >= 8 and alike > 0.9, (once, thrice)
