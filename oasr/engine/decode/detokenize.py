@@ -5,18 +5,17 @@
 Since the tokenizer axis landed (:mod:`oasr.tokenizers`), this class is a thin
 backward-compatible adapter: when the engine has a converter-emitted
 :class:`~oasr.tokenizers.TokenizerSpec` it injects the built
-:class:`~oasr.tokenizers.Tokenizer` here; the legacy path (``unit_table`` /
-``sentencepiece_model`` file paths, engine-side sniffing) builds the same
+:class:`~oasr.tokenizers.Tokenizer` here; the legacy path (a ``unit_table``
+file path, engine-side sniffing) builds the same
 ``symbol_table`` tokenizer and is decode-for-decode identical to the historical
 behavior: strip special ids {0, 1, 2}, join ``units.txt`` pieces, treat ``▁``
 (U+2581) as a word boundary.
 
-``sentencepiece_model`` is accepted and ignored.  It used to be eagerly loaded
-here — file I/O plus a resident model at engine init for every checkpoint dir
-containing a ``*.model``, which the engine auto-sniffed — but nothing ever read
-it: SentencePiece piece ids differ from the CTC output ids (which come from
-``units.txt``), so it could not have been used for decoding.  The parameter
-stays for callers passing it positionally.
+``sentencepiece_model`` is accepted and ignored here.  The engine builds the
+tokenizer of a model the configuration names and injects it like any other,
+since a model can decode only ids that are its own piece ids (WeNet's come from
+``units.txt`` and are not), which takes the checkpoint's spec to tell.  The
+parameter stays for callers passing it positionally.
 """
 
 from __future__ import annotations

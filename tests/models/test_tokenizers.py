@@ -11,6 +11,7 @@ import pytest
 
 from oasr.tokenizers import (
     DEFAULT_SPECIAL_IDS,
+    SentencePieceTokenizer,
     SymbolTableTokenizer,
     Tokenizer,
     TokenizerSpec,
@@ -154,6 +155,47 @@ class TestSentencePiece:
         assert tok.decode(ids + [pad_id]) == tok.decode(ids)
         assert tok.decode([pad_id]) == ""
         assert tok.decode([-1]) == ""
+
+    NO_ENDS = {"bos_id": -1, "eos_id": -1}
+
+    @pytest.mark.parametrize(
+        "layout, markers",
+        [
+            ({}, {0, 1, 2}),  # SentencePiece's own: <unk>, <s>, </s>
+            ({"unk_piece": "[UNK]", "bos_piece": "[BOS]", "eos_piece": "[EOS]"}, {0, 1, 2}),
+            # icefall
+            ({**NO_ENDS, "unk_id": 2, "user_defined_symbols": "<blk>,<sos/eos>"}, {0, 1, 2}),
+            ({**NO_ENDS, "unk_id": 0}, {0}),  # NeMo: 1 and 2 are pieces like any other
+        ],
+    )
+    def test_undeclared_special_ids_are_not_text(self, sp_model, tmp_path, layout, markers):
+        """They were 0 to 2 in every model, and ``hello world`` was ``heoword`` in NeMo's."""
+        import sentencepiece as spm
+
+        spm.SentencePieceTrainer.Train(
+            input=str(sp_model.with_name("corpus.txt")),
+            model_prefix=str(tmp_path / "m"),
+            vocab_size=13 + len(markers),
+            **layout,
+        )
+        spec = TokenizerSpec(kind="sentencepiece", files={"model": str(tmp_path / "m.model")})
+        tok = build_tokenizer(spec)
+        assert tok.special_ids == markers
+        assert tok.decode([*range(len(markers)), *tok.encode("hello world")]) == "hello world"
+
+    def test_a_directory_is_an_error(self, sp_model):
+        """Handed one, SentencePiece ends the process instead of raising."""
+        with pytest.raises(IsADirectoryError, match="is a directory, not a SentencePiece model"):
+            SentencePieceTokenizer(str(sp_model.parent))
+
+    def test_first_difference_from_a_table(self, sp_model):
+        tok = SentencePieceTokenizer(str(sp_model))
+        pieces = [line.split("\t")[0] for line in open(sp_model.with_suffix(".vocab"))]
+        # Specials spelled another way and ids past the last piece tell nothing.
+        alike = dict(enumerate(["<blank>", "<unk>", "<sos/eos>", *pieces[3:], "#0", "#1"]))
+        assert tok.first_difference(alike) is None
+        assert tok.first_difference({}) is None
+        assert tok.first_difference({**alike, 9: "x", 5: "y"}) == (5, "y", pieces[5])
 
 
 class TestHuggingFace:

@@ -16,6 +16,7 @@ where five files used to assert it.
 from __future__ import annotations
 
 import gc
+import shutil
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ from helpers.audio import waveform, waveforms
 from oasr.engine import metrics as m
 from oasr.engine.decode import Detokenizer, build_decode_strategy
 from oasr.engine.decode.base import _REGISTRY as DECODE_REGISTRY
+from oasr.tokenizers import TokenizerSpec
 
 # ---------------------------------------------------------------------------
 # Helpers (paths from conftest: --ckpt-dir / CKPT_DIR, --wav-dir / WAV_DIR)
@@ -1878,7 +1880,6 @@ class TestConstructionFailsRatherThanDegrades:
         """It used to fall back to joining the token ids: ``"12 7 301"`` as the transcript."""
         from oasr.engine.config import EngineConfig
         from oasr.engine.engine import ASREngine
-        from oasr.tokenizers import TokenizerSpec
 
         loaded = SimpleNamespace(
             feature_spec=None,
@@ -1913,6 +1914,156 @@ class TestConstructionFailsRatherThanDegrades:
         from oasr.engine.engine import ASREngine
 
         assert ASREngine._raise_if_kernel_build_failed(RuntimeError("CUDA out of memory")) is None
+
+
+class TestANamedSentencePieceModel:
+    """``EngineConfig.sentencepiece_model`` turns ids into text.
+
+    Nothing read it, and setting it still turned the checkpoint's own tokenizer
+    off: the transcript was the ids themselves, ``"59 53 13 291"``.
+    """
+
+    @pytest.fixture(scope="class")
+    def files(self, tmp_path_factory):
+        """A model laid out as icefall trains one, another one, and two tables of its pieces:
+        ``tokens.txt`` numbered like the model (icefall), ``units.txt`` on its own (WeNet)."""
+        spm = pytest.importorskip("sentencepiece")
+        d = tmp_path_factory.mktemp("spm")
+
+        def train(name, lines, size):
+            (d / f"{name}.txt").write_text(lines * 20)
+            spm.SentencePieceTrainer.Train(
+                input=str(d / f"{name}.txt"),
+                model_prefix=str(d / name),
+                vocab_size=size,
+                user_defined_symbols=["<blk>", "<sos/eos>"],
+                unk_id=2,
+                bos_id=-1,
+                eos_id=-1,
+            )
+            return str(d / f"{name}.model")
+
+        model = train("bpe", "hello world\nhello there\nworld peace\n", 16)
+        sp = spm.SentencePieceProcessor()
+        sp.Load(model)
+        pieces = [sp.IdToPiece(i) for i in range(sp.GetPieceSize())]
+        tokens, units = d / "tokens.txt", d / "units.txt"
+        tokens.write_text("".join(f"{p} {i}\n" for i, p in enumerate(pieces + ["#0", "#1"])))
+        wenet = ["<blank>", "<unk>", "<sos/eos>", *sorted(pieces[3:])]
+        units.write_text("".join(f"{p} {i}\n" for i, p in enumerate(wenet)))
+        words = sp.EncodeAsPieces("hello world")
+        return SimpleNamespace(
+            model=model,
+            other=train("other", "abc cab\nbca abc\n", 8),
+            tokens=str(tokens),
+            units=str(units),
+            ids=[pieces.index(p) for p in words],
+            unit_ids=[wenet.index(p) for p in words],
+        )
+
+    @staticmethod
+    def _detok(spec=None, **config):
+        """What an engine with this configuration renders this checkpoint's ids with."""
+        from oasr.engine.config import EngineConfig
+        from oasr.engine.engine import ASREngine
+
+        cfg = EngineConfig(**config)
+        loaded = SimpleNamespace(feature_spec=None, tokenizer_spec=spec)
+        tokenizer = ASREngine._apply_checkpoint_specs(cfg, loaded)
+        return Detokenizer(cfg.sentencepiece_model, cfg.unit_table, tokenizer=tokenizer)
+
+    def test_it_decodes_a_checkpoint_without_a_tokenizer(self, files):
+        assert self._detok().detokenize(files.ids) != "hello world"  # the ids themselves
+        detok = self._detok(sentencepiece_model=files.model)
+        assert detok.detokenize(files.ids) == "hello world"
+
+    def test_it_replaces_the_checkpoints_own_and_says_so(self, files, caplog):
+        own = TokenizerSpec(kind="sentencepiece", files={"model": files.other})
+        assert self._detok(own).detokenize(files.ids) != "hello world"
+        detok = self._detok(own, sentencepiece_model=files.model)
+        assert detok.detokenize(files.ids) == "hello world"
+        (warning,) = [r.getMessage() for r in caplog.records]
+        assert files.model in warning and files.other in warning and "wins" in warning
+
+    def test_naming_the_checkpoints_own_file_is_no_override(self, files, caplog):
+        own = TokenizerSpec(kind="sentencepiece", files={"model": files.model})
+        detok = self._detok(own, sentencepiece_model=files.model)
+        assert detok.detokenize(files.ids) == "hello world"
+        assert not caplog.records
+
+    def test_it_strips_the_ids_the_checkpoint_declares(self, files):
+        options = {"special_ids": [0, files.ids[-1]]}
+        spec = TokenizerSpec(kind="sentencepiece", files={"model": files.other}, options=options)
+        detok = self._detok(spec, sentencepiece_model=files.model)
+        assert detok.detokenize([0, *files.ids]) == "hello worl"
+
+    @pytest.mark.parametrize("named", [False, True])
+    def test_it_serves_beside_a_table_numbered_like_it(self, files, named):
+        """An icefall ``tokens.txt`` lists the model's own pieces."""
+        spec = TokenizerSpec(kind="symbol_table", files={"table": files.tokens})
+        config = {"unit_table": files.tokens} if named else {}
+        detok = self._detok(spec, sentencepiece_model=files.model, **config)
+        assert detok.detokenize(files.ids) == "hello world"
+        assert detok.tokenizer.supports_encode  # the model; a table only decodes
+
+    @pytest.mark.parametrize("table", ["the checkpoint's", "named", "found"])
+    def test_a_table_numbered_otherwise_goes_on_decoding(self, files, tmp_path, caplog, table):
+        """A WeNet checkpoint: its ``units.txt`` is not numbered like the ``.model`` beside it."""
+        spec, config, path = None, {}, files.units
+        if table == "the checkpoint's":
+            spec = TokenizerSpec(kind="symbol_table", files={"table": path})
+        elif table == "named":
+            spec = TokenizerSpec(kind="sentencepiece", files={"model": files.model})
+            config = {"unit_table": path}
+        else:
+            path = shutil.copy(path, tmp_path)
+            config = {"ckpt_dir": str(tmp_path)}
+        detok = self._detok(spec, sentencepiece_model=files.model, **config)
+        assert detok.detokenize(files.unit_ids) == "hello world"
+        (warning,) = [r.getMessage() for r in caplog.records]
+        assert files.model in warning and path in warning and "is not used" in warning
+
+    def test_a_word_list_found_in_the_folder_gives_way(self, files, tmp_path, caplog):
+        """A WFST graph's ``words.txt`` kept beside the weights is no table of units."""
+        words = tmp_path / "words.txt"
+        words.write_text("<eps> 0\n!SIL 1\n<UNK> 2\nhello 3\npeace 4\nthere 5\nworld 6\n")
+        detok = self._detok(ckpt_dir=str(tmp_path), sentencepiece_model=files.model)
+        assert detok.detokenize(files.ids) == "hello world"
+        (warning,) = [r.getMessage() for r in caplog.records]
+        assert files.model in warning and str(words) in warning and "wins" in warning
+
+    def test_a_vocabulary_of_another_kind_goes_on_decoding(self, files, tmp_path, caplog):
+        """Whisper's, a speech LLM's: their ids are no SentencePiece pieces."""
+        tokenizers = pytest.importorskip("tokenizers")
+        words = tokenizers.models.WordLevel({"[UNK]": 0, "good": 3, "day": 4}, unk_token="[UNK]")
+        tokenizers.Tokenizer(words).save(str(tmp_path / "tokenizer.json"))
+        spec = TokenizerSpec(
+            kind="huggingface", files={"tokenizer": str(tmp_path / "tokenizer.json")}
+        )
+        detok = self._detok(spec, sentencepiece_model=files.model)
+        assert detok.detokenize([3, 4]) == "good day"
+        (warning,) = [r.getMessage() for r in caplog.records]
+        assert files.model in warning and "is not used" in warning and "huggingface" in warning
+
+    @pytest.mark.parametrize("what", ["missing", "a directory", "not a model"])
+    def test_one_that_cannot_be_loaded_stops_construction(self, files, tmp_path, what):
+        paths = {"missing": tmp_path / "gone.model", "a directory": tmp_path}
+        path = str(paths.get(what, files.units))
+        with pytest.raises(RuntimeError, match="cannot load sentencepiece_model") as e:
+            self._detok(sentencepiece_model=path)
+        assert path in str(e.value)
+
+    @pytest.mark.parametrize("checkpoint", ["CKPT_DIR", "ZIPFORMER_CKPT"])
+    def test_a_real_checkpoint_with_its_own_model_named(self, device, wav_dir, checkpoint):
+        """WeNet goes on decoding with ``units.txt``; icefall returned the ids."""
+        from helpers.engine import make_engine
+
+        ckpt = assets.require(checkpoint)
+        models = sorted(Path(ckpt).glob("**/*.model"))
+        assets.require_contents(checkpoint, bool(models), f"no .model file under {ckpt}")
+        engine = make_engine(ckpt, device=str(device), sentencepiece_model=str(models[0]))
+        (text,) = engine.transcribe_offline(waveforms(wav_dir, 2)[1:])
+        assert text == "IN BEING COMPARATIVELY MODERN"
 
 
 class TestServiceModeAuto:
